@@ -1,0 +1,330 @@
+from typing import Optional
+
+from PyQt6.QtCore import QSize, Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QFontMetrics, QIcon, QMouseEvent
+from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QSlider,
+    QStyle,
+    QToolButton,
+    QWidget,
+)
+
+from riffle.scanner import Track
+
+
+def _theme_icon(theme_name: str, fallback: QStyle.StandardPixmap) -> QIcon:
+    icon = QIcon.fromTheme(theme_name)
+    if not icon.isNull():
+        return icon
+    style = QApplication.style()
+    return style.standardIcon(fallback) if style else QIcon()
+
+
+def _fmt_ms(ms: int) -> str:
+    if ms <= 0:
+        return "0:00"
+    total_secs = int(ms // 1000)
+    mins, secs = divmod(total_secs, 60)
+    hours, mins = divmod(mins, 60)
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins}:{secs:02d}"
+
+
+class SeekSlider(QSlider):
+    """Horizontal slider that jumps directly to the clicked position."""
+
+    seek_requested = pyqtSignal(int)
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton and self.maximum() > self.minimum():
+            width = max(1, self.width())
+            ratio = max(0.0, min(1.0, event.position().x() / width))
+            val = self.minimum() + round(ratio * (self.maximum() - self.minimum()))
+            self.setValue(val)
+            self.seek_requested.emit(val)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class ElidedLabel(QLabel):
+    """Single-line label that elides cleanly and never forces parent layouts wider."""
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._full_text = ""
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(60)
+        if text:
+            self.set_full_text(text)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(60, super().minimumSizeHint().height())
+
+    def sizeHint(self) -> QSize:
+        return QSize(160, super().sizeHint().height())
+
+    def setText(self, text: str):  # type: ignore[override]
+        self.set_full_text(text)
+
+    def set_full_text(self, text: str):
+        self._full_text = text or ""
+        self.setToolTip(self._full_text)
+        self._update_elided()
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_elided()
+
+    def _update_elided(self):
+        metrics = QFontMetrics(self.font())
+        avail = max(40, self.width() - 4)
+        elided = metrics.elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail)
+        super().setText(elided)
+
+
+class PreviewPlayerBar(QFrame):
+    """Compact read-only audio preview bar powered by PyQt6.QtMultimedia."""
+
+    prev_requested = pyqtSignal()
+    next_requested = pyqtSignal()
+    volume_changed = pyqtSignal(int)
+
+    def __init__(self, initial_volume: int = 80, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.current_track: Optional[Track] = None
+        self._is_scrubbing = False
+        self._duration_ms = 0
+        self._muted = False
+
+        # Lazy-initialized on first playback so startup stays instant & silent
+        self.audio_output: Optional[QAudioOutput] = None
+        self.player: Optional[QMediaPlayer] = None
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 5, 8, 5)
+        layout.setSpacing(6)
+
+        self.prev_btn = QToolButton()
+        self.prev_btn.setIcon(
+            _theme_icon("media-skip-backward", QStyle.StandardPixmap.SP_MediaSkipBackward)
+        )
+        self.prev_btn.setToolTip("Previous Track")
+        self.prev_btn.clicked.connect(self.prev_requested.emit)
+
+        self.play_btn = QToolButton()
+        self.play_btn.setIcon(
+            _theme_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay)
+        )
+        self.play_btn.setToolTip("Play / Pause (Space)")
+        self.play_btn.clicked.connect(self.toggle_play_pause)
+
+        self.next_btn = QToolButton()
+        self.next_btn.setIcon(
+            _theme_icon("media-skip-forward", QStyle.StandardPixmap.SP_MediaSkipForward)
+        )
+        self.next_btn.setToolTip("Next Track")
+        self.next_btn.clicked.connect(self.next_requested.emit)
+
+        self.stop_btn = QToolButton()
+        self.stop_btn.setIcon(
+            _theme_icon("media-playback-stop", QStyle.StandardPixmap.SP_MediaStop)
+        )
+        self.stop_btn.setToolTip("Stop & Hide Player")
+        self.stop_btn.clicked.connect(self.stop_and_hide)
+
+        self.track_label = ElidedLabel("No track playing")
+        font = self.track_label.font()
+        font.setBold(True)
+        self.track_label.setFont(font)
+
+        self.seek_slider = SeekSlider(Qt.Orientation.Horizontal)
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.setMinimumWidth(180)
+        self.seek_slider.sliderPressed.connect(self._on_slider_pressed)
+        self.seek_slider.sliderReleased.connect(self._on_slider_released)
+        self.seek_slider.sliderMoved.connect(self._on_slider_moved)
+        self.seek_slider.seek_requested.connect(self._seek_to)
+
+        self.time_label = QLabel("0:00 / 0:00")
+        self.time_label.setMinimumWidth(88)
+        self.time_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+
+        self.auto_next_btn = QPushButton("Auto-Next")
+        self.auto_next_btn.setCheckable(True)
+        self.auto_next_btn.setChecked(False)
+        self.auto_next_btn.setToolTip("Automatically advance to the next track when finished")
+
+        self.mute_btn = QToolButton()
+        self.mute_btn.setIcon(
+            _theme_icon("audio-volume-high", QStyle.StandardPixmap.SP_MediaVolume)
+        )
+        self.mute_btn.setToolTip("Mute / Unmute")
+        self.mute_btn.clicked.connect(self.toggle_mute)
+
+        self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setFixedWidth(85)
+        clamped_vol = max(0, min(100, initial_volume))
+        self.vol_slider.setValue(clamped_vol)
+        self.vol_slider.valueChanged.connect(self._on_volume_changed)
+
+        layout.addWidget(self.prev_btn)
+        layout.addWidget(self.play_btn)
+        layout.addWidget(self.next_btn)
+        layout.addWidget(self.stop_btn)
+        layout.addWidget(self.track_label, 2)
+        layout.addWidget(self.seek_slider, 3)
+        layout.addWidget(self.time_label)
+        layout.addWidget(self.auto_next_btn)
+        layout.addWidget(self.mute_btn)
+        layout.addWidget(self.vol_slider)
+
+    def _ensure_player(self):
+        if self.player is not None:
+            return
+        self.audio_output = QAudioOutput(self)
+        self.audio_output.setVolume(self.vol_slider.value() / 100.0)
+        self.audio_output.setMuted(self._muted)
+        self.player = QMediaPlayer(self)
+        self.player.setAudioOutput(self.audio_output)
+        self.player.playbackStateChanged.connect(self._on_state_changed)
+        self.player.positionChanged.connect(self._on_position_changed)
+        self.player.durationChanged.connect(self._on_duration_changed)
+        self.player.mediaStatusChanged.connect(self._on_media_status_changed)
+        self.player.errorOccurred.connect(self._on_error)
+
+    def play_track(self, track: Track):
+        self._ensure_player()
+        self.current_track = track
+        artist_part = f"{track.artist} — " if track.artist else ""
+        spec_parts = [track.fmt]
+        if track.bitrate > 0:
+            spec_parts.append(f"{track.bitrate} kbps")
+        spec_str = " · ".join(p for p in spec_parts if p)
+        label_text = f"{artist_part}{track.title}"
+        if spec_str:
+            label_text += f"  [{spec_str}]"
+        self.track_label.set_full_text(label_text)
+
+        self.setVisible(True)
+        self.player.stop()
+        self.player.setSource(QUrl.fromLocalFile(track.abs_path))
+        self.player.play()
+
+    def toggle_play_pause(self):
+        if self.current_track is None or self.player is None:
+            return
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        else:
+            if not self.isVisible():
+                self.setVisible(True)
+            self.player.play()
+
+    def stop_and_hide(self):
+        self.shutdown()
+        self.setVisible(False)
+
+    def shutdown(self):
+        """Stops playback and releases any open file handle cleanly."""
+        if self.player is not None:
+            self.player.stop()
+            self.player.setSource(QUrl())
+        self.current_track = None
+        self._duration_ms = 0
+        self.seek_slider.setRange(0, 0)
+        self.time_label.setText("0:00 / 0:00")
+
+    def toggle_mute(self):
+        self._muted = not self._muted
+        if self.audio_output is not None:
+            self.audio_output.setMuted(self._muted)
+        self._update_volume_icon()
+
+    def _on_volume_changed(self, value: int):
+        if self._muted and value > 0:
+            self._muted = False
+            if self.audio_output is not None:
+                self.audio_output.setMuted(False)
+        if self.audio_output is not None:
+            self.audio_output.setVolume(value / 100.0)
+        self._update_volume_icon()
+        self.volume_changed.emit(value)
+
+    def _update_volume_icon(self):
+        if self._muted or self.vol_slider.value() == 0:
+            self.mute_btn.setIcon(
+                _theme_icon("audio-volume-muted", QStyle.StandardPixmap.SP_MediaVolumeMuted)
+            )
+        else:
+            self.mute_btn.setIcon(
+                _theme_icon("audio-volume-high", QStyle.StandardPixmap.SP_MediaVolume)
+            )
+
+    def _on_state_changed(self, state: QMediaPlayer.PlaybackState):
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            self.play_btn.setIcon(
+                _theme_icon("media-playback-pause", QStyle.StandardPixmap.SP_MediaPause)
+            )
+        else:
+            self.play_btn.setIcon(
+                _theme_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay)
+            )
+
+    def _on_duration_changed(self, duration_ms: int):
+        self._duration_ms = max(0, duration_ms)
+        self.seek_slider.setRange(0, self._duration_ms)
+        pos = self.player.position() if self.player is not None else 0
+        self._update_time_label(pos)
+
+    def _on_position_changed(self, pos_ms: int):
+        if not self._is_scrubbing:
+            self.seek_slider.setValue(pos_ms)
+            self._update_time_label(pos_ms)
+
+    def _on_slider_pressed(self):
+        self._is_scrubbing = True
+
+    def _on_slider_moved(self, pos_ms: int):
+        self._update_time_label(pos_ms)
+
+    def _on_slider_released(self):
+        self._is_scrubbing = False
+        self._seek_to(self.seek_slider.value())
+
+    def _seek_to(self, pos_ms: int):
+        if self.player is not None:
+            self.player.setPosition(max(0, pos_ms))
+        self._update_time_label(pos_ms)
+
+    def _update_time_label(self, pos_ms: int):
+        dur = self._duration_ms
+        if dur <= 0 and self.current_track and self.current_track.duration > 0:
+            dur = self.current_track.duration * 1000
+        self.time_label.setText(f"{_fmt_ms(pos_ms)} / {_fmt_ms(dur)}")
+
+    def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus):
+        if status == QMediaPlayer.MediaStatus.EndOfMedia and self.auto_next_btn.isChecked():
+            self.next_requested.emit()
+
+    def _on_error(self, _error, error_string: str):
+        if self.current_track and error_string:
+            self.track_label.set_full_text(
+                f"Cannot preview {self.current_track.fmt}: {error_string}"
+            )

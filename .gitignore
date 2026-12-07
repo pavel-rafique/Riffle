@@ -1,0 +1,23 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local personal desktop launcher & notes (not part of repo)
+Riffle.desktop
+agy ses.txt
+
+# Editor & OS metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Accidental local playlists
+*.m3u
+*.m3u8
