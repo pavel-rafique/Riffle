@@ -1,0 +1,1152 @@
+import os
+import sys
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Point XDG_DATA_HOME to a temp dir during tests so QFile.moveToTrash never touches real user Trash
+_TEST_XDG_DIR = tempfile.TemporaryDirectory()
+os.environ["XDG_DATA_HOME"] = _TEST_XDG_DIR.name
+
+APP_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(APP_DIR))
+
+from mutagen.id3 import APIC, COMM, ID3, TALB, TCOM, TCON, TDOR, TDRC, TIT2, TLAN, TPE1, TPE2, TPOS, TRCK, TXXX
+from mutagen.mp4 import MP4FreeForm
+from PyQt6.QtCore import QSettings, Qt
+from PyQt6.QtGui import QColor, QImage
+from PyQt6.QtWidgets import QApplication
+
+import main as entrypoint_main
+from riffle.file_ops import TransferWorker, TrashWorker, check_disk_space, sha256_file
+from riffle.tag_editor import (
+    _apply_artwork_to_audio,
+    _apply_mp4_changes,
+    _apply_vorbis_or_ape_changes,
+    _atomic_mutate_track,
+    atomic_set_track_artwork,
+    atomic_update_track_tags,
+    extract_track_artwork,
+    prepare_artwork_payload,
+)
+from riffle.app import (
+    ArtworkThumb,
+    MainWindow,
+    PlaylistDialog,
+    TransferDialog,
+    UNTAGGED_FILTER,
+    build_artist_album_text,
+    build_release_date_query,
+    build_web_lookup_url,
+    load_app_icon,
+    parse_duration_input,
+    parse_search_query,
+)
+from riffle.playlist import (
+    analyze_playlist_update,
+    append_to_playlist,
+    create_playlist,
+    detect_playlist_settings,
+    resolve_playlist_tracks,
+)
+from riffle.scanner import ScanWorker, Track, _TagReader, _detect_format_and_quality, read_track_metadata
+
+app = QApplication.instance() or QApplication(sys.argv)
+
+
+def _write_silent_wav(path: Path, seconds: int = 1, sample_rate: int = 44100, sampwidth: int = 2):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(sampwidth)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00" * (sample_rate * 2 * sampwidth * seconds))
+
+
+def _make_track(**overrides) -> Track:
+    defaults = dict(
+        abs_path="/tmp/lib/Artist/Album/01 Song.flac",
+        rel_path="Artist/Album/01 Song.flac",
+        title="Song",
+        artist="Artist",
+        album_artist="Artist",
+        album="Album",
+        composer="Composer",
+        genre="Rock",
+        language="English",
+        comment="Original Pressing",
+        year=1979,
+        raw_date="1979",
+        track_num=1,
+        disc_num=1,
+        fmt="FLAC",
+        is_lossless=True,
+        is_hires=False,
+        bitrate=950,
+        sample_rate=44100,
+        bit_depth=16,
+        duration=240,
+        size=28_000_000,
+        has_cover=True,
+    )
+    defaults.update(overrides)
+    return Track(**defaults)
+
+
+class TestScannerAndTags(unittest.TestCase):
+    def test_wav_id3_language_multi_tags_and_zero_tdor_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp) / "Library"
+            mp3_path = lib / "Rock" / "03 Test.mp3"
+            mp3_path.parent.mkdir(parents=True, exist_ok=True)
+            mp3_frame = bytes([0xFF, 0xFB, 0x90, 0x64]) + b"\x00" * 413
+            mp3_path.write_bytes(mp3_frame * 80)
+
+            tags = ID3()
+            tags.add(TIT2(encoding=3, text=["Echoes of Time"]))
+            tags.add(TPE1(encoding=3, text=["Pink Floyd", "Guest"]))
+            tags.add(TPE2(encoding=3, text=["Pink Floyd"]))
+            tags.add(TALB(encoding=3, text=["Meddle"]))
+            tags.add(TCOM(encoding=3, text=["Gilmour; Wright"]))
+            tags.add(TCON(encoding=3, text=["Progressive Rock", "Psychedelic"]))
+            tags.add(TLAN(encoding=3, text=["English"]))
+            tags.add(TDOR(encoding=3, text=["0000"]))
+            tags.add(TDRC(encoding=3, text=["1971-10-31"]))
+            tags.add(TRCK(encoding=3, text=["6/6"]))
+            tags.add(TPOS(encoding=3, text=["1/1"]))
+            tags.add(COMM(encoding=3, lang="eng", desc="iTunNORM", text=["00001234"]))
+            tags.add(COMM(encoding=3, lang="eng", desc="", text=["UK First Issue"]))
+            tags.add(
+                APIC(
+                    encoding=3,
+                    mime="image/png",
+                    type=3,
+                    desc="Cover",
+                    data=b"\x89PNG\r\n\x1a\n",
+                )
+            )
+            tags.save(str(mp3_path))
+
+            trk = read_track_metadata(mp3_path, lib)
+            self.assertEqual(trk.title, "Echoes of Time")
+            self.assertEqual(trk.artist, "Pink Floyd; Guest")
+            self.assertEqual(trk.language, "English")
+            self.assertEqual(trk.comment, "UK First Issue")
+            self.assertEqual(trk.year, 1971)
+            self.assertEqual(trk.track_num, 6)
+            self.assertTrue(trk.has_cover)
+
+    def test_mp4_freeform_language_trkn_and_alac_detection(self):
+        class DummyAudio:
+            def __init__(self, tags, pictures=None):
+                self.tags = tags
+                self.pictures = pictures or []
+
+        class DummyInfo:
+            def __init__(self, codec):
+                self.codec = codec
+
+        mp4_tags = {
+            "\xa9nam": ["Merry Christmas Mr. Lawrence"],
+            "----:com.apple.iTunes:LANGUAGE": [MP4FreeForm(b"Japanese")],
+            "trkn": [(5, 12)],
+            "disk": [(2, 2)],
+            "covr": [b"fakejpeg"],
+        }
+        reader = _TagReader(DummyAudio(mp4_tags))
+        self.assertEqual(
+            reader.get_str(
+                exact_keys=("TLAN", "elng", "\xa9lan"),
+                lower_keys=("language", "lang"),
+                custom_keys=("language", "lang"),
+            ),
+            "Japanese",
+        )
+        self.assertEqual(reader.get_num(exact_keys=("trkn",)), 5)
+        self.assertEqual(reader.get_num(exact_keys=("disk",)), 2)
+
+        fmt_alac, lossless_alac, hires_alac = _detect_format_and_quality(
+            ".m4a", DummyInfo("alac"), 96000, 24
+        )
+        self.assertEqual((fmt_alac, lossless_alac, hires_alac), ("ALAC", True, True))
+
+
+class TestAtomicTagAndArtworkEditor(unittest.TestCase):
+    def test_atomic_tag_roundtrip_rollback_and_artwork_add_remove(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Lib"
+            mp3_path = lib / "Rock" / "03 Test.mp3"
+            mp3_path.parent.mkdir(parents=True, exist_ok=True)
+            mp3_frame = bytes([0xFF, 0xFB, 0x90, 0x64]) + b"\x00" * 413
+            mp3_path.write_bytes(mp3_frame * 100)
+
+            # Synthesize a 320x320 PNG cover image & a BMP image via QImage
+            png_path = root / "cover.png"
+            bmp_path = root / "cover.bmp"
+            qimg = QImage(320, 320, QImage.Format.Format_RGB32)
+            qimg.fill(QColor(40, 120, 200))
+            self.assertTrue(qimg.save(str(png_path), "PNG"))
+            self.assertTrue(qimg.save(str(bmp_path), "BMP"))
+
+            # Initialize MP3 with existing cover art, TDOR=2011, TXXX:LANGUAGE, TRCK=3/10
+            tags = ID3()
+            tags.add(TIT2(encoding=3, text=["Old Title"]))
+            tags.add(TPE1(encoding=3, text=["Old Artist"]))
+            tags.add(TDOR(encoding=3, text=["2011"]))
+            tags.add(TRCK(encoding=3, text=["3/10"]))
+            tags.add(TXXX(encoding=3, desc="LANGUAGE", text=["OldLang"]))
+            tags.add(
+                APIC(
+                    encoding=3,
+                    mime="image/png",
+                    type=3,
+                    desc="Cover",
+                    data=png_path.read_bytes(),
+                )
+            )
+            tags.save(str(mp3_path))
+
+            trk0 = read_track_metadata(mp3_path, lib)
+            self.assertTrue(trk0.has_cover)
+            self.assertEqual(trk0.year, 2011)
+
+            # 1. Atomic text tag edit must preserve APIC cover art & update all 11 fields
+            trk1 = atomic_update_track_tags(
+                trk0,
+                {
+                    "title": "New Title",
+                    "artist": "Pink Floyd; Guest",
+                    "album_artist": "Pink Floyd",
+                    "album": "Animals",
+                    "composer": "Roger Waters",
+                    "genre": "Progressive Rock; Art Rock",
+                    "language": "English",
+                    "comment": "1977 UK Pressing",
+                    "date": "1977",
+                    "track_num": "4",
+                    "disc_num": "1",
+                },
+                library_root=lib,
+            )
+            self.assertEqual(trk1.title, "New Title")
+            self.assertEqual(trk1.artist, "Pink Floyd; Guest")
+            self.assertEqual(trk1.album_artist, "Pink Floyd")
+            self.assertEqual(trk1.album, "Animals")
+            self.assertEqual(trk1.composer, "Roger Waters")
+            self.assertEqual(trk1.genre, "Progressive Rock; Art Rock")
+            self.assertEqual(trk1.language, "English")
+            self.assertEqual(trk1.comment, "1977 UK Pressing")
+            self.assertEqual(trk1.year, 1977)
+            self.assertEqual(trk1.track_num, 4)
+            self.assertEqual(trk1.disc_num, 1)
+            self.assertTrue(trk1.has_cover)
+            # No leftover .riffle_tmp files
+            self.assertEqual(list(mp3_path.parent.glob("*.riffle_tmp*")), [])
+
+            # 2. Rollback safety: mid-save error must leave file byte-for-byte identical
+            hash_before = sha256_file(mp3_path)
+            with self.assertRaises(RuntimeError):
+                _atomic_mutate_track(
+                    trk1,
+                    lambda _a: (_ for _ in ()).throw(RuntimeError("Simulated failure")),
+                    lib,
+                )
+            self.assertEqual(sha256_file(mp3_path), hash_before)
+            self.assertEqual(list(mp3_path.parent.glob("*.riffle_tmp*")), [])
+
+            # 3. Remove cover artwork -> has_cover becomes False, text tags stay intact!
+            trk_no_art = atomic_set_track_artwork(trk1, None, library_root=lib)
+            self.assertFalse(trk_no_art.has_cover)
+            self.assertIsNone(extract_track_artwork(mp3_path))
+            self.assertEqual(trk_no_art.title, "New Title")
+            self.assertEqual(trk_no_art.year, 1977)
+
+            # 4. Embed BMP artwork (auto-converted to lossless PNG) into untagged WAV
+            wav_path = lib / "Wave" / "01 Untagged.wav"
+            _write_silent_wav(wav_path, seconds=1)
+            wav_trk0 = read_track_metadata(wav_path, lib)
+            self.assertFalse(wav_trk0.has_cover)
+
+            art_payload = prepare_artwork_payload(bmp_path)
+            self.assertEqual(art_payload.mime, "image/png")
+            self.assertEqual((art_payload.width, art_payload.height), (320, 320))
+
+            wav_trk1 = atomic_set_track_artwork(wav_trk0, art_payload, library_root=lib)
+            self.assertTrue(wav_trk1.has_cover)
+            extracted = extract_track_artwork(wav_path)
+            self.assertIsNotNone(extracted)
+            self.assertEqual((extracted.width, extracted.height, extracted.mime), (320, 320, "image/png"))
+
+            # 5. Direct F2 setData + ArtworkPanel integration in MainWindow
+            settings = QSettings(str(root / "f2.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.library_root = str(lib)
+            win.on_scan_finished([trk_no_art, wav_trk1])
+
+            # Select MP3 row and edit Language via F2 (proxy.setData EditRole)
+            for r in range(win.proxy.rowCount()):
+                p_idx = win.proxy.index(r, 5)  # Language column
+                cand = win._track_from_proxy_index(p_idx)
+                if cand and cand.abs_path == trk_no_art.abs_path:
+                    win.table.selectRow(r)
+                    ok = win.proxy.setData(p_idx, "Bangla", Qt.ItemDataRole.EditRole)
+                    self.assertTrue(ok)
+                    break
+
+            # Pump event loop for QTimer.singleShot(0) + MetadataWriteWorker
+            for _ in range(40):
+                app.processEvents()
+                if win.meta_worker and win.meta_worker.isRunning():
+                    win.meta_worker.wait(50)
+            app.processEvents()
+
+            refreshed_disk = read_track_metadata(mp3_path, lib)
+            self.assertEqual(refreshed_disk.language, "Bangla")
+            self.assertGreaterEqual(win.language_combo.findText("Bangla"), 0)
+
+            # Test setting artwork on selected MP3 directly through MainWindow.set_artwork_from_path
+            win.set_artwork_from_path(png_path)
+            for _ in range(40):
+                app.processEvents()
+                if win.meta_worker and win.meta_worker.isRunning():
+                    win.meta_worker.wait(50)
+            app.processEvents()
+
+            self.assertIsNotNone(win.artwork_panel.current_payload)
+            self.assertEqual(win.artwork_panel.current_payload.width, 320)
+            win.close()
+
+    def test_real_flac_and_opus_tag_and_artwork_roundtrip(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "FlacLib"
+            wav_src = root / "seed.wav"
+            _write_silent_wav(wav_src, seconds=1, sample_rate=44100, sampwidth=2)
+
+            flac_path = lib / "Album" / "01 RealTrack.flac"
+            opus_path = lib / "Album" / "02 RealOpus.opus"
+            flac_path.parent.mkdir(parents=True, exist_ok=True)
+
+            subprocess.run(
+                ["/usr/bin/flac", "--silent", "-o", str(flac_path), str(wav_src)],
+                stdin=subprocess.DEVNULL,
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "/usr/bin/ffmpeg",
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(wav_src),
+                    "-c:a",
+                    "libopus",
+                    str(opus_path),
+                ],
+                stdin=subprocess.DEVNULL,
+                check=True,
+            )
+
+            cover_jpg = root / "cover.jpg"
+            img = QImage(500, 500, QImage.Format.Format_RGB32)
+            img.fill(QColor(180, 60, 90))
+            self.assertTrue(img.save(str(cover_jpg), "JPG"))
+            payload = prepare_artwork_payload(cover_jpg)
+            self.assertEqual(payload.mime, "image/jpeg")
+
+            for audio_file in (flac_path, opus_path):
+                t0 = read_track_metadata(audio_file, lib)
+                self.assertFalse(t0.has_cover)
+
+                t1 = atomic_update_track_tags(
+                    t0,
+                    {
+                        "title": "Oniket Prantor",
+                        "artist": "Artcell",
+                        "album": "Oniket Prantor",
+                        "language": "Bangla",
+                        "genre": "Progressive Metal; Rock",
+                        "date": "2006",
+                        "track_num": "1/10",
+                        "composer": "Artcell",
+                        "comment": "Studio Master",
+                    },
+                    library_root=lib,
+                )
+                self.assertEqual(t1.title, "Oniket Prantor")
+                self.assertEqual(t1.language, "Bangla")
+                self.assertEqual(t1.genre, "Progressive Metal; Rock")
+                self.assertEqual(t1.year, 2006)
+                self.assertEqual(t1.track_num, 1)
+
+                # Embed JPEG cover art
+                t2 = atomic_set_track_artwork(t1, payload, library_root=lib)
+                self.assertTrue(t2.has_cover)
+                ext_art = extract_track_artwork(audio_file)
+                self.assertIsNotNone(ext_art)
+                self.assertEqual((ext_art.width, ext_art.height, ext_art.mime), (500, 500, "image/jpeg"))
+
+                # Remove cover art and confirm tags remain untouched
+                t3 = atomic_set_track_artwork(t2, None, library_root=lib)
+                self.assertFalse(t3.has_cover)
+                self.assertIsNone(extract_track_artwork(audio_file))
+                self.assertEqual(t3.language, "Bangla")
+                self.assertEqual(t3.year, 2006)
+                self.assertEqual(list(audio_file.parent.glob("*.riffle_tmp*")), [])
+
+
+class TestCopyMoveTrashAndPlaylists(unittest.TestCase):
+    def test_sd_card_playlist_and_copy_same_file_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sd_card = root / "SD_Music"
+            f1 = sd_card / "Art1" / "Alb1" / "01 One.wav"
+            f2 = sd_card / "Art2" / "Alb2" / "02 Two.wav"
+            _write_silent_wav(f1, seconds=1)
+            _write_silent_wav(f2, seconds=1)
+
+            t1 = _make_track(
+                abs_path=str(f1),
+                rel_path="Art1/Alb1/01 One.wav",
+                title="One",
+                size=f1.stat().st_size,
+            )
+            t2 = _make_track(
+                abs_path=str(f2),
+                rel_path="Art2/Alb2/02 Two.wav",
+                title="Two",
+                size=f2.stat().st_size,
+            )
+
+            # Saving playlist directly inside SD card folder is now permitted
+            pl_inside = sd_card / "Playlists" / "favorites.m3u8"
+            create_playlist(
+                output_path=pl_inside,
+                tracks=[t1],
+                library_root=sd_card,
+                custom_prefix="",
+                relative_to_dir=pl_inside.parent,
+            )
+            self.assertTrue(pl_inside.is_file())
+            matched, unmatched = resolve_playlist_tracks(pl_inside, [t1, t2])
+            self.assertEqual(matched, [t1])
+            self.assertEqual(unmatched, [])
+
+            # Self-overwrite guard: copying onto the exact same path must skip without truncating
+            orig_size = f1.stat().st_size
+            same_worker = TransferWorker([t1], str(sd_card), mode="copy", preserve_structure=True)
+            res = []
+            same_worker.finished_transfer.connect(lambda *args: res.append(args))
+            same_worker.run()
+            succeeded, skipped, failed, errors, _, _ = res[0]
+            self.assertEqual((succeeded, skipped, failed, errors), (0, 1, 0, []))
+            self.assertEqual(f1.stat().st_size, orig_size)
+
+    def test_verified_move_and_mismatch_protection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "Source"
+            dst_dir = root / "Archive"
+
+            f1 = src_dir / "Artist" / "01 SongA.bin"
+            f2 = src_dir / "Artist" / "02 SongB.bin"
+            f1.parent.mkdir(parents=True, exist_ok=True)
+            payload_a = os.urandom(256 * 1024)
+            payload_b = os.urandom(128 * 1024)
+            f1.write_bytes(payload_a)
+            f2.write_bytes(payload_b)
+            expected_hash_a = sha256_file(f1)
+
+            t1 = _make_track(
+                abs_path=str(f1),
+                rel_path="Artist/01 SongA.bin",
+                title="SongA",
+                size=len(payload_a),
+            )
+            t2 = _make_track(
+                abs_path=str(f2),
+                rel_path="Artist/02 SongB.bin",
+                title="SongB",
+                size=len(payload_b),
+            )
+
+            # Plant a DIFFERENT file at SongB's destination with skip_existing=True:
+            # Move MUST refuse to delete f2!
+            conflict_dst = dst_dir / "Artist" / "02 SongB.bin"
+            conflict_dst.parent.mkdir(parents=True, exist_ok=True)
+            conflict_dst.write_bytes(b"DIFFERENT_BYTES" * 100)
+
+            mv_worker = TransferWorker(
+                [t1, t2],
+                str(dst_dir),
+                mode="move",
+                preserve_structure=True,
+                skip_existing=True,
+            )
+            mv_res = []
+            mv_worker.finished_transfer.connect(lambda *args: mv_res.append(args))
+            mv_worker.run()
+
+            succeeded, skipped, failed, errors, dest_entries, moved_pairs = mv_res[0]
+            self.assertEqual(succeeded, 1)
+            self.assertEqual(failed, 1)
+            self.assertEqual(len(errors), 1)
+
+            # f1 was verified and permanently deleted from source
+            moved_f1 = dst_dir / "Artist" / "01 SongA.bin"
+            self.assertFalse(f1.exists())
+            self.assertTrue(moved_f1.is_file())
+            self.assertEqual(sha256_file(moved_f1), expected_hash_a)
+            self.assertEqual(moved_pairs, [(str(f1), moved_f1.resolve())])
+
+            # f2 was kept 100% intact because destination had different content!
+            self.assertTrue(f2.is_file())
+            self.assertEqual(f2.read_bytes(), payload_b)
+
+    def test_move_to_trash_worker_and_restoration_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            song = Path(tmp) / "TrashMe.flac"
+            song.write_bytes(b"FLAC_TEST_DATA")
+            t = _make_track(abs_path=str(song), rel_path="TrashMe.flac", size=14)
+
+            tw = TrashWorker([t])
+            res = []
+            tw.finished_trash.connect(lambda *args: res.append(args))
+            tw.run()
+
+            trashed, failed, errors, paths = res[0]
+            self.assertEqual((trashed, failed, errors), (1, 0, []))
+            self.assertEqual(paths, [str(song)])
+            self.assertFalse(song.exists())
+
+            # Verify FreeDesktop Trash info & file exist in temp XDG_DATA_HOME
+            trash_files_dir = Path(_TEST_XDG_DIR.name) / "Trash" / "files"
+            trash_info_dir = Path(_TEST_XDG_DIR.name) / "Trash" / "info"
+            self.assertTrue((trash_files_dir / "TrashMe.flac").is_file())
+            self.assertTrue((trash_info_dir / "TrashMe.flac.trashinfo").is_file())
+
+
+class TestHeadlessUI4ColGridAndMultiColumnCrate(unittest.TestCase):
+    def test_editable_folder_4col_filters_multicolumn_crate_and_model_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ini_path = str(root / "riffle_ui.ini")
+            settings = QSettings(ini_path, QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+
+            # Verify folder_edit is editable and label has no '(Read-Only)'
+            self.assertFalse(win.folder_edit.isReadOnly())
+            self.assertEqual(win.crate_panel.save_pl_btn.text(), "Save Playlist...")
+            self.assertEqual(win.crate_panel.tree.columnCount(), 7)
+
+            t_en_1 = _make_track(
+                abs_path=str(root / "lib/Rock/04 Time.flac"),
+                rel_path="Rock/04 Time.flac",
+                title="Time",
+                artist="Pink Floyd",
+                album="Dark Side",
+                language="English",
+                year=1973,
+                track_num=4,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=True,
+                bitrate=2800,
+                sample_rate=96000,
+                bit_depth=24,
+                duration=413,
+            )
+            t_bn = _make_track(
+                abs_path=str(root / "lib/Bangla/01 Oniket.mp3"),
+                rel_path="Bangla/01 Oniket.mp3",
+                title="Oniket Prantor",
+                artist="Artcell",
+                album="Onno Shomoy",
+                language="Bangla",
+                year=2006,
+                track_num=1,
+                fmt="MP3",
+                is_lossless=False,
+                is_hires=False,
+                bitrate=192,
+                sample_rate=44100,
+                bit_depth=0,
+                duration=980,
+                has_cover=False,
+            )
+            t_dsd = _make_track(
+                abs_path=str(root / "lib/Jazz/01 So What.dsf"),
+                rel_path="Jazz/01 So What.dsf",
+                title="So What",
+                artist="Miles Davis",
+                album="Kind of Blue",
+                language="",
+                year=None,
+                track_num=1,
+                fmt="DSF",
+                is_lossless=True,
+                is_hires=True,
+                bitrate=5645,
+                sample_rate=2822400,
+                bit_depth=1,
+                duration=562,
+                has_cover=False,
+            )
+
+            win.library_root = str(root / "lib")
+            (root / "lib").mkdir(parents=True, exist_ok=True)
+            win.on_scan_finished([t_en_1, t_bn, t_dsd])
+            self.assertEqual(win.proxy.rowCount(), 3)
+
+            # Test unified Audio Spec combo
+            win.audio_spec_combo.setCurrentText("Lossy Only")
+            self.assertEqual(win.proxy.rowCount(), 1)
+            win.audio_spec_combo.setCurrentText("DSD (.dsf / .dff)")
+            self.assertEqual(win.proxy.rowCount(), 1)
+            win.audio_spec_combo.setCurrentText("24-bit+")
+            self.assertEqual(win.proxy.rowCount(), 1)
+            win.clear_filters()
+            self.assertEqual(win.proxy.rowCount(), 3)
+
+            # Add 2 songs to Multi-Column Crate and check numbering & reordering
+            win.crate_panel.add_tracks([t_en_1, t_bn])
+            self.assertEqual(win.crate_panel.count(), 2)
+            self.assertEqual(win.crate_panel.tree.topLevelItem(0).text(0), "1")
+            self.assertEqual(win.crate_panel.tree.topLevelItem(0).text(1), "Time")
+            self.assertEqual(win.crate_panel.tree.topLevelItem(1).text(0), "2")
+            self.assertEqual(win.crate_panel.tree.topLevelItem(1).text(1), "Oniket Prantor")
+
+            # Move row 2 up to row 1 and verify '#' column renumbers 1, 2 automatically
+            win.crate_panel.tree.topLevelItem(1).setSelected(True)
+            win.crate_panel._move_selected(-1)
+            self.assertEqual(win.crate_panel.tree.topLevelItem(0).text(0), "1")
+            self.assertEqual(win.crate_panel.tree.topLevelItem(0).text(1), "Oniket Prantor")
+            self.assertEqual(win.crate_panel.tree.topLevelItem(1).text(0), "2")
+            self.assertEqual(win.crate_panel.tree.topLevelItem(1).text(1), "Time")
+
+            # Simulate moving t_en_1 INSIDE library_root subfolder vs outside library_root
+            new_inside = root / "lib" / "Prog" / "04 Time.flac"
+            win._on_tracks_moved([(t_en_1.abs_path, new_inside)])
+            self.assertEqual(win.model.rowCount(), 3)  # Kept & updated in-place!
+            updated_rels = {t.rel_path for t in win.model.all_tracks()}
+            self.assertIn("Prog/04 Time.flac", updated_rels)
+
+            # End-to-end threaded trash_selected_tracks test (catches QThread signal races!)
+            from unittest.mock import patch
+            from PyQt6.QtWidgets import QMessageBox
+
+            real_trash_file = root / "lib" / "Jazz" / "01 So What.dsf"
+            real_trash_file.parent.mkdir(parents=True, exist_ok=True)
+            real_trash_file.write_bytes(b"DSD_TEST_AUDIO")
+
+            # Select the row corresponding to t_dsd in the proxy table
+            for r in range(win.proxy.rowCount()):
+                idx = win.proxy.index(r, 0)
+                trk = win._track_from_proxy_index(idx)
+                if trk and trk.abs_path == t_dsd.abs_path:
+                    win.table.selectRow(r)
+                    break
+
+            with patch.object(
+                QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
+            ):
+                win.trash_selected_tracks()
+                while win.trash_worker and win.trash_worker.isRunning():
+                    app.processEvents()
+                app.processEvents()
+
+            self.assertFalse(real_trash_file.exists())
+            self.assertEqual(win.model.rowCount(), 3)
+            self.assertTrue(win.model.is_trashed(t_dsd.abs_path))
+            self.assertEqual(win.model.trashed_count(), 1)
+            dsd_src_row = [
+                i for i, t in enumerate(win.model.all_tracks()) if t.abs_path == t_dsd.abs_path
+            ][0]
+            bg_brush = win.model.data(win.model.index(dsd_src_row, 1), Qt.ItemDataRole.BackgroundRole)
+            fg_brush = win.model.data(win.model.index(dsd_src_row, 1), Qt.ItemDataRole.ForegroundRole)
+            self.assertIsNotNone(bg_brush)
+            self.assertGreater(bg_brush.color().red(), bg_brush.color().green())
+            self.assertIsNotNone(fg_brush)
+            self.assertGreater(fg_brush.color().red(), fg_brush.color().green())
+            # Selecting all visible skips trashed rows for file/playlist actions
+            win.table.selectAll()
+            self.assertEqual(len(win.selected_tracks()), 2)
+            # Rescanning clears the trashed state
+            win.on_scan_finished([t_en_1, t_bn])
+            self.assertEqual(win.model.trashed_count(), 0)
+            self.assertEqual(win.model.rowCount(), 2)
+
+            # Regression test: scanning long filenames & long genre/language tags
+            # must NEVER widen MainWindow or raise its minimumSizeHint!
+            win.resize(1100, 700)
+            win.show()
+            app.processEvents()
+            width_before = win.width()
+            min_hint_before = win.minimumSizeHint().width()
+
+            win.scan_progress.setVisible(True)
+            win.cancel_scan_btn.setVisible(True)
+            win._on_scan_progress(512, 1014, "04 - " + ("Super_Long_Track_Filename_" * 12) + ".flac")
+            app.processEvents()
+            self.assertEqual(win.width(), width_before)
+            self.assertLessEqual(win.minimumSizeHint().width(), width_before)
+
+            long_tag_track = _make_track(
+                abs_path=str(root / "lib/Long.flac"),
+                rel_path="Long.flac",
+                genre="Progressive Rock / " + ("Symphonic Art Rock " * 10),
+                language="English / " + ("Multilingual Extended Edition " * 8),
+            )
+            win.on_scan_finished([t_en_1, t_bn, long_tag_track])
+            app.processEvents()
+            self.assertEqual(win.width(), width_before)
+            self.assertEqual(win.minimumSizeHint().width(), min_hint_before)
+
+            win.close()
+
+
+class TestThumbnailAndDialogRegressions(unittest.TestCase):
+    def test_always_visible_thumbnail_and_click_toggles_artwork_panel(self):
+        from PyQt6.QtCore import QEvent, QPointF
+        from PyQt6.QtGui import QMouseEvent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Lib"
+            png = root / "c.png"
+            qimg = QImage(300, 300, QImage.Format.Format_RGB32)
+            qimg.fill(QColor(200, 80, 60))
+            self.assertTrue(qimg.save(str(png), "PNG"))
+
+            with_art = lib / "A" / "01 WithArt.wav"
+            no_art = lib / "A" / "02 NoArt.wav"
+            _write_silent_wav(with_art, seconds=1)
+            _write_silent_wav(no_art, seconds=1)
+            t_art = atomic_set_track_artwork(
+                read_track_metadata(with_art, lib), prepare_artwork_payload(png), library_root=lib
+            )
+            t_none = read_track_metadata(no_art, lib)
+
+            settings = QSettings(str(root / "thumb.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.library_root = str(lib)
+            win.on_scan_finished([t_art, t_none])
+            win.show()
+            app.processEvents()
+
+            # Hide the Artwork sidebar: thumbnail must STILL update on selection change
+            win.toggle_artwork_btn.setChecked(False)
+            self.assertFalse(win.artwork_panel.isVisible())
+
+            def select_path(p: str):
+                for r in range(win.proxy.rowCount()):
+                    trk = win._track_from_proxy_index(win.proxy.index(r, 0))
+                    if trk and trk.abs_path == p:
+                        win.table.selectRow(r)
+                        return
+                self.fail("row not found")
+
+            def left_click_thumb():
+                ev = QMouseEvent(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(10, 10),
+                    QPointF(10, 10),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                win.artwork_thumb.mousePressEvent(ev)
+                app.processEvents()
+
+            select_path(t_art.abs_path)
+            win._artwork_timer.stop()
+            win._refresh_artwork_panel()
+            self.assertIsNotNone(win.artwork_thumb._orig_pixmap)
+            self.assertEqual(
+                (win.artwork_thumb.width(), win.artwork_thumb.height()),
+                (ArtworkThumb.SIZE, ArtworkThumb.SIZE),
+            )
+
+            # Timer path (no sidebar) also schedules a refresh
+            win._schedule_artwork_refresh()
+            self.assertTrue(win._artwork_timer.isActive())
+
+            # Clicking the thumbnail opens the Cover Artwork panel (identical to Artwork button)
+            left_click_thumb()
+            self.assertTrue(win.toggle_artwork_btn.isChecked())
+            self.assertTrue(win.artwork_panel.isVisible())
+            self.assertIsNotNone(win.artwork_panel.current_payload)
+            self.assertEqual(
+                (win.artwork_panel.current_payload.width, win.artwork_panel.current_payload.height),
+                (300, 300),
+            )
+
+            # Clicking again hides the Cover Artwork panel
+            left_click_thumb()
+            self.assertFalse(win.toggle_artwork_btn.isChecked())
+            self.assertFalse(win.artwork_panel.isVisible())
+
+            # Track without artwork -> placeholder, AND click STILL opens Cover Artwork panel!
+            select_path(t_none.abs_path)
+            win._artwork_timer.stop()
+            win._refresh_artwork_panel()
+            self.assertIsNone(win.artwork_thumb._orig_pixmap)
+            left_click_thumb()
+            self.assertTrue(win.toggle_artwork_btn.isChecked())
+            self.assertTrue(win.artwork_panel.isVisible())
+            self.assertIsNone(win.artwork_panel.current_payload)
+            win.close()
+
+    def test_playlist_dialog_radio_separator_and_remembered_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "pl.ini"), QSettings.Format.IniFormat)
+            f1 = root / "lib" / "A" / "01 One.wav"
+            _write_silent_wav(f1, seconds=1)
+            t1 = _make_track(abs_path=str(f1), rel_path="A/01 One.wav", title="One")
+            out = root / "out" / "mix.m3u8"
+
+            d1 = PlaylistDialog("create", [t1], [t1], str(root / "lib"), settings)
+            self.assertFalse(hasattr(d1, "sep_combo"))
+            self.assertTrue(d1.sep_auto_rb.isChecked())
+            d1.prefix_combo.setCurrentText("A:\\Music")
+            d1.sep_back_rb.setChecked(True)
+            d1.extinf_cb.setChecked(False)
+            d1.crlf_cb.setChecked(True)
+            d1.target_edit.setText(str(out))
+            from unittest.mock import patch
+            from PyQt6.QtWidgets import QMessageBox
+
+            with patch.object(
+                QMessageBox,
+                "information",
+                staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok),
+            ):
+                d1._execute()
+            self.assertTrue(out.is_file())
+            self.assertIn("A:\\Music\\A\\01 One.wav", out.read_text(encoding="utf-8"))
+
+            # Re-open: every option and the last path must be restored
+            d2 = PlaylistDialog("create", [t1], [t1], str(root / "lib"), settings)
+            self.assertEqual(d2.prefix_combo.currentText(), "A:\\Music")
+            self.assertTrue(d2.sep_back_rb.isChecked())
+            self.assertFalse(d2.extinf_cb.isChecked())
+            self.assertTrue(d2.crlf_cb.isChecked())
+            self.assertEqual(d2.target_edit.text(), str(out))
+            self.assertEqual(d2._separator_mode(), "\\")
+
+    def test_copy_dialog_title_remembered_options_and_auto_close(self):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QMessageBox
+        from PyQt6.QtWidgets import QDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "cp.ini"), QSettings.Format.IniFormat)
+            src = root / "lib" / "A" / "01 One.wav"
+            _write_silent_wav(src, seconds=1)
+            t1 = _make_track(
+                abs_path=str(src), rel_path="A/01 One.wav", title="One", size=src.stat().st_size
+            )
+            titles = []
+
+            def fake_info(parent, title, text, *a, **k):
+                titles.append(title)
+                return QMessageBox.StandardButton.Ok
+
+            dlg = TransferDialog([t1], settings, mode="copy")
+            dlg.dest_edit.setText(str(root / "dest"))
+            dlg.preserve_cb.setChecked(False)
+            dlg.skip_cb.setChecked(False)
+            with patch.object(QMessageBox, "information", staticmethod(fake_info)):
+                dlg._start_transfer()
+                for _ in range(200):
+                    app.processEvents()
+                    if dlg.worker and not dlg.worker.isRunning() and dlg.result() == QDialog.DialogCode.Accepted:
+                        break
+                    if dlg.worker:
+                        dlg.worker.wait(20)
+            self.assertEqual(titles, ["Copy Complete"])
+            self.assertEqual(dlg.result(), QDialog.DialogCode.Accepted)
+            self.assertEqual(settings.value("copy_preserve_structure", True, type=bool), False)
+            self.assertEqual(settings.value("copy_skip_existing", True, type=bool), False)
+
+            dlg2 = TransferDialog([t1], settings, mode="copy")
+            self.assertFalse(dlg2.preserve_cb.isChecked())
+            self.assertFalse(dlg2.skip_cb.isChecked())
+
+
+class TestEightPolishImprovementsAndHeightBug(unittest.TestCase):
+    def test_column_widths_window_size_maximized_and_sidebar_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ini = str(Path(tmp) / "persist.ini")
+            s1 = QSettings(ini, QSettings.Format.IniFormat)
+            w1 = MainWindow(settings=s1)
+            w1.resize(1240, 720)
+            w1.show()
+            app.processEvents()
+
+            # Non-collapsible splitters: dragging to 0 must NOT hide right_sidebar or panels
+            self.assertFalse(w1.splitter.childrenCollapsible())
+            self.assertFalse(w1.right_sidebar.childrenCollapsible())
+            self.assertFalse(w1.splitter.isCollapsible(0))
+            self.assertFalse(w1.splitter.isCollapsible(1))
+            self.assertFalse(w1.right_sidebar.isCollapsible(0))
+            self.assertFalse(w1.right_sidebar.isCollapsible(1))
+            w1.splitter.setSizes([1200, 1])
+            app.processEvents()
+            self.assertGreaterEqual(w1.splitter.sizes()[1], 290)
+
+            # Set custom sidebar width & vertical split using actual splitter width
+            tot_split_w = sum(w1.splitter.sizes())
+            w1.splitter.setSizes([tot_split_w - 465, 465])
+            w1._on_main_splitter_moved(0, 1)
+            w1.right_sidebar.setSizes([280, 320])
+            w1._on_right_splitter_moved(0, 1)
+
+            # Hide both Artwork & Crate, then click Artwork -> sidebar restores last width (~465)
+            w1.toggle_artwork_btn.setChecked(False)
+            w1.toggle_crate_btn.setChecked(False)
+            app.processEvents()
+            self.assertFalse(w1.right_sidebar.isVisible())
+
+            w1.toggle_artwork_btn.setChecked(True)
+            app.processEvents()
+            self.assertTrue(w1.right_sidebar.isVisible())
+            self.assertAlmostEqual(w1.splitter.sizes()[1], 465, delta=15)
+
+            w1.toggle_crate_btn.setChecked(True)
+            app.processEvents()
+
+            # Resize table & crate columns (including unhiding Composer col 11)
+            w1.table.setColumnWidth(1, 285)
+            w1.table.setColumnWidth(6, 112)
+            w1._toggle_table_column(11, True)
+            w1.table.setColumnWidth(11, 175)
+            w1.crate_panel.tree.setColumnWidth(1, 185)
+            w1.crate_panel.tree.setColumnWidth(2, 142)
+
+            # Flush debounced live save WITHOUT calling close() yet (simulates terminal Ctrl+C)
+            self.assertTrue(w1._ui_save_timer.isActive())
+            w1._save_ui_state()
+
+            # Maximize window and save maximized state while preserving last normal size (1240x720)
+            w1.setWindowState(w1.windowState() | Qt.WindowState.WindowMaximized)
+            w1._save_ui_state()
+            w1.close()
+
+            s2 = QSettings(ini, QSettings.Format.IniFormat)
+            w2 = MainWindow(settings=s2)
+            self.assertTrue(w2._saved_maximized)
+            self.assertEqual((w2._last_normal_size.width(), w2._last_normal_size.height()), (1240, 720))
+            self.assertEqual(w2._last_sidebar_width, 465)
+            self.assertEqual(w2.table.columnWidth(1), 285)
+            self.assertEqual(w2.table.columnWidth(6), 112)
+            self.assertFalse(w2.table.isColumnHidden(11))
+            self.assertEqual(w2.table.columnWidth(11), 175)
+            self.assertEqual(w2.crate_panel.tree.columnWidth(1), 185)
+            self.assertEqual(w2.crate_panel.tree.columnWidth(2), 142)
+            w2.close()
+
+    def test_full_date_in_year_column_and_same_year_upgrade(self):
+        import subprocess
+        from mutagen.flac import FLAC
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wav_src = root / "seed.wav"
+            _write_silent_wav(wav_src, seconds=1)
+            f_mar = root / "01 March.flac"
+            f_nov = root / "02 Nov.flac"
+            for dst in (f_mar, f_nov):
+                subprocess.run(
+                    ["/usr/bin/flac", "--silent", "-o", str(dst), str(wav_src)],
+                    stdin=subprocess.DEVNULL,
+                    check=True,
+                )
+
+            af1 = FLAC(str(f_mar))
+            af1["ORIGINALYEAR"] = ["1973"]
+            af1["DATE"] = ["1973-03-01"]
+            af1.save()
+
+            af2 = FLAC(str(f_nov))
+            af2["DATE"] = ["1973-11-15"]
+            af2.save()
+
+            t1 = read_track_metadata(f_mar, root)
+            t2 = read_track_metadata(f_nov, root)
+            self.assertEqual(t1.year, 1973)
+            self.assertEqual(t1.raw_date, "1973-03-01")
+
+            win = MainWindow(settings=QSettings(str(root / "d.ini"), QSettings.Format.IniFormat))
+            win.on_scan_finished([t2, t1])
+            win.table.sortByColumn(6, Qt.SortOrder.AscendingOrder)
+            self.assertEqual(
+                win.proxy.data(win.proxy.index(0, 6), Qt.ItemDataRole.DisplayRole),
+                "1973-03-01",
+            )
+            self.assertEqual(
+                win.proxy.data(win.proxy.index(1, 6), Qt.ItemDataRole.DisplayRole),
+                "1973-11-15",
+            )
+            win.close()
+
+    def test_f2_language_autocomplete_all_languages_and_enter_commits(self):
+        from PyQt6.QtCore import QEvent
+        from PyQt6.QtGui import QKeyEvent
+        from riffle.app import _TagAutoCompleteEdit
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Lib"
+            wav_path = lib / "01 Song.wav"
+            _write_silent_wav(wav_path, seconds=1)
+            t0 = atomic_update_track_tags(
+                read_track_metadata(wav_path, lib),
+                {"title": "Test Song", "language": "English"},
+                library_root=lib,
+            )
+
+            win = MainWindow(settings=QSettings(str(root / "l.ini"), QSettings.Format.IniFormat))
+            win.library_root = str(lib)
+            win.on_scan_finished([t0])
+            win.show()
+            app.processEvents()
+
+            # Even though library only has English, suggestions include Bangla, Hindi, Japanese, etc.
+            suggs = win._tag_suggestions_for_column(5)
+            for expected_lang in ("English", "Bangla", "Hindi", "Urdu", "Japanese", "Spanish"):
+                self.assertIn(expected_lang, suggs)
+
+            # Open F2 editor on Language column (col 5)
+            lang_idx = win.proxy.index(0, 5)
+            win.table.setCurrentIndex(lang_idx)
+            win.table.edit(lang_idx)
+            app.processEvents()
+
+            editors = win.table.viewport().findChildren(_TagAutoCompleteEdit)
+            self.assertEqual(len(editors), 1)
+            ed = editors[0]
+
+            # Type 'ba' -> popup shows Bangla at row 0
+            ed.setText("ba")
+            ed.textEdited.emit("ba")
+            app.processEvents()
+            self.assertTrue(ed.is_popup_open())
+            self.assertEqual(ed._model.data(ed._model.index(0, 0)), "Bangla")
+
+            # Type 'hi' -> popup shows Hindi at row 0, then press Enter once to select & commit
+            ed.setText("hi")
+            ed.textEdited.emit("hi")
+            app.processEvents()
+            self.assertTrue(ed.is_popup_open())
+            self.assertEqual(ed._model.data(ed._model.index(0, 0)), "Hindi")
+
+            enter_ev = QKeyEvent(
+                QEvent.Type.KeyPress,
+                Qt.Key.Key_Return,
+                Qt.KeyboardModifier.NoModifier,
+                "\r",
+            )
+            QApplication.sendEvent(ed, enter_ev)
+
+            for _ in range(40):
+                app.processEvents()
+                if win.meta_worker and win.meta_worker.isRunning():
+                    win.meta_worker.wait(50)
+            app.processEvents()
+
+            saved = read_track_metadata(wav_path, lib)
+            self.assertEqual(saved.language, "Hindi")
+            win.close()
+
+    def test_artwork_warnings_and_vertical_height_never_ratchets(self):
+        from PyQt6.QtGui import QPixmap
+        from riffle.app import audit_artwork_warnings
+        from riffle.tag_editor import ArtworkPayload
+
+        # 1. Healthy 800x800 JPEG -> zero warnings
+        good = ArtworkPayload(data=b"\xff\xd8\xff" + b"x" * 40_000, mime="image/jpeg", width=800, height=800)
+        self.assertEqual(audit_artwork_warnings(good), [])
+
+        # 2. Bad dimensions / format / size
+        bad_small_rect = ArtworkPayload(data=b"x" * 10_000, mime="image/webp", width=400, height=300)
+        w_list = audit_artwork_warnings(bad_small_rect)
+        self.assertTrue(any("Non-standard format" in w for w in w_list))
+        self.assertTrue(any("Not 1:1 square" in w for w in w_list))
+        self.assertTrue(any("Low resolution" in w for w in w_list))
+
+        bad_huge = ArtworkPayload(
+            data=b"x" * (2 * 1024 * 1024 + 50_000),
+            mime="image/png",
+            width=3600,
+            height=3600,
+        )
+        w_huge = audit_artwork_warnings(bad_huge)
+        self.assertTrue(any("Oversized resolution" in w for w in w_huge))
+        self.assertTrue(any("Large image size" in w for w in w_huge))
+
+        # 3. UI placement of warnings + MainWindow vertical height ratchet immunity
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win = MainWindow(settings=QSettings(str(root / "w.ini"), QSettings.Format.IniFormat))
+            win.resize(1380, 860)
+            win.show()
+            app.processEvents()
+
+            t_sample = _make_track(abs_path=str(root / "missing.flac"), rel_path="missing.flac", has_cover=False)
+
+            # Missing artwork -> bottom warn_label hidden; warning shown INSIDE cover_box under No Embedded Artwork
+            win.artwork_panel.update_for_selection([t_sample], t_sample, payload=None, payload_prefetched=True)
+            self.assertFalse(win.artwork_panel.warn_label.isVisible())
+            self.assertIn("No Embedded Artwork", win.artwork_panel.cover_box.placeholder_text())
+            self.assertIn("Missing cover artwork", win.artwork_panel.cover_box.warning_text())
+
+            # Present but inappropriate artwork -> bottom warn_label visible!
+            qimg = QImage(360, 240, QImage.Format.Format_RGB32)
+            qimg.fill(QColor(90, 120, 180))
+            png_p = root / "rect.png"
+            qimg.save(str(png_p), "PNG")
+            rect_payload = prepare_artwork_payload(png_p)
+            win.artwork_panel.update_for_selection(
+                [t_sample], t_sample, payload=rect_payload, payload_prefetched=True
+            )
+            self.assertTrue(win.artwork_panel.warn_label.isVisible())
+            self.assertIn("Not 1:1 square", win.artwork_panel.warn_label.full_text())
+            self.assertIn("Low resolution", win.artwork_panel.warn_label.full_text())
+
+            # Measure baseline min-height with ALL panels + More Filters + PlayerBar + StatusBar open
+            win.toggle_crate_btn.setChecked(True)
+            win.more_filters_btn.setChecked(True)
+            win.player_bar.setVisible(True)
+            win.statusBar().showMessage("Testing status message " * 10)
+            app.processEvents()
+            baseline_min_h = win.minimumSizeHint().height()
+            self.assertLess(baseline_min_h, 710)
+
+            # Now hide Crate, load a massive 3200x4200 portrait cover, and reopen Crate:
+            # MainWindow minimumSizeHint().height() MUST NOT ratchet up by even 1 pixel!
+            win.toggle_crate_btn.setChecked(False)
+            app.processEvents()
+            tall_img = QImage(3200, 4200, QImage.Format.Format_RGB32)
+            tall_img.fill(QColor(40, 80, 120))
+            win.artwork_panel.cover_box.set_cover_pixmap(QPixmap.fromImage(tall_img))
+            app.processEvents()
+
+            win.toggle_crate_btn.setChecked(True)
+            app.processEvents()
+            self.assertLessEqual(win.minimumSizeHint().height(), baseline_min_h)
+            win.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

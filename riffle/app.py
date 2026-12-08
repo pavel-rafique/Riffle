@@ -4,6 +4,7 @@ sys.dont_write_bytecode = True
 
 import dataclasses
 import re
+import signal
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -13,9 +14,14 @@ from PyQt6.QtCore import (
     QAbstractTableModel,
     QByteArray,
     QDir,
+    QEvent,
     QModelIndex,
+    QObject,
+    QRect,
     QSettings,
+    QSize,
     QSortFilterProxyModel,
+    QStringListModel,
     Qt,
     QTimer,
     QUrl,
@@ -26,17 +32,27 @@ from PyQt6.QtGui import (
     QBrush,
     QCloseEvent,
     QColor,
+    QCursor,
     QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
     QFileSystemModel,
     QIcon,
+    QImage,
     QIntValidator,
     QKeySequence,
+    QMouseEvent,
+    QPainter,
     QPalette,
+    QPixmap,
+    QResizeEvent,
     QShortcut,
 )
 from PyQt6.QtWidgets import (
+    QAbstractItemDelegate,
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QCompleter,
@@ -56,8 +72,11 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QProgressDialog,
     QPushButton,
+    QRadioButton,
+    QSizePolicy,
     QSplitter,
     QStyle,
+    QStyledItemDelegate,
     QTableView,
     QToolButton,
     QTreeWidget,
@@ -77,9 +96,184 @@ from riffle.playlist import (
     resolve_playlist_tracks,
 )
 from riffle.scanner import ScanWorker, Track
+from riffle.tag_editor import (
+    ArtworkPayload,
+    MetadataWriteWorker,
+    extract_track_artwork,
+    prepare_artwork_payload,
+)
 
 UNTAGGED_FILTER = "<Untagged>"
 QUERY_TOKEN_RE = re.compile(r'(-?)"([^"]*)"|(\S+)')
+
+ARTWORK_MIN_RECOMMENDED_PX = 500
+ARTWORK_MAX_RECOMMENDED_PX = 3000
+ARTWORK_MAX_RECOMMENDED_BYTES = 2 * 1024 * 1024  # 2 MiB
+
+KNOWN_LANGUAGES: tuple[str, ...] = (
+    "English",
+    "Bangla",
+    "Hindi",
+    "Urdu",
+    "Instrumental",
+    "Arabic",
+    "Persian",
+    "Punjabi",
+    "Tamil",
+    "Telugu",
+    "Malayalam",
+    "Kannada",
+    "Marathi",
+    "Gujarati",
+    "Assamese",
+    "Odia",
+    "Nepali",
+    "Sinhala",
+    "Spanish",
+    "French",
+    "German",
+    "Italian",
+    "Portuguese",
+    "Russian",
+    "Japanese",
+    "Korean",
+    "Chinese",
+    "Mandarin",
+    "Cantonese",
+    "Turkish",
+    "Afrikaans",
+    "Albanian",
+    "Amharic",
+    "Armenian",
+    "Azerbaijani",
+    "Basque",
+    "Belarusian",
+    "Bhojpuri",
+    "Bosnian",
+    "Bulgarian",
+    "Burmese",
+    "Catalan",
+    "Chakma",
+    "Chittagonian",
+    "Croatian",
+    "Czech",
+    "Danish",
+    "Dogri",
+    "Dutch",
+    "Estonian",
+    "Filipino",
+    "Finnish",
+    "Galician",
+    "Garhwali",
+    "Garo",
+    "Georgian",
+    "Greek",
+    "Haitian Creole",
+    "Haryanvi",
+    "Hausa",
+    "Hawaiian",
+    "Hebrew",
+    "Hungarian",
+    "Icelandic",
+    "Igbo",
+    "Indonesian",
+    "Irish",
+    "Javanese",
+    "Kashmiri",
+    "Kazakh",
+    "Khasi",
+    "Khmer",
+    "Kinyarwanda",
+    "Konkani",
+    "Kurdish",
+    "Kyrgyz",
+    "Lao",
+    "Latin",
+    "Latvian",
+    "Lithuanian",
+    "Luxembourgish",
+    "Macedonian",
+    "Maithili",
+    "Malagasy",
+    "Malay",
+    "Maltese",
+    "Manipuri",
+    "Maori",
+    "Marwari",
+    "Mizo",
+    "Mongolian",
+    "Multilingual",
+    "Nagamese",
+    "Norwegian",
+    "Pashto",
+    "Polish",
+    "Rajasthani",
+    "Romani",
+    "Romanian",
+    "Samoan",
+    "Sanskrit",
+    "Santali",
+    "Scots",
+    "Scottish Gaelic",
+    "Serbian",
+    "Shona",
+    "Sindhi",
+    "Slovak",
+    "Slovenian",
+    "Somali",
+    "Sundanese",
+    "Swahili",
+    "Swedish",
+    "Sylheti",
+    "Tagalog",
+    "Tajik",
+    "Tatar",
+    "Thai",
+    "Tibetan",
+    "Tigrinya",
+    "Tulu",
+    "Turkmen",
+    "Ukrainian",
+    "Uyghur",
+    "Uzbek",
+    "Vietnamese",
+    "Welsh",
+    "Xhosa",
+    "Yiddish",
+    "Yoruba",
+    "Zulu",
+)
+
+
+def _warning_theme_color() -> QColor:
+    base_lightness = QApplication.palette().color(QPalette.ColorRole.Base).lightness()
+    return QColor(255, 183, 77) if base_lightness < 128 else QColor(180, 83, 9)
+
+
+def audit_artwork_warnings(payload: ArtworkPayload) -> list[str]:
+    """Returns human-readable warnings for inappropriate cover dimensions, size, or format."""
+    warnings: list[str] = []
+    w, h = payload.width, payload.height
+    mime = (payload.mime or "").lower()
+
+    if mime not in {"image/jpeg", "image/png"}:
+        warnings.append(f"Non-standard format ({payload.format_label}; use JPEG/PNG)")
+
+    if w > 0 and h > 0:
+        tol = max(2, round(max(w, h) * 0.01))
+        if abs(w - h) > tol:
+            warnings.append(f"Not 1:1 square ({w}×{h})")
+        if min(w, h) < ARTWORK_MIN_RECOMMENDED_PX:
+            warnings.append(
+                f"Low resolution (<{ARTWORK_MIN_RECOMMENDED_PX}×{ARTWORK_MIN_RECOMMENDED_PX} px)"
+            )
+        elif max(w, h) > ARTWORK_MAX_RECOMMENDED_PX:
+            warnings.append(f"Oversized resolution (>{ARTWORK_MAX_RECOMMENDED_PX} px)")
+
+    if len(payload.data) > ARTWORK_MAX_RECOMMENDED_BYTES:
+        warnings.append(f"Large image size ({format_size(len(payload.data))}, >2 MB)")
+
+    return warnings
 
 
 def ui_icon(theme_name: str, fallback: Optional[QStyle.StandardPixmap] = None) -> QIcon:
@@ -285,10 +479,41 @@ class TrackTableModel(QAbstractTableModel):
         "Composer",
         "Sample Rate",
         "Comment",
+        "Album Artist",
+        "Disc #",
+        "Cover",
         "Relative Path",
     ]
-    DEFAULT_HIDDEN_COLS = {11, 12, 13}  # Composer, Sample Rate, Comment
-    RIGHT_ALIGNED_COLS = {0, 6, 7, 8, 9, 10, 12}
+    DEFAULT_HIDDEN_COLS = {11, 12, 13, 14, 15, 16}
+    RIGHT_ALIGNED_COLS = {0, 6, 7, 8, 9, 10, 12, 15}
+    CENTER_ALIGNED_COLS = {16}
+    COLUMN_TO_TAG_FIELD = {
+        0: "track_num",
+        1: "title",
+        2: "artist",
+        3: "album",
+        4: "genre",
+        5: "language",
+        6: "date",
+        11: "composer",
+        13: "comment",
+        14: "album_artist",
+        15: "disc_num",
+    }
+    BATCHABLE_TAG_FIELDS = {
+        "artist",
+        "album_artist",
+        "album",
+        "genre",
+        "language",
+        "date",
+        "composer",
+        "comment",
+        "disc_num",
+    }
+
+    # source_row, column_label, tag_field, new_value
+    tag_edit_requested = pyqtSignal(int, str, str, str)
 
     def __init__(self):
         super().__init__()
@@ -300,6 +525,24 @@ class TrackTableModel(QAbstractTableModel):
         self._tracks = tracks
         self._trashed_paths.clear()
         self.endResetModel()
+
+    def apply_updated_tracks(self, updated_pairs: list[tuple[str, Track]]):
+        if not updated_pairs:
+            return
+        upd_map = {old_abs: new_trk for old_abs, new_trk in updated_pairs}
+        min_row: Optional[int] = None
+        max_row: Optional[int] = None
+        for idx, trk in enumerate(self._tracks):
+            replacement = upd_map.get(trk.abs_path)
+            if replacement is not None:
+                self._tracks[idx] = replacement
+                min_row = idx if min_row is None else min(min_row, idx)
+                max_row = idx if max_row is None else max(max_row, idx)
+        if min_row is not None and max_row is not None:
+            self.dataChanged.emit(
+                self.index(min_row, 0),
+                self.index(max_row, len(self.COLUMNS) - 1),
+            )
 
     def mark_trashed_paths(self, abs_paths: set[str]):
         if not abs_paths:
@@ -382,11 +625,72 @@ class TrackTableModel(QAbstractTableModel):
                 return self.COLUMNS[section]
         return None
 
+    def flags(self, index: QModelIndex):
+        base = super().flags(index)
+        if not index.isValid():
+            return base
+        if index.column() in self.COLUMN_TO_TAG_FIELD:
+            track = self._tracks[index.row()]
+            if track.abs_path not in self._trashed_paths:
+                return base | Qt.ItemFlag.ItemIsEditable
+        return base
+
+    def setData(self, index: QModelIndex, value, role=Qt.ItemDataRole.EditRole) -> bool:
+        if role != Qt.ItemDataRole.EditRole or not index.isValid():
+            return False
+        col = index.column()
+        field = self.COLUMN_TO_TAG_FIELD.get(col)
+        if field is None:
+            return False
+        track = self._tracks[index.row()]
+        if track.abs_path in self._trashed_paths:
+            return False
+
+        new_val = str(value).strip() if value is not None else ""
+        cur_val = str(self.data(index, Qt.ItemDataRole.EditRole) or "").strip()
+        if new_val == cur_val:
+            return False
+
+        row = index.row()
+        col_label = self.COLUMNS[col]
+        QTimer.singleShot(
+            0,
+            lambda r=row, lbl=col_label, f=field, v=new_val: self.tag_edit_requested.emit(
+                r, lbl, f, v
+            ),
+        )
+        return True
+
     def data(self, index: QModelIndex, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
         track = self._tracks[index.row()]
         col = index.column()
+
+        if role == Qt.ItemDataRole.EditRole:
+            if col == 0:
+                return str(track.track_num) if track.track_num is not None else ""
+            if col == 1:
+                return track.title
+            if col == 2:
+                return track.artist
+            if col == 3:
+                return track.album
+            if col == 4:
+                return track.genre
+            if col == 5:
+                return track.language
+            if col == 6:
+                return track.raw_date or (str(track.year) if track.year is not None else "")
+            if col == 11:
+                return track.composer
+            if col == 13:
+                return track.comment
+            if col == 14:
+                return track.album_artist
+            if col == 15:
+                return str(track.disc_num) if track.disc_num is not None else ""
+            return None
 
         if role == Qt.ItemDataRole.DisplayRole:
             if col == 0:
@@ -406,7 +710,7 @@ class TrackTableModel(QAbstractTableModel):
             if col == 5:
                 return track.language
             if col == 6:
-                return str(track.year) if track.year is not None else ""
+                return track.raw_date or (str(track.year) if track.year is not None else "")
             if col == 7:
                 return track.fmt
             if col == 8:
@@ -422,6 +726,12 @@ class TrackTableModel(QAbstractTableModel):
             if col == 13:
                 return track.comment
             if col == 14:
+                return track.album_artist
+            if col == 15:
+                return str(track.disc_num) if track.disc_num is not None else ""
+            if col == 16:
+                return "✓" if track.has_cover else "—"
+            if col == 17:
                 return track.rel_path
 
         is_del = track.abs_path in self._trashed_paths
@@ -438,19 +748,28 @@ class TrackTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ToolTipRole:
             prefix = "[Moved to Trash — Rescan to clear] " if is_del else ""
+            edit_hint = (
+                "  (Press F2 to edit)"
+                if (col in self.COLUMN_TO_TAG_FIELD and not is_del)
+                else ""
+            )
             if col == 8:
                 spec = format_sample_spec(track)
                 tier = "Hi-Res" if track.is_hires else ("Lossless" if track.is_lossless else "Lossy")
                 body = " · ".join(p for p in (tier, spec, f"{track.bitrate} kbps") if p)
                 return prefix + body
-            if col in (1, 2, 3, 4, 5, 11, 13, 14):
-                val = self.data(index, Qt.ItemDataRole.DisplayRole)
-                return (prefix + val) if val else (prefix.strip() or None)
+            if col in (0, 1, 2, 3, 4, 5, 6, 11, 13, 14, 15, 17):
+                val = str(self.data(index, Qt.ItemDataRole.DisplayRole) or "")
+                text = (prefix + val + edit_hint).strip()
+                return text if text else None
             if is_del:
                 return prefix.strip()
 
-        if role == Qt.ItemDataRole.TextAlignmentRole and col in self.RIGHT_ALIGNED_COLS:
-            return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            if col in self.RIGHT_ALIGNED_COLS:
+                return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if col in self.CENTER_ALIGNED_COLS:
+                return int(Qt.AlignmentFlag.AlignCenter)
 
         return None
 
@@ -632,7 +951,7 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
             return (track.language.lower(), art, yr_tie, alb, disc, trk, ttl, rel)
         if col == 6:
             yr_val = track.year if track.year is not None else -1
-            return (yr_val, art, alb, disc, trk, ttl, rel)
+            return (yr_val, track.raw_date.lower(), art, alb, disc, trk, ttl, rel)
         if col == 7:
             return (track.fmt, track.bitrate, art, alb, disc, trk, rel)
         if col == 8:
@@ -647,6 +966,12 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
             return (track.sample_rate, track.bit_depth, track.bitrate, art, alb, rel)
         if col == 13:
             return (track.comment.lower(), art, alb, disc, trk, rel)
+        if col == 14:
+            return (track.album_artist.lower(), yr_tie, alb, disc, trk, ttl, rel)
+        if col == 15:
+            return (disc, trk, alb, art, ttl, rel)
+        if col == 16:
+            return (0 if track.has_cover else 1, art, alb, disc, trk, rel)
         return (rel,)
 
     def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
@@ -719,9 +1044,13 @@ class TransferDialog(QDialog):
         layout.addLayout(dest_row)
 
         self.preserve_cb = QCheckBox("Preserve subfolder structure (Artist/Album/Track)")
-        self.preserve_cb.setChecked(True)
+        self.preserve_cb.setChecked(
+            self.settings.value("copy_preserve_structure", True, type=bool)
+        )
         self.skip_cb = QCheckBox("Skip files that already exist in destination")
-        self.skip_cb.setChecked(True)
+        self.skip_cb.setChecked(
+            self.settings.value("copy_skip_existing", True, type=bool)
+        )
         layout.addWidget(self.preserve_cb)
         layout.addWidget(self.skip_cb)
 
@@ -797,6 +1126,8 @@ class TransferDialog(QDialog):
             self.before_start_cb(self.tracks)
 
         self.settings.setValue("last_copy_dest", str(dest_path))
+        self.settings.setValue("copy_preserve_structure", self.preserve_cb.isChecked())
+        self.settings.setValue("copy_skip_existing", self.skip_cb.isChecked())
         self.start_btn.setEnabled(False)
         self.cancel_btn.setText("Cancel")
         self.progress_bar.setValue(0)
@@ -870,16 +1201,20 @@ class TransferDialog(QDialog):
             errors.append(f"Playlist creation error: {exc}")
 
         verb = "Moved" if self.mode == "move" else "Copied"
+        title_noun = "Move" if self.mode == "move" else "Copy"
         summary = f"{verb}: {succeeded}  |  Skipped: {skipped}  |  Failed: {failed}"
         self.status_label.setText(summary)
         if errors:
             QMessageBox.warning(
                 self,
-                "Completed with Warnings",
+                f"{title_noun} Completed with Warnings",
                 summary + pl_msg + "\n\n" + "\n".join(errors[:10]),
             )
+            if succeeded > 0 or skipped > 0:
+                self.accept()
         else:
-            QMessageBox.information(self, f"{verb} Complete", summary + pl_msg)
+            QMessageBox.information(self, f"{title_noun} Complete", summary + pl_msg)
+            self.accept()
 
     def _stop_worker_safely(self):
         if self.worker and self.worker.isRunning():
@@ -981,10 +1316,26 @@ class PlaylistDialog(QDialog):
         pg_layout.addWidget(self.prefix_combo, 0, 1)
 
         pg_layout.addWidget(QLabel("Path Separator:"), 1, 0)
-        self.sep_combo = QComboBox()
-        self.sep_combo.addItems(["Auto (from prefix)", "Forward Slash (/)", "Backslash (\\)"])
-        self.sep_combo.currentIndexChanged.connect(self._refresh_preview)
-        pg_layout.addWidget(self.sep_combo, 1, 1)
+        sep_box = QWidget()
+        sep_row = QHBoxLayout(sep_box)
+        sep_row.setContentsMargins(0, 0, 0, 0)
+        sep_row.setSpacing(14)
+        self.sep_auto_rb = QRadioButton("Auto (from prefix)")
+        self.sep_fwd_rb = QRadioButton("Forward Slash (/)")
+        self.sep_back_rb = QRadioButton("Backslash (\\)")
+        self.sep_auto_rb.setChecked(True)
+        self.sep_group = QButtonGroup(self)
+        self.sep_group.addButton(self.sep_auto_rb, 0)
+        self.sep_group.addButton(self.sep_fwd_rb, 1)
+        self.sep_group.addButton(self.sep_back_rb, 2)
+        self.sep_group.idToggled.connect(
+            lambda _btn_id, checked: checked and self._refresh_preview()
+        )
+        sep_row.addWidget(self.sep_auto_rb)
+        sep_row.addWidget(self.sep_fwd_rb)
+        sep_row.addWidget(self.sep_back_rb)
+        sep_row.addStretch()
+        pg_layout.addWidget(sep_box, 1, 1)
 
         self.extinf_cb = QCheckBox("Include #EXTM3U / #EXTINF metadata headers")
         self.extinf_cb.setChecked(True)
@@ -1031,7 +1382,74 @@ class PlaylistDialog(QDialog):
         btn_row.addWidget(cancel_btn)
         layout.addLayout(btn_row)
 
+        self._restore_saved_options()
         self._refresh_preview()
+
+    def _set_separator_mode(self, sep: str):
+        if sep == "/":
+            self.sep_fwd_rb.setChecked(True)
+        elif sep == "\\":
+            self.sep_back_rb.setChecked(True)
+        else:
+            self.sep_auto_rb.setChecked(True)
+
+    def _restore_saved_options(self):
+        widgets_to_block = (
+            self.prefix_combo,
+            self.sep_group,
+            self.extinf_cb,
+            self.crlf_cb,
+            self.rel_to_file_cb,
+            self.target_edit,
+        )
+        for w in widgets_to_block:
+            w.blockSignals(True)
+        try:
+            saved_prefix = self.settings.value("pl_last_prefix", "", type=str)
+            self.prefix_combo.setCurrentText(saved_prefix)
+            self._set_separator_mode(
+                self.settings.value("pl_last_sep_mode", "auto", type=str)
+            )
+            self.extinf_cb.setChecked(
+                self.settings.value("pl_last_extinf", True, type=bool)
+            )
+            self.crlf_cb.setChecked(
+                self.settings.value("pl_last_crlf", False, type=bool)
+            )
+            self.rel_to_file_cb.setChecked(
+                self.settings.value("pl_last_rel_to_file", False, type=bool)
+            )
+
+            if self.mode == "create":
+                last_create = self.settings.value("pl_last_create_path", "", type=str)
+                if last_create:
+                    p = Path(last_create).expanduser()
+                    self.target_playlist_path = p
+                    self.target_edit.setText(str(p))
+            else:
+                last_update = self.settings.value("pl_last_update_path", "", type=str)
+                if last_update:
+                    p = Path(last_update).expanduser()
+                    if p.is_file():
+                        self.target_playlist_path = p
+                        self.target_edit.setText(str(p))
+        finally:
+            for w in widgets_to_block:
+                w.blockSignals(False)
+
+    def _save_dialog_preferences(self, target_path: Path):
+        prefix = self.prefix_combo.currentText()
+        self._remember_prefix(prefix)
+        self.settings.setValue("pl_last_prefix", prefix)
+        self.settings.setValue("pl_last_sep_mode", self._separator_mode())
+        self.settings.setValue("pl_last_extinf", self.extinf_cb.isChecked())
+        self.settings.setValue("pl_last_crlf", self.crlf_cb.isChecked())
+        self.settings.setValue("pl_last_rel_to_file", self.rel_to_file_cb.isChecked())
+        self.settings.setValue("last_playlist_dir", str(target_path.parent))
+        if self.mode == "create":
+            self.settings.setValue("pl_last_create_path", str(target_path))
+        else:
+            self.settings.setValue("pl_last_update_path", str(target_path))
 
     def _on_target_text_changed(self, text: str):
         raw = text.strip()
@@ -1046,10 +1464,10 @@ class PlaylistDialog(QDialog):
         self._refresh_preview()
 
     def _separator_mode(self) -> str:
-        idx = self.sep_combo.currentIndex()
-        if idx == 1:
+        checked_id = self.sep_group.checkedId()
+        if checked_id == 1:
             return "/"
-        if idx == 2:
+        if checked_id == 2:
             return "\\"
         return "auto"
 
@@ -1066,11 +1484,15 @@ class PlaylistDialog(QDialog):
     def _pick_playlist_file(self):
         last_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)
         if self.mode == "create":
-            default_target = str(Path(last_dir) / "playlist.m3u8")
+            start_target = (
+                str(self.target_playlist_path)
+                if self.target_playlist_path is not None
+                else str(Path(last_dir) / "playlist.m3u8")
+            )
             path_str, _ = QFileDialog.getSaveFileName(
                 self,
                 "Save Playlist As",
-                default_target,
+                start_target,
                 "M3U8 Playlist (*.m3u8);;M3U Playlist (*.m3u)",
             )
             if not path_str:
@@ -1083,13 +1505,19 @@ class PlaylistDialog(QDialog):
             self.target_edit.setText(str(playlist_path))
             self.target_edit.blockSignals(False)
             self.settings.setValue("last_playlist_dir", str(playlist_path.parent))
+            self.settings.setValue("pl_last_create_path", str(playlist_path))
             self._refresh_preview()
             return
 
+        start_open = (
+            str(self.target_playlist_path)
+            if (self.target_playlist_path and self.target_playlist_path.exists())
+            else last_dir
+        )
         path_str, _ = QFileDialog.getOpenFileName(
             self,
             "Select Existing Playlist",
-            last_dir,
+            start_open,
             "Playlists (*.m3u8 *.m3u);;All Files (*)",
         )
         if not path_str:
@@ -1101,16 +1529,12 @@ class PlaylistDialog(QDialog):
         self.target_edit.setText(str(playlist_path))
         self.target_edit.blockSignals(False)
         self.settings.setValue("last_playlist_dir", str(playlist_path.parent))
+        self.settings.setValue("pl_last_update_path", str(playlist_path))
 
         try:
             detected = detect_playlist_settings(playlist_path, self.all_tracks)
             self.prefix_combo.setCurrentText(detected["prefix"])
-            if detected["separator"] == "/":
-                self.sep_combo.setCurrentIndex(1)
-            elif detected["separator"] == "\\":
-                self.sep_combo.setCurrentIndex(2)
-            else:
-                self.sep_combo.setCurrentIndex(0)
+            self._set_separator_mode(detected["separator"])
             self.crlf_cb.setChecked(detected["use_crlf"])
             self.extinf_cb.setChecked(detected["use_extinf"])
             self.rel_to_file_cb.setChecked(detected.get("relative_to_file", False))
@@ -1191,8 +1615,7 @@ class PlaylistDialog(QDialog):
                     use_crlf=use_crlf,
                     relative_to_dir=rel_dir,
                 )
-                self._remember_prefix(prefix)
-                self.settings.setValue("last_playlist_dir", str(out_path.parent))
+                self._save_dialog_preferences(out_path)
                 QMessageBox.information(
                     self,
                     "Playlist Saved",
@@ -1234,7 +1657,7 @@ class PlaylistDialog(QDialog):
                     use_crlf=use_crlf,
                     relative_to_dir=rel_dir,
                 )
-                self._remember_prefix(prefix)
+                self._save_dialog_preferences(self.target_playlist_path)
                 QMessageBox.information(
                     self,
                     "Playlist Updated",
@@ -1251,6 +1674,9 @@ class CrateTreeWidget(QTreeWidget):
 
     reordered = pyqtSignal()
 
+    def minimumSizeHint(self) -> QSize:
+        return QSize(80, 44)
+
     def dropEvent(self, event):
         super().dropEvent(event)
         self.reordered.emit()
@@ -1263,6 +1689,7 @@ class CratePanel(QFrame):
     DEFAULT_HIDDEN_COLS = {4, 5, 6}
 
     changed = pyqtSignal()
+    columns_changed = pyqtSignal()
     play_requested = pyqtSignal(object)  # Track
     copy_requested = pyqtSignal()
     move_requested = pyqtSignal()
@@ -1273,11 +1700,11 @@ class CratePanel(QFrame):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setMinimumWidth(330)
+        self.setMinimumWidth(290)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(6)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
 
         header_row = QHBoxLayout()
         title_lbl = QLabel("<b>The Crate</b> (Staging List)")
@@ -1291,6 +1718,7 @@ class CratePanel(QFrame):
         layout.addLayout(header_row)
 
         self.tree = CrateTreeWidget()
+        self.tree.setMinimumHeight(44)
         self.tree.setColumnCount(len(self.COLUMNS))
         self.tree.setHeaderLabels(self.COLUMNS)
         self.tree.setRootIsDecorated(False)
@@ -1308,17 +1736,21 @@ class CratePanel(QFrame):
 
         hdr = self.tree.header()
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        hdr.setStretchLastSection(False)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setStretchLastSection(True)
         hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         hdr.customContextMenuRequested.connect(self._show_header_menu)
 
-        self.tree.setColumnWidth(0, 34)   # #
-        self.tree.setColumnWidth(2, 110)  # Artist
-        self.tree.setColumnWidth(3, 58)   # Duration
-        self.tree.setColumnWidth(4, 110)  # Album
-        self.tree.setColumnWidth(5, 76)   # Language
-        self.tree.setColumnWidth(6, 56)   # Format
+        self.DEFAULT_WIDTHS = {
+            0: 36,   # #
+            1: 135,  # Title
+            2: 105,  # Artist
+            3: 58,   # Duration
+            4: 110,  # Album
+            5: 76,   # Language
+            6: 56,   # Format
+        }
+        for col_idx, width in self.DEFAULT_WIDTHS.items():
+            self.tree.setColumnWidth(col_idx, width)
         for c in self.DEFAULT_HIDDEN_COLS:
             self.tree.setColumnHidden(c, True)
 
@@ -1353,6 +1785,8 @@ class CratePanel(QFrame):
         layout.addLayout(ord_row)
 
         self.summary_label = QLabel("Crate is empty.")
+        self.summary_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.summary_label.setMinimumWidth(60)
         layout.addWidget(self.summary_label)
 
         act_grid = QGridLayout()
@@ -1390,6 +1824,12 @@ class CratePanel(QFrame):
         self.changed.connect(self._refresh_summary)
         self._refresh_summary()
 
+    def _toggle_crate_column(self, col_idx: int, visible: bool):
+        self.tree.setColumnHidden(col_idx, not visible)
+        if visible and self.tree.columnWidth(col_idx) <= 0:
+            self.tree.setColumnWidth(col_idx, self.DEFAULT_WIDTHS.get(col_idx, 80))
+        self.columns_changed.emit()
+
     def _show_header_menu(self, pos):
         menu = QMenu(self)
         header = self.tree.header()
@@ -1400,7 +1840,7 @@ class CratePanel(QFrame):
             if col_idx == 1:  # Keep Title visible
                 act.setEnabled(False)
             act.toggled.connect(
-                lambda checked, c=col_idx: self.tree.setColumnHidden(c, not checked)
+                lambda checked, c=col_idx: self._toggle_crate_column(c, checked)
             )
             menu.addAction(act)
         menu.exec(header.mapToGlobal(pos))
@@ -1514,6 +1954,38 @@ class CratePanel(QFrame):
         if changed_any:
             self.changed.emit()
 
+    def apply_updated_tracks(self, updated_pairs: list[tuple[str, Track]]):
+        if not updated_pairs:
+            return
+        upd_map = {old_abs: new_trk for old_abs, new_trk in updated_pairs}
+        changed_any = False
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            trk = item.data(0, Qt.ItemDataRole.UserRole)
+            if not isinstance(trk, Track):
+                continue
+            replacement = upd_map.get(trk.abs_path)
+            if replacement is None:
+                continue
+            item.setText(1, replacement.title)
+            item.setText(2, replacement.artist)
+            item.setText(3, format_duration(replacement.duration))
+            item.setText(4, replacement.album)
+            item.setText(5, replacement.language)
+            item.setText(6, replacement.fmt)
+            item.setData(0, Qt.ItemDataRole.UserRole, replacement)
+            tip = (
+                f"{replacement.artist} — {replacement.title}\n"
+                f"Album: {replacement.album or '—'} ({replacement.year or '—'})\n"
+                f"Language: {replacement.language or '—'} | Format: {replacement.fmt}\n"
+                f"{replacement.rel_path}"
+            )
+            for c in range(len(self.COLUMNS)):
+                item.setToolTip(c, tip)
+            changed_any = True
+        if changed_any:
+            self.changed.emit()
+
     def remove_selected(self):
         rows = sorted(
             {self.tree.indexOfTopLevelItem(item) for item in self.tree.selectedItems()},
@@ -1578,6 +2050,546 @@ class CratePanel(QFrame):
         self.summary_label.setText(f"<b>{len(trks)}</b> songs  ·  {tot_dur}  ·  {tot_size}")
 
 
+class _TagAutoCompleteEdit(QLineEdit):
+    """Line edit with live prefix-ranked popup suggestions and one-press Enter selection."""
+
+    completion_clicked = pyqtSignal()
+
+    def __init__(self, suggestions: list[str], parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setClearButtonEnabled(True)
+        self._all_suggestions = suggestions
+        self._model = QStringListModel(self)
+        self._completer = QCompleter(self._model, self)
+        self._completer.setWidget(self)
+        self._completer.setCompletionMode(QCompleter.CompletionMode.UnfilteredPopupCompletion)
+        self._completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._completer.setMaxVisibleItems(10)
+        self._completer.activated.connect(self._on_popup_activated)
+        self.textEdited.connect(self._on_text_edited)
+
+    def _split_active_token(self) -> tuple[str, str]:
+        txt = self.text()
+        if ";" in txt:
+            head, tail = txt.rsplit(";", 1)
+            return head.strip() + "; ", tail.lstrip()
+        return "", txt
+
+    def _rank_matches(self, token: str) -> list[str]:
+        q = token.strip().lower()
+        if not q:
+            return list(self._all_suggestions)
+        prefix = [s for s in self._all_suggestions if s.lower().startswith(q)]
+        substr = [
+            s for s in self._all_suggestions if q in s.lower() and not s.lower().startswith(q)
+        ]
+        return prefix + substr
+
+    def _on_text_edited(self, _text: str):
+        if not self._all_suggestions:
+            return
+        _, token = self._split_active_token()
+        if not token.strip():
+            self.hide_popup()
+            return
+        self.show_ranked_popup(token)
+
+    def show_ranked_popup(self, token: str = ""):
+        if not self._all_suggestions:
+            return
+        matches = self._rank_matches(token)
+        if not matches:
+            self.hide_popup()
+            return
+        self._model.setStringList(matches)
+        self._completer.complete()
+        popup = self._completer.popup()
+        if popup is not None:
+            popup.setCurrentIndex(self._model.index(0, 0))
+
+    def is_popup_open(self) -> bool:
+        popup = self._completer.popup()
+        return bool(popup is not None and popup.isVisible() and self._model.rowCount() > 0)
+
+    def hide_popup(self):
+        popup = self._completer.popup()
+        if popup is not None:
+            popup.hide()
+
+    def move_popup_selection(self, delta: int):
+        popup = self._completer.popup()
+        count = self._model.rowCount()
+        if popup is None or count <= 0:
+            return
+        cur = popup.currentIndex().row()
+        if cur < 0:
+            nxt = 0
+        else:
+            nxt = max(0, min(count - 1, cur + delta))
+        idx = self._model.index(nxt, 0)
+        popup.setCurrentIndex(idx)
+        popup.scrollTo(idx)
+
+    def accept_current_completion(self) -> bool:
+        popup = self._completer.popup()
+        if popup is None or not popup.isVisible():
+            return False
+        idx = popup.currentIndex()
+        if not idx.isValid() and self._model.rowCount() > 0:
+            idx = self._model.index(0, 0)
+        if not idx.isValid():
+            return False
+        chosen = str(self._model.data(idx, Qt.ItemDataRole.DisplayRole) or "").strip()
+        if not chosen:
+            return False
+        head, _ = self._split_active_token()
+        self.setText(head + chosen)
+        self.setCursorPosition(len(self.text()))
+        popup.hide()
+        return True
+
+    def _on_popup_activated(self, chosen: str):
+        chosen_clean = str(chosen or "").strip()
+        if not chosen_clean:
+            return
+        head, _ = self._split_active_token()
+        self.setText(head + chosen_clean)
+        self.setCursorPosition(len(self.text()))
+        self.hide_popup()
+        self.completion_clicked.emit()
+
+
+class TagItemDelegate(QStyledItemDelegate):
+    """Inline F2 editor delegate providing live autocomplete for Language & Genre."""
+
+    def __init__(
+        self,
+        suggestions_fn: Callable[[int], list[str]],
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._suggestions_fn = suggestions_fn
+
+    def createEditor(self, parent: QWidget, option, index: QModelIndex) -> QWidget:
+        suggestions = self._suggestions_fn(index.column())
+        if suggestions:
+            editor = _TagAutoCompleteEdit(suggestions, parent)
+            editor.completion_clicked.connect(lambda ed=editor: self._commit_and_close(ed))
+            return editor
+        plain = QLineEdit(parent)
+        plain.setClearButtonEnabled(True)
+        return plain
+
+    def _commit_and_close(self, editor: QWidget):
+        self.commitData.emit(editor)
+        self.closeEditor.emit(editor, QAbstractItemDelegate.EndEditHint.NoHint)
+
+    def eventFilter(self, editor: QObject, event: QEvent) -> bool:
+        if isinstance(editor, _TagAutoCompleteEdit) and event.type() == QEvent.Type.KeyPress:
+            key = event.key()  # type: ignore[attr-defined]
+            if editor.is_popup_open():
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    editor.accept_current_completion()
+                    self._commit_and_close(editor)
+                    return True
+                if key == Qt.Key.Key_Tab:
+                    editor.accept_current_completion()
+                    return True
+                if key == Qt.Key.Key_Escape:
+                    editor.hide_popup()
+                    return True
+                if key == Qt.Key.Key_Down:
+                    editor.move_popup_selection(1)
+                    return True
+                if key == Qt.Key.Key_Up:
+                    editor.move_popup_selection(-1)
+                    return True
+                if key == Qt.Key.Key_PageDown:
+                    editor.move_popup_selection(6)
+                    return True
+                if key == Qt.Key.Key_PageUp:
+                    editor.move_popup_selection(-6)
+                    return True
+            elif key == Qt.Key.Key_Down and editor._all_suggestions:
+                _, tok = editor._split_active_token()
+                editor.show_ranked_popup(tok)
+                return True
+        return super().eventFilter(editor, event)
+
+
+class ArtworkZoomDialog(QDialog):
+    """Full-size cover artwork viewer dialog."""
+
+    def __init__(self, payload: ArtworkPayload, track_title: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(
+            f"Artwork — {track_title} ({payload.width}×{payload.height} {payload.format_label})"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+
+        img = QImage.fromData(payload.data)
+        pix = QPixmap.fromImage(img)
+        screen = self.screen() or QApplication.primaryScreen()
+        max_dim = 780
+        if screen is not None:
+            avail = screen.availableGeometry()
+            max_dim = min(840, avail.width() - 120, avail.height() - 140)
+
+        if pix.width() > max_dim or pix.height() > max_dim:
+            pix = pix.scaled(
+                max_dim,
+                max_dim,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+
+        img_lbl = QLabel()
+        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img_lbl.setPixmap(pix)
+        layout.addWidget(img_lbl, 1)
+
+        meta_lbl = QLabel(
+            f"{payload.width} × {payload.height} px  ·  {payload.format_label}  ·  "
+            f"{format_size(len(payload.data))}"
+        )
+        meta_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(meta_lbl)
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+
+class ClickableCoverLabel(QFrame):
+    """Paint-safe scaled cover preview widget that never inflates parent minimumSizeHint."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._orig_pixmap: Optional[QPixmap] = None
+        self._cached_scaled: Optional[QPixmap] = None
+        self._cached_key: Optional[tuple[int, int, int]] = None
+        self._placeholder: str = ""
+        self._warning_text: str = ""
+        self._pad: int = 4
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setMinimumSize(72, 54)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(72, 54)
+
+    def sizeHint(self) -> QSize:
+        return QSize(180, 180)
+
+    def placeholder_text(self) -> str:
+        return self._placeholder
+
+    def warning_text(self) -> str:
+        return self._warning_text
+
+    def set_cover_pixmap(
+        self,
+        pixmap: Optional[QPixmap],
+        placeholder: str = "",
+        warning_text: str = "",
+    ):
+        self._orig_pixmap = pixmap if (pixmap and not pixmap.isNull()) else None
+        self._cached_scaled = None
+        self._cached_key = None
+        self._placeholder = placeholder
+        self._warning_text = warning_text
+        if self._orig_pixmap is not None:
+            self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            self.setToolTip("Click to view full-size cover artwork (or drop an image to replace)")
+        else:
+            self.unsetCursor()
+            tip = "Drop a .jpg / .png / .webp image here or click 'Set Art...'"
+            if warning_text:
+                tip = f"{warning_text}\n\n{tip}"
+            self.setToolTip(tip)
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        rect = self.contentsRect().adjusted(self._pad, self._pad, -self._pad, -self._pad)
+        if rect.width() <= 4 or rect.height() <= 4:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        if self._orig_pixmap is not None:
+            key = (id(self._orig_pixmap), rect.width(), rect.height())
+            if self._cached_key != key or self._cached_scaled is None:
+                self._cached_scaled = self._orig_pixmap.scaled(
+                    rect.width(),
+                    rect.height(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                self._cached_key = key
+            sc = self._cached_scaled
+            x = rect.x() + (rect.width() - sc.width()) // 2
+            y = rect.y() + (rect.height() - sc.height()) // 2
+            painter.drawPixmap(x, y, sc)
+            painter.end()
+            return
+
+        flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap)
+        p_txt = self._placeholder.strip()
+        w_txt = self._warning_text.strip()
+
+        if p_txt and w_txt:
+            p_bounds = painter.boundingRect(rect, flags, p_txt)
+            w_bounds = painter.boundingRect(rect, flags, w_txt)
+            gap = 6
+            total_h = p_bounds.height() + gap + w_bounds.height()
+            start_y = max(rect.y(), rect.y() + (rect.height() - total_h) // 2)
+
+            p_rect = QRect(rect.x(), start_y, rect.width(), p_bounds.height() + 4)
+            painter.setPen(self.palette().color(QPalette.ColorRole.Text))
+            painter.drawText(p_rect, flags, p_txt)
+
+            w_top = start_y + p_bounds.height() + gap
+            avail_h = max(0, rect.bottom() - w_top + 1)
+            if avail_h >= 12:
+                w_rect = QRect(rect.x(), w_top, rect.width(), avail_h)
+                painter.setPen(_warning_theme_color())
+                painter.drawText(w_rect, flags, w_txt)
+        elif p_txt:
+            painter.setPen(self.palette().color(QPalette.ColorRole.Text))
+            painter.drawText(
+                rect,
+                int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+                p_txt,
+            )
+        painter.end()
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton and self._orig_pixmap is not None:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class ArtworkThumb(ClickableCoverLabel):
+    """Small always-visible cover thumbnail; click toggles the Cover Artwork panel."""
+
+    SIZE = 84
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._pad = 3
+        self.setMinimumSize(self.SIZE, self.SIZE)
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.set_cover_pixmap(None, "No art")
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(self.SIZE, self.SIZE)
+
+    def sizeHint(self) -> QSize:
+        return QSize(self.SIZE, self.SIZE)
+
+    def set_cover_pixmap(
+        self,
+        pixmap: Optional[QPixmap],
+        placeholder: str = "No art",
+        warning_text: str = "",
+    ):
+        super().set_cover_pixmap(pixmap, placeholder, warning_text)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Click to show or hide the Cover Artwork viewer & editor")
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        QFrame.mousePressEvent(self, event)
+
+
+class ArtworkPanel(QFrame):
+    """Sidebar panel for viewing, setting, removing, and exporting embedded cover art."""
+
+    SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+    set_art_clicked = pyqtSignal()
+    set_art_from_file = pyqtSignal(object)  # Path
+    remove_art_clicked = pyqtSignal()
+    export_art_clicked = pyqtSignal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setMinimumWidth(290)
+        self.setAcceptDrops(True)
+        self.current_payload: Optional[ArtworkPayload] = None
+        self.current_warnings: list[str] = []
+        self.current_title: str = ""
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+
+        hdr_row = QHBoxLayout()
+        hdr_row.addWidget(QLabel("<b>Cover Artwork</b>"), 1)
+        self.sel_badge = QLabel("No selection")
+        hdr_row.addWidget(self.sel_badge)
+        layout.addLayout(hdr_row)
+
+        self.cover_box = ClickableCoverLabel()
+        self.cover_box.set_cover_pixmap(None, "Select a song to view artwork")
+        self.cover_box.clicked.connect(self._open_zoom)
+        layout.addWidget(self.cover_box, 1)
+
+        self.spec_label = ElidedLabel("No artwork loaded")
+        layout.addWidget(self.spec_label)
+
+        self.warn_label = ElidedLabel("")
+        self.warn_label.setVisible(False)
+        layout.addWidget(self.warn_label)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(5)
+        self.set_btn = QPushButton("Set Art...")
+        self.set_btn.setIcon(ui_icon("insert-image", QStyle.StandardPixmap.SP_DialogOpenButton))
+        self.set_btn.setToolTip("Embed or replace cover art on selected song(s)")
+        self.set_btn.clicked.connect(self.set_art_clicked.emit)
+
+        self.remove_btn = QPushButton("Remove")
+        self.remove_btn.setIcon(ui_icon("edit-delete", QStyle.StandardPixmap.SP_TrashIcon))
+        self.remove_btn.setToolTip("Remove embedded cover art from selected song(s)")
+        self.remove_btn.clicked.connect(self.remove_art_clicked.emit)
+
+        self.export_btn = QPushButton("Export...")
+        self.export_btn.setIcon(ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton))
+        self.export_btn.setToolTip("Save embedded cover art to an image file")
+        self.export_btn.clicked.connect(self.export_art_clicked.emit)
+
+        btn_row.addWidget(self.set_btn)
+        btn_row.addWidget(self.remove_btn)
+        btn_row.addWidget(self.export_btn)
+        layout.addLayout(btn_row)
+
+        self.update_for_selection([], None)
+
+    def _apply_warn_label_color(self):
+        col = _warning_theme_color().name()
+        self.warn_label.setStyleSheet(f"color: {col}; font-weight: 600;")
+
+    def update_for_selection(
+        self,
+        selected_tracks: list[Track],
+        primary_track: Optional[Track],
+        payload: Optional[ArtworkPayload] = None,
+        payload_prefetched: bool = False,
+    ):
+        count = len(selected_tracks)
+        if count == 0 and primary_track is None:
+            self.sel_badge.setText("No selection")
+            self.current_payload = None
+            self.current_warnings = []
+            self.current_title = ""
+            self.cover_box.set_cover_pixmap(None, "Select a song to view artwork", "")
+            self.spec_label.setText("No track selected")
+            self.warn_label.set_full_text("")
+            self.warn_label.setVisible(False)
+            self.set_btn.setEnabled(False)
+            self.remove_btn.setEnabled(False)
+            self.export_btn.setEnabled(False)
+            return
+
+        target = primary_track or selected_tracks[0]
+        eff_tracks = selected_tracks if selected_tracks else [target]
+        self.sel_badge.setText(
+            f"{len(eff_tracks)} selected" if len(eff_tracks) > 1 else "1 song"
+        )
+        self.current_title = f"{target.artist} — {target.title}" if target.artist else target.title
+
+        if payload_prefetched:
+            pass  # caller already read the artwork once; avoid a second file read
+        else:
+            payload = extract_track_artwork(target.abs_path) if target.has_cover else None
+            if payload is None and Path(target.abs_path).is_file():
+                # Fallback check in case has_cover flag wasn't set
+                payload = extract_track_artwork(target.abs_path)
+
+        self.current_payload = payload
+        if payload is not None:
+            pix = QPixmap.fromImage(QImage.fromData(payload.data))
+            self.cover_box.set_cover_pixmap(pix)
+            self.spec_label.setText(
+                f"{payload.width} × {payload.height}  ·  {payload.format_label}  ·  "
+                f"{format_size(len(payload.data))}"
+            )
+            warnings = audit_artwork_warnings(payload)
+            self.current_warnings = warnings
+            if warnings:
+                self._apply_warn_label_color()
+                self.warn_label.set_full_text("⚠ " + "  ·  ".join(warnings))
+                self.warn_label.setToolTip(
+                    "Artwork warnings:\n• "
+                    + "\n• ".join(warnings)
+                    + "\n\nRecommended: 1:1 square JPEG or PNG, 500–3000 px, ≤2 MB."
+                )
+                self.warn_label.setVisible(True)
+            else:
+                self.warn_label.set_full_text("")
+                self.warn_label.setVisible(False)
+        else:
+            self.current_warnings = ["Missing cover artwork"]
+            self.warn_label.set_full_text("")
+            self.warn_label.setVisible(False)
+            self.cover_box.set_cover_pixmap(
+                None,
+                "No Embedded Artwork\n(Drop image or click Set Art...)",
+                "⚠ Missing cover artwork\nRecommended: 1:1 square JPEG/PNG (500–3000 px, ≤2 MB)",
+            )
+            self.spec_label.setText("No embedded artwork")
+
+        self.set_btn.setEnabled(len(eff_tracks) > 0)
+        any_has_cover = (payload is not None) or any(t.has_cover for t in eff_tracks)
+        self.remove_btn.setEnabled(any_has_cover)
+        self.export_btn.setEnabled(payload is not None)
+
+    def _open_zoom(self):
+        if self.current_payload is not None:
+            dlg = ArtworkZoomDialog(self.current_payload, self.current_title, self)
+            dlg.exec()
+
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if self.set_btn.isEnabled() and event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    ext = Path(url.toLocalFile()).suffix.lower()
+                    if ext in self.SUPPORTED_IMAGE_EXTS:
+                        event.acceptProposedAction()
+                        return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent):
+        if not self.set_btn.isEnabled() or not event.mimeData().hasUrls():
+            event.ignore()
+            return
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                p = Path(url.toLocalFile())
+                if p.is_file() and p.suffix.lower() in self.SUPPORTED_IMAGE_EXTS:
+                    event.acceptProposedAction()
+                    self.set_art_from_file.emit(p)
+                    return
+        event.ignore()
+
+
 class MainWindow(QMainWindow):
     DECADES = [
         ("≤50s", 1000, 1959),
@@ -1593,20 +2605,49 @@ class MainWindow(QMainWindow):
     def __init__(self, settings: Optional[QSettings] = None):
         super().__init__()
         self.setWindowTitle("Riffle")
+        self._restoring_ui = True
         self.resize(1380, 800)
 
         self.settings = settings if settings is not None else init_app_settings()
         self.library_root = ""
         self.scan_worker: Optional[ScanWorker] = None
         self.trash_worker: Optional[TrashWorker] = None
+        self.meta_worker: Optional[MetadataWriteWorker] = None
+        self._meta_prog: Optional[QProgressDialog] = None
         self._decade_buttons: list[tuple[QPushButton, int, int]] = []
         self._more_filter_widgets: list[QWidget] = []
         self._dir_completer_initialized = False
+
+        self._last_normal_size = QSize(
+            max(640, self.settings.value("window_normal_width", 1380, type=int)),
+            max(480, self.settings.value("window_normal_height", 800, type=int)),
+        )
+        self._saved_maximized = self.settings.value("window_maximized", False, type=bool)
+        self._last_sidebar_width = max(
+            290, self.settings.value("sidebar_width", 380, type=int)
+        )
+        self._last_artwork_height = max(
+            120, self.settings.value("sidebar_artwork_height", 250, type=int)
+        )
+        self._last_crate_height = max(
+            120, self.settings.value("sidebar_crate_height", 340, type=int)
+        )
+        self._initial_show_done = False
 
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
         self._filter_timer.setInterval(120)
         self._filter_timer.timeout.connect(self.apply_filters)
+
+        self._artwork_timer = QTimer(self)
+        self._artwork_timer.setSingleShot(True)
+        self._artwork_timer.setInterval(35)
+        self._artwork_timer.timeout.connect(self._refresh_artwork_panel)
+
+        self._ui_save_timer = QTimer(self)
+        self._ui_save_timer.setSingleShot(True)
+        self._ui_save_timer.setInterval(250)
+        self._ui_save_timer.timeout.connect(self._save_ui_state)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -1649,6 +2690,15 @@ class MainWindow(QMainWindow):
         self.cancel_scan_btn.setVisible(False)
         self.cancel_scan_btn.clicked.connect(self.cancel_scan)
 
+        self.toggle_artwork_btn = QPushButton("Artwork")
+        self.toggle_artwork_btn.setCheckable(True)
+        self.toggle_artwork_btn.setChecked(True)
+        self.toggle_artwork_btn.setIcon(
+            ui_icon("image-x-generic", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        )
+        self.toggle_artwork_btn.setToolTip("Show or hide the Cover Artwork viewer & editor")
+        self.toggle_artwork_btn.toggled.connect(self._on_toggle_artwork)
+
         self.toggle_crate_btn = QPushButton("Crate (0)")
         self.toggle_crate_btn.setCheckable(True)
         self.toggle_crate_btn.setChecked(True)
@@ -1663,6 +2713,7 @@ class MainWindow(QMainWindow):
         top_row.addWidget(browse_btn)
         top_row.addWidget(self.scan_btn)
         top_row.addWidget(self.cancel_scan_btn)
+        top_row.addWidget(self.toggle_artwork_btn)
         top_row.addWidget(self.toggle_crate_btn)
         main_layout.addLayout(top_row)
 
@@ -1694,6 +2745,19 @@ class MainWindow(QMainWindow):
         f_grid.addWidget(self.language_combo, 0, 5)
         f_grid.addWidget(_rlabel("Genre:"), 0, 6)
         f_grid.addWidget(self.genre_combo, 0, 7)
+
+        # Always-visible mini cover thumbnail (right edge, rows 0-2); click = toggle Artwork panel
+        self.artwork_thumb = ArtworkThumb()
+        self.artwork_thumb.clicked.connect(self.toggle_artwork_btn.toggle)
+        f_grid.addWidget(
+            self.artwork_thumb,
+            0,
+            8,
+            3,
+            1,
+            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight,
+        )
+        f_grid.setColumnStretch(8, 0)
 
         # Row 1: Artist (Col 1) | Album (Col 2) | Format (Col 3) | Year From-To (Col 4)
         self.artist_edit = QLineEdit()
@@ -1759,7 +2823,7 @@ class MainWindow(QMainWindow):
         more_divider = QFrame()
         more_divider.setFrameShape(QFrame.Shape.HLine)
         more_divider.setFrameShadow(QFrame.Shadow.Sunken)
-        f_grid.addWidget(more_divider, 3, 0, 1, 8)
+        f_grid.addWidget(more_divider, 3, 0, 1, 9)
         self._more_filter_widgets.append(more_divider)
 
         # Row 4 (More Filters): Title | Composer | Comment | Folder
@@ -1893,24 +2957,32 @@ class MainWindow(QMainWindow):
             combo_widget.view().setMinimumWidth(220)
             combo_widget.currentTextChanged.connect(self.apply_filters)
 
-        # --- Center Splitter: Results Table + Multi-Column Crate ---
+        # --- Center Splitter: Results Table + Right Sidebar (Artwork + Crate) ---
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
 
         self.model = TrackTableModel()
+        self.model.tag_edit_requested.connect(self._on_tag_edit_requested)
         self.proxy = TrackFilterProxyModel()
         self.proxy.setSourceModel(self.model)
 
         self.table = QTableView()
+        self.table.setMinimumSize(260, 90)
         self.table.setModel(self.proxy)
         self.table.setSortingEnabled(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.EditKeyPressed)
+        self.table.setItemDelegate(
+            TagItemDelegate(self._tag_suggestions_for_column, self.table)
+        )
         self.table.setAlternatingRowColors(True)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_context_menu)
         self.table.doubleClicked.connect(self.preview_proxy_index)
-        self.table.selectionModel().selectionChanged.connect(self.update_stats)
+        self.table.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
+        self.table.selectionModel().currentChanged.connect(
+            lambda *_: self._schedule_artwork_refresh()
+        )
 
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -1918,14 +2990,14 @@ class MainWindow(QMainWindow):
         header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         header.customContextMenuRequested.connect(self._show_header_menu)
 
-        default_widths = {
+        self._default_table_widths = {
             0: 44,   # #
             1: 190,  # Title
             2: 140,  # Artist
             3: 160,  # Album
             4: 115,  # Genre
             5: 88,   # Language
-            6: 52,   # Year
+            6: 88,   # Year (full release date)
             7: 58,   # Format
             8: 88,   # Bitrate
             9: 64,   # Duration
@@ -1933,13 +3005,31 @@ class MainWindow(QMainWindow):
             11: 140, # Composer
             12: 115, # Sample Rate
             13: 150, # Comment
+            14: 140, # Album Artist
+            15: 56,  # Disc #
+            16: 54,  # Cover
+            17: 180, # Relative Path
         }
-        for col_idx, width in default_widths.items():
+        self._table_col_widths: dict[int, int] = dict(self._default_table_widths)
+        for col_idx, width in self._default_table_widths.items():
             self.table.setColumnWidth(col_idx, width)
         for hidden_col in TrackTableModel.DEFAULT_HIDDEN_COLS:
             self.table.setColumnHidden(hidden_col, True)
+        header.sectionResized.connect(self._on_table_section_resized)
+        header.sectionMoved.connect(lambda *_: self._schedule_ui_state_save())
+
+        self.artwork_panel = ArtworkPanel()
+        self.artwork_panel.set_art_clicked.connect(self.prompt_and_set_artwork)
+        self.artwork_panel.set_art_from_file.connect(self.set_artwork_from_path)
+        self.artwork_panel.remove_art_clicked.connect(self.remove_selected_artwork)
+        self.artwork_panel.export_art_clicked.connect(self.export_current_artwork)
 
         self.crate_panel = CratePanel()
+        self._crate_col_widths: dict[int, int] = dict(self.crate_panel.DEFAULT_WIDTHS)
+        crate_hdr = self.crate_panel.tree.header()
+        crate_hdr.sectionResized.connect(self._on_crate_section_resized)
+        crate_hdr.sectionMoved.connect(lambda *_: self._schedule_ui_state_save())
+        self.crate_panel.columns_changed.connect(self._schedule_ui_state_save)
         self.crate_panel.changed.connect(self._on_crate_changed)
         self.crate_panel.play_requested.connect(self._play_track_in_preview)
         self.crate_panel.copy_requested.connect(
@@ -1956,11 +3046,26 @@ class MainWindow(QMainWindow):
         )
         self.crate_panel.load_playlist_requested.connect(self.load_playlist_into_crate)
 
+        self.right_sidebar = QSplitter(Qt.Orientation.Vertical)
+        self.right_sidebar.setChildrenCollapsible(False)
+        self.right_sidebar.addWidget(self.artwork_panel)
+        self.right_sidebar.addWidget(self.crate_panel)
+        self.right_sidebar.setCollapsible(0, False)
+        self.right_sidebar.setCollapsible(1, False)
+        self.right_sidebar.setStretchFactor(0, 2)
+        self.right_sidebar.setStretchFactor(1, 3)
+        self.right_sidebar.setSizes([self._last_artwork_height, self._last_crate_height])
+        self.right_sidebar.splitterMoved.connect(self._on_right_splitter_moved)
+
+        self.splitter.setChildrenCollapsible(False)
         self.splitter.addWidget(self.table)
-        self.splitter.addWidget(self.crate_panel)
+        self.splitter.addWidget(self.right_sidebar)
+        self.splitter.setCollapsible(0, False)
+        self.splitter.setCollapsible(1, False)
         self.splitter.setStretchFactor(0, 3)
         self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([960, 390])
+        self.splitter.setSizes([max(400, 1350 - self._last_sidebar_width), self._last_sidebar_width])
+        self.splitter.splitterMoved.connect(self._on_main_splitter_moved)
 
         main_layout.addWidget(self.splitter, 1)
 
@@ -2018,6 +3123,12 @@ class MainWindow(QMainWindow):
         bottom_row.addWidget(self.update_pl_btn)
         main_layout.addLayout(bottom_row)
 
+        # Pre-initialize status bar with Ignored horizontal policy so it never pops in mid-session
+        sb = self.statusBar()
+        sb.setSizeGripEnabled(True)
+        sb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        sb.setMinimumWidth(80)
+
         # --- Keyboard Shortcuts ---
         copy_shortcut = QShortcut(QKeySequence.StandardKey.Copy, self.table)
         copy_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
@@ -2041,6 +3152,7 @@ class MainWindow(QMainWindow):
         space_shortcut.activated.connect(self._on_space_pressed)
 
         self._restore_ui_state()
+        self._restoring_ui = False
 
         if self.library_root:
             self.stats_label.setText("Folder ready. Click 'Scan' to load songs.")
@@ -2058,33 +3170,276 @@ class MainWindow(QMainWindow):
         completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.folder_edit.setCompleter(completer)
 
+    def _schedule_ui_state_save(self):
+        if not self._restoring_ui:
+            self._ui_save_timer.start()
+
+    def _on_table_section_resized(self, logical_index: int, _old_size: int, new_size: int):
+        if new_size > 0 and not self.table.isColumnHidden(logical_index):
+            self._table_col_widths[logical_index] = new_size
+            self._schedule_ui_state_save()
+
+    def _on_crate_section_resized(self, logical_index: int, _old_size: int, new_size: int):
+        if new_size > 0 and not self.crate_panel.tree.isColumnHidden(logical_index):
+            self._crate_col_widths[logical_index] = new_size
+            self._schedule_ui_state_save()
+
+    def _on_main_splitter_moved(self, _pos: int, _index: int):
+        if self._restoring_ui or not self.right_sidebar.isVisible():
+            return
+        sizes = self.splitter.sizes()
+        if len(sizes) >= 2 and sizes[1] > 0:
+            self._last_sidebar_width = max(290, sizes[1])
+            self._schedule_ui_state_save()
+
+    def _on_right_splitter_moved(self, _pos: int, _index: int):
+        if self._restoring_ui:
+            return
+        if self.artwork_panel.isVisible() and self.crate_panel.isVisible():
+            v_sizes = self.right_sidebar.sizes()
+            if len(v_sizes) >= 2 and v_sizes[0] > 0 and v_sizes[1] > 0:
+                self._last_artwork_height = max(120, v_sizes[0])
+                self._last_crate_height = max(120, v_sizes[1])
+                self._schedule_ui_state_save()
+
+    def _capture_live_sidebar_sizes(self):
+        if self.right_sidebar.isVisible():
+            sizes = self.splitter.sizes()
+            if len(sizes) >= 2 and sizes[1] > 0:
+                self._last_sidebar_width = max(290, sizes[1])
+            if self.artwork_panel.isVisible() and self.crate_panel.isVisible():
+                v_sizes = self.right_sidebar.sizes()
+                if len(v_sizes) >= 2 and v_sizes[0] > 0 and v_sizes[1] > 0:
+                    self._last_artwork_height = max(120, v_sizes[0])
+                    self._last_crate_height = max(120, v_sizes[1])
+
+    def _apply_saved_sidebar_sizes(self):
+        any_open = self.toggle_artwork_btn.isChecked() or self.toggle_crate_btn.isChecked()
+        if not any_open:
+            return
+        min_table_w = max(260, self.table.minimumWidth())
+        min_side_w = 290
+        total_w = sum(self.splitter.sizes())
+        if not self.isVisible() or total_w < (min_table_w + min_side_w):
+            total_w = max(min_table_w + self._last_sidebar_width, self.width() - 24)
+        target_side_w = max(
+            min_side_w,
+            min(self._last_sidebar_width, max(min_side_w, total_w - min_table_w)),
+        )
+        prev_flag = self._restoring_ui
+        self._restoring_ui = True
+        try:
+            self.splitter.setSizes([max(min_table_w, total_w - target_side_w), target_side_w])
+            if self.toggle_artwork_btn.isChecked() and self.toggle_crate_btn.isChecked():
+                self.right_sidebar.setSizes(
+                    [max(120, self._last_artwork_height), max(120, self._last_crate_height)]
+                )
+        finally:
+            self._restoring_ui = prev_flag
+
+    @staticmethod
+    def _encode_width_map(widths: dict[int, int]) -> str:
+        return ",".join(f"{k}:{v}" for k, v in sorted(widths.items()) if v > 0)
+
+    @staticmethod
+    def _decode_width_map(raw: str) -> dict[int, int]:
+        out: dict[int, int] = {}
+        if not raw:
+            return out
+        for pair in raw.split(","):
+            if ":" not in pair:
+                continue
+            k_s, v_s = pair.split(":", 1)
+            if k_s.strip().isdigit() and v_s.strip().isdigit():
+                val = int(v_s.strip())
+                if val > 0:
+                    out[int(k_s.strip())] = val
+        return out
+
+    def _clamp_size_to_screen(self, sz: QSize) -> QSize:
+        w = max(640, sz.width())
+        h = max(480, sz.height())
+        if QApplication.platformName() == "offscreen":
+            return QSize(w, h)
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if avail.width() >= 640 and avail.height() >= 480:
+                w = min(w, avail.width())
+                h = min(h, avail.height())
+        return QSize(w, h)
+
     def _restore_ui_state(self):
         geom = self.settings.value("window_geometry")
         if isinstance(geom, QByteArray) and not geom.isEmpty():
             self.restoreGeometry(geom)
-            screen = self.screen() or QApplication.primaryScreen()
-            if screen is not None and not self.isMaximized():
-                avail = screen.availableGeometry()
-                if self.width() > avail.width() or self.height() > avail.height():
-                    self.resize(
-                        min(self.width(), avail.width()),
-                        min(self.height(), avail.height()),
-                    )
-        hdr_state = self.settings.value("table_header_state")
+
+        self._saved_maximized = self.settings.value(
+            "window_maximized",
+            bool(self.windowState() & Qt.WindowState.WindowMaximized) or self.isMaximized(),
+            type=bool,
+        )
+        self._last_normal_size = self._clamp_size_to_screen(self._last_normal_size)
+        if not self._saved_maximized:
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMaximized)
+            self.resize(self._last_normal_size)
+        else:
+            self.resize(self._last_normal_size)
+            self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+
+        hdr_state = self.settings.value("table_header_state_v2")
         if isinstance(hdr_state, QByteArray) and not hdr_state.isEmpty():
             self.table.horizontalHeader().restoreState(hdr_state)
-        crate_hdr_state = self.settings.value("crate_header_state")
+
+        saved_t_widths = self._decode_width_map(
+            self.settings.value("table_col_widths_v2", "", type=str)
+        )
+        if saved_t_widths:
+            self._table_col_widths.update(saved_t_widths)
+        else:
+            for c in range(len(TrackTableModel.COLUMNS)):
+                if not self.table.isColumnHidden(c) and self.table.columnWidth(c) > 0:
+                    self._table_col_widths[c] = self.table.columnWidth(c)
+
+        if self.settings.contains("table_hidden_cols_v2"):
+            raw_hidden = self.settings.value("table_hidden_cols_v2", "", type=str)
+            hidden_set = {
+                int(x) for x in raw_hidden.split(",") if x.strip().isdigit()
+            } - {1}
+            for c in range(len(TrackTableModel.COLUMNS)):
+                self.table.setColumnHidden(c, c in hidden_set)
+
+        for c in range(len(TrackTableModel.COLUMNS) - 1):
+            if not self.table.isColumnHidden(c) and c in self._table_col_widths:
+                self.table.setColumnWidth(c, self._table_col_widths[c])
+
+        if not self.settings.value("year_col_full_date_v1", False, type=bool):
+            if not self.table.isColumnHidden(6) and self.table.columnWidth(6) < 88:
+                self.table.setColumnWidth(6, 88)
+                self._table_col_widths[6] = 88
+            self.settings.setValue("year_col_full_date_v1", True)
+
+        crate_hdr_state = self.settings.value(
+            "crate_header_state_v2", self.settings.value("crate_header_state")
+        )
         if isinstance(crate_hdr_state, QByteArray) and not crate_hdr_state.isEmpty():
             self.crate_panel.tree.header().restoreState(crate_hdr_state)
+            self.crate_panel.tree.header().setSectionResizeMode(
+                QHeaderView.ResizeMode.Interactive
+            )
+            self.crate_panel.tree.header().setStretchLastSection(True)
+
+        saved_c_widths = self._decode_width_map(
+            self.settings.value("crate_col_widths_v2", "", type=str)
+        )
+        if saved_c_widths:
+            self._crate_col_widths.update(saved_c_widths)
+
+        if self.settings.contains("crate_hidden_cols_v2"):
+            raw_c_hidden = self.settings.value("crate_hidden_cols_v2", "", type=str)
+            c_hidden_set = {
+                int(x) for x in raw_c_hidden.split(",") if x.strip().isdigit()
+            } - {1}
+            for c in range(len(CratePanel.COLUMNS)):
+                self.crate_panel.tree.setColumnHidden(c, c in c_hidden_set)
+
+        for c in range(len(CratePanel.COLUMNS)):
+            if not self.crate_panel.tree.isColumnHidden(c) and c in self._crate_col_widths:
+                self.crate_panel.tree.setColumnWidth(c, self._crate_col_widths[c])
+
+        art_vis = self.settings.value("artwork_visible", True, type=bool)
         crate_vis = self.settings.value("crate_visible", True, type=bool)
+        self.toggle_artwork_btn.blockSignals(True)
+        self.toggle_crate_btn.blockSignals(True)
+        self.toggle_artwork_btn.setChecked(art_vis)
         self.toggle_crate_btn.setChecked(crate_vis)
+        self.toggle_artwork_btn.blockSignals(False)
+        self.toggle_crate_btn.blockSignals(False)
+        self.artwork_panel.setVisible(art_vis)
         self.crate_panel.setVisible(crate_vis)
+        self.right_sidebar.setVisible(art_vis or crate_vis)
+        self._apply_saved_sidebar_sizes()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._initial_show_done:
+            self._initial_show_done = True
+            QTimer.singleShot(0, self._post_show_layout_sync)
+
+    def show_with_saved_state(self):
+        if self._saved_maximized:
+            self.showMaximized()
+        else:
+            self.show()
+
+    def _post_show_layout_sync(self):
+        if not self.isMaximized() and QApplication.platformName() != "offscreen":
+            clamped = self._clamp_size_to_screen(self.size())
+            if clamped != self.size():
+                self.resize(clamped)
+        self._apply_saved_sidebar_sizes()
+
+    def resizeEvent(self, event: QResizeEvent):
+        super().resizeEvent(event)
+        if self._restoring_ui:
+            return
+        is_max = bool(self.windowState() & Qt.WindowState.WindowMaximized) or self.isMaximized()
+        if not is_max and not self.isFullScreen() and not self.isMinimized():
+            sz = self.size()
+            if sz.width() >= 400 and sz.height() >= 300:
+                self._last_normal_size = QSize(sz.width(), sz.height())
+            self._schedule_ui_state_save()
+
+    def changeEvent(self, event: QEvent):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and not self._restoring_ui:
+            self._saved_maximized = (
+                bool(self.windowState() & Qt.WindowState.WindowMaximized) or self.isMaximized()
+            )
+            self._schedule_ui_state_save()
 
     def _save_ui_state(self):
+        self._ui_save_timer.stop()
+        self._capture_live_sidebar_sizes()
+        is_max = bool(self.windowState() & Qt.WindowState.WindowMaximized) or self.isMaximized()
+        self._saved_maximized = is_max
+        if not is_max and not self.isFullScreen() and not self.isMinimized():
+            sz = self.size()
+            if sz.width() >= 400 and sz.height() >= 300:
+                self._last_normal_size = QSize(sz.width(), sz.height())
+
+        for c in range(len(TrackTableModel.COLUMNS)):
+            if not self.table.isColumnHidden(c) and self.table.columnWidth(c) > 0:
+                self._table_col_widths[c] = self.table.columnWidth(c)
+        for c in range(len(CratePanel.COLUMNS)):
+            if not self.crate_panel.tree.isColumnHidden(c) and self.crate_panel.tree.columnWidth(c) > 0:
+                self._crate_col_widths[c] = self.crate_panel.tree.columnWidth(c)
+
+        t_hidden = ",".join(
+            str(c) for c in range(len(TrackTableModel.COLUMNS)) if self.table.isColumnHidden(c)
+        )
+        c_hidden = ",".join(
+            str(c) for c in range(len(CratePanel.COLUMNS)) if self.crate_panel.tree.isColumnHidden(c)
+        )
+
         self.settings.setValue("window_geometry", self.saveGeometry())
-        self.settings.setValue("table_header_state", self.table.horizontalHeader().saveState())
-        self.settings.setValue("crate_header_state", self.crate_panel.tree.header().saveState())
-        self.settings.setValue("crate_visible", self.crate_panel.isVisible())
+        self.settings.setValue("window_maximized", self._saved_maximized)
+        self.settings.setValue("window_normal_width", self._last_normal_size.width())
+        self.settings.setValue("window_normal_height", self._last_normal_size.height())
+        self.settings.setValue("sidebar_width", self._last_sidebar_width)
+        self.settings.setValue("sidebar_artwork_height", self._last_artwork_height)
+        self.settings.setValue("sidebar_crate_height", self._last_crate_height)
+        self.settings.setValue("table_header_state_v2", self.table.horizontalHeader().saveState())
+        self.settings.setValue("table_col_widths_v2", self._encode_width_map(self._table_col_widths))
+        self.settings.setValue("table_hidden_cols_v2", t_hidden)
+        self.settings.setValue(
+            "crate_header_state_v2", self.crate_panel.tree.header().saveState()
+        )
+        self.settings.setValue("crate_col_widths_v2", self._encode_width_map(self._crate_col_widths))
+        self.settings.setValue("crate_hidden_cols_v2", c_hidden)
+        self.settings.setValue("artwork_visible", self.toggle_artwork_btn.isChecked())
+        self.settings.setValue("crate_visible", self.toggle_crate_btn.isChecked())
+        self.settings.sync()
 
     def closeEvent(self, event: QCloseEvent):
         self._save_ui_state()
@@ -2095,9 +3450,22 @@ class MainWindow(QMainWindow):
         if self.trash_worker and self.trash_worker.isRunning():
             self.trash_worker.cancel()
             self.trash_worker.wait(4000)
+        if self.meta_worker and self.meta_worker.isRunning():
+            self.meta_worker.cancel()
+            self.meta_worker.wait(4000)
         super().closeEvent(event)
 
     # --- Header Column Visibility Menu ---
+
+    def _toggle_table_column(self, col_idx: int, visible: bool):
+        self.table.setColumnHidden(col_idx, not visible)
+        if visible:
+            saved_w = self._table_col_widths.get(
+                col_idx, self._default_table_widths.get(col_idx, 100)
+            )
+            if self.table.columnWidth(col_idx) <= 0 and saved_w > 0:
+                self.table.setColumnWidth(col_idx, saved_w)
+        self._schedule_ui_state_save()
 
     def _show_header_menu(self, pos):
         menu = QMenu(self)
@@ -2109,7 +3477,7 @@ class MainWindow(QMainWindow):
             if col_idx == 1:
                 act.setEnabled(False)
             act.toggled.connect(
-                lambda checked, c=col_idx: self.table.setColumnHidden(c, not checked)
+                lambda checked, c=col_idx: self._toggle_table_column(c, checked)
             )
             menu.addAction(act)
         menu.exec(header.mapToGlobal(pos))
@@ -2219,6 +3587,7 @@ class MainWindow(QMainWindow):
         self.model.set_tracks(tracks)
         self._refresh_filter_combos_from_model()
         self.apply_filters()
+        self._refresh_artwork_panel()
 
     def on_scan_error(self, message: str):
         self.scan_btn.setEnabled(True)
@@ -2531,6 +3900,18 @@ class MainWindow(QMainWindow):
 
         menu = QMenu(self)
 
+        if (
+            idx.column() in TrackTableModel.COLUMN_TO_TAG_FIELD
+            and not self.model.is_trashed(track.abs_path)
+        ):
+            edit_cell_act = QAction(f"Edit {col_name}...\tF2", self)
+            edit_cell_act.setIcon(
+                ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+            )
+            edit_cell_act.triggered.connect(lambda: self.table.edit(idx))
+            menu.addAction(edit_cell_act)
+            menu.addSeparator()
+
         preview_act = QAction("Preview in Riffle (Double-Click / Space)", self)
         preview_act.setIcon(ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay))
         preview_act.triggered.connect(lambda: self._play_track_in_preview(track))
@@ -2620,6 +4001,18 @@ class MainWindow(QMainWindow):
 
         menu.addSeparator()
 
+        set_art_act = QAction("Set / Replace Cover Artwork...", self)
+        set_art_act.setIcon(ui_icon("insert-image", QStyle.StandardPixmap.SP_DialogOpenButton))
+        set_art_act.triggered.connect(self.prompt_and_set_artwork)
+        menu.addAction(set_art_act)
+
+        if track.has_cover or any(t.has_cover for t in self.selected_tracks()):
+            rem_art_act = QAction("Remove Cover Artwork...", self)
+            rem_art_act.triggered.connect(self.remove_selected_artwork)
+            menu.addAction(rem_art_act)
+
+        menu.addSeparator()
+
         add_crate_act = QAction("Add Selected to Crate\tCtrl+D", self)
         add_crate_act.triggered.connect(self.add_selected_to_crate)
         menu.addAction(add_crate_act)
@@ -2651,8 +4044,317 @@ class MainWindow(QMainWindow):
 
     # --- The Crate Operations ---
 
+    # --- Sidebar Visibility, F2 Tag Editing & Cover Artwork Operations ---
+
+    def _sync_right_sidebar_visibility(self):
+        any_open = self.toggle_artwork_btn.isChecked() or self.toggle_crate_btn.isChecked()
+        self.right_sidebar.setVisible(any_open)
+        if any_open:
+            self._apply_saved_sidebar_sizes()
+
+    def _on_toggle_artwork(self, checked: bool):
+        if not checked:
+            self._capture_live_sidebar_sizes()
+        self.artwork_panel.setVisible(checked)
+        self._sync_right_sidebar_visibility()
+        if checked:
+            self._refresh_artwork_panel()
+        self._schedule_ui_state_save()
+
     def _on_toggle_crate(self, checked: bool):
+        if not checked:
+            self._capture_live_sidebar_sizes()
         self.crate_panel.setVisible(checked)
+        self._sync_right_sidebar_visibility()
+        self._schedule_ui_state_save()
+
+    def _on_table_selection_changed(self, *_args):
+        self.update_stats()
+        self._schedule_artwork_refresh()
+
+    def _schedule_artwork_refresh(self):
+        # The thumbnail is always visible, so refresh regardless of the sidebar toggle.
+        self._artwork_timer.start()
+
+    def _refresh_artwork_panel(self):
+        sel = self.selected_tracks()
+        cur = self._track_from_proxy_index(self.table.currentIndex())
+        if cur is not None and self.model.is_trashed(cur.abs_path):
+            cur = None
+
+        target = cur or (sel[0] if sel else None)
+        payload: Optional[ArtworkPayload] = None
+        if target is not None and Path(target.abs_path).is_file():
+            payload = extract_track_artwork(target.abs_path)  # single read for both views
+
+        if payload is not None:
+            self.artwork_thumb.set_cover_pixmap(
+                QPixmap.fromImage(QImage.fromData(payload.data))
+            )
+        else:
+            self.artwork_thumb.set_cover_pixmap(None, "No art")
+
+        if self.toggle_artwork_btn.isChecked():
+            self.artwork_panel.update_for_selection(
+                sel, cur, payload=payload, payload_prefetched=True
+            )
+
+    def _tag_suggestions_for_column(self, col: int) -> list[str]:
+        if col == 4:  # Genre
+            return [
+                self.genre_combo.itemText(i)
+                for i in range(self.genre_combo.count())
+                if self.genre_combo.itemText(i) not in {"ALL", UNTAGGED_FILTER}
+            ]
+        if col == 5:  # Language
+            seen_lower: set[str] = set()
+            merged: list[str] = []
+            lib_langs = [
+                self.language_combo.itemText(i)
+                for i in range(self.language_combo.count())
+                if self.language_combo.itemText(i) not in {"ALL", UNTAGGED_FILTER}
+            ]
+            for lang in (*KNOWN_LANGUAGES, *lib_langs):
+                clean = lang.strip()
+                if clean and clean.lower() not in seen_lower:
+                    seen_lower.add(clean.lower())
+                    merged.append(clean)
+            return merged
+        return []
+
+    def _on_tag_edit_requested(
+        self,
+        source_row: int,
+        col_label: str,
+        field_name: str,
+        new_value: str,
+    ):
+        target = self.model.track_at(source_row)
+        if target is None or self.model.is_trashed(target.abs_path):
+            return
+
+        tracks_to_edit = [target]
+        sel = self.selected_tracks()
+        if (
+            field_name in TrackTableModel.BATCHABLE_TAG_FIELDS
+            and len(sel) > 1
+            and any(t.abs_path == target.abs_path for t in sel)
+        ):
+            val_disp = f'"{new_value}"' if new_value else "(clear / empty)"
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle(f"Edit {col_label}")
+            box.setText(
+                f"You have <b>{len(sel)}</b> songs selected.\n\n"
+                f"Apply <b>{col_label} = {val_disp}</b> to all {len(sel)} selected songs, "
+                "or only the edited song?"
+            )
+            btn_all = box.addButton(
+                f"Apply to All {len(sel)} Selected", QMessageBox.ButtonRole.AcceptRole
+            )
+            btn_one = box.addButton("Only This Song", QMessageBox.ButtonRole.YesRole)
+            btn_cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(btn_all)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_cancel:
+                return
+            if clicked == btn_all:
+                tracks_to_edit = sel
+
+        self._start_metadata_write(
+            tracks=tracks_to_edit,
+            label=f"Saving {col_label}",
+            tag_changes={field_name: new_value},
+        )
+
+    def prompt_and_set_artwork(self):
+        tracks = self.selected_tracks()
+        if not tracks:
+            cur = self.current_or_first_selected_track()
+            if cur and not self.model.is_trashed(cur.abs_path):
+                tracks = [cur]
+        if not tracks:
+            QMessageBox.information(self, "No Selection", "Select one or more songs first.")
+            return
+
+        start_dir = self.settings.value(
+            "last_artwork_dir",
+            str(Path(tracks[0].abs_path).parent),
+            type=str,
+        )
+        img_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Cover Image",
+            start_dir,
+            "Images (*.jpg *.jpeg *.png *.webp *.bmp);;All Files (*)",
+        )
+        if not img_str:
+            return
+        img_path = Path(img_str)
+        self.settings.setValue("last_artwork_dir", str(img_path.parent))
+        self.set_artwork_from_path(img_path)
+
+    def set_artwork_from_path(self, img_path: Path):
+        tracks = self.selected_tracks()
+        if not tracks:
+            cur = self.current_or_first_selected_track()
+            if cur and not self.model.is_trashed(cur.abs_path):
+                tracks = [cur]
+        if not tracks:
+            return
+
+        try:
+            payload = prepare_artwork_payload(img_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Invalid Image", str(exc))
+            return
+
+        if len(tracks) > 1:
+            ans = QMessageBox.question(
+                self,
+                "Embed Cover Artwork",
+                f"Embed '{img_path.name}' ({payload.width}×{payload.height} {payload.format_label}) "
+                f"into all <b>{len(tracks)}</b> selected songs?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
+        self._start_metadata_write(
+            tracks=tracks,
+            label="Embedding Cover Artwork",
+            artwork_mode="set",
+            artwork_payload=payload,
+        )
+
+    def remove_selected_artwork(self):
+        tracks = self.selected_tracks()
+        if not tracks:
+            cur = self.current_or_first_selected_track()
+            if cur and not self.model.is_trashed(cur.abs_path):
+                tracks = [cur]
+        if not tracks:
+            QMessageBox.information(self, "No Selection", "Select one or more songs first.")
+            return
+
+        ans = QMessageBox.question(
+            self,
+            "Remove Cover Artwork",
+            f"Remove embedded cover artwork from <b>{len(tracks)}</b> selected song(s)?\n\n"
+            "(All text tags and audio data will remain untouched.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        self._start_metadata_write(
+            tracks=tracks,
+            label="Removing Cover Artwork",
+            artwork_mode="remove",
+        )
+
+    def export_current_artwork(self):
+        payload = self.artwork_panel.current_payload
+        if payload is None:
+            return
+        ext = ".png" if payload.mime == "image/png" else ".jpg"
+        cur = self.current_or_first_selected_track()
+        default_dir = (
+            str(Path(cur.abs_path).parent)
+            if cur
+            else self.settings.value("last_artwork_dir", str(Path.home()), type=str)
+        )
+        default_name = str(Path(default_dir) / f"cover{ext}")
+        out_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Cover Artwork",
+            default_name,
+            f"Image (*{ext});;All Files (*)",
+        )
+        if not out_str:
+            return
+        out_path = Path(out_str)
+        try:
+            out_path.write_bytes(payload.data)
+            self.settings.setValue("last_artwork_dir", str(out_path.parent))
+            self.statusBar().showMessage(f"Exported cover artwork to: {out_path}", 3500)
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Error", f"Could not save image:\n{exc}")
+
+    def _start_metadata_write(
+        self,
+        tracks: list[Track],
+        label: str,
+        tag_changes: Optional[dict[str, str]] = None,
+        artwork_mode: Optional[str] = None,
+        artwork_payload: Optional[ArtworkPayload] = None,
+    ):
+        if self.meta_worker and self.meta_worker.isRunning():
+            QMessageBox.information(
+                self, "Busy", "Please wait for the current tag save to finish."
+            )
+            return
+
+        self._release_player_if_affected(tracks)
+        lib_path = Path(self.library_root) if self.library_root else None
+
+        self._meta_prog = QProgressDialog(f"{label}...", "Cancel", 0, len(tracks), self)
+        self._meta_prog.setWindowTitle(label)
+        self._meta_prog.setWindowModality(Qt.WindowModality.WindowModal)
+        self._meta_prog.setAutoClose(False)
+        self._meta_prog.setAutoReset(False)
+        self._meta_prog.setMinimumDuration(250)
+
+        self._meta_label = label
+        self.meta_worker = MetadataWriteWorker(
+            tracks=tracks,
+            library_root=lib_path,
+            tag_changes=tag_changes,
+            artwork_mode=artwork_mode,
+            artwork_payload=artwork_payload,
+        )
+        self.meta_worker.progress.connect(self._on_meta_worker_progress)
+        self._meta_prog.canceled.connect(self.meta_worker.cancel)
+        self.meta_worker.finished_write.connect(self._on_meta_worker_finished)
+        self.meta_worker.start()
+
+    def _on_meta_worker_progress(self, current: int, total: int, filename: str):
+        if self._meta_prog is not None:
+            self._meta_prog.setValue(current)
+            self._meta_prog.setLabelText(f"{self._meta_label} ({current}/{total}): {filename}")
+
+    def _on_meta_worker_finished(self, updated_pairs: list, errors: list):
+        if self._meta_prog is not None:
+            try:
+                self._meta_prog.canceled.disconnect()
+            except TypeError:
+                pass
+            self._meta_prog.close()
+            self._meta_prog.deleteLater()
+            self._meta_prog = None
+
+        if updated_pairs:
+            self.model.apply_updated_tracks(updated_pairs)
+            self.crate_panel.apply_updated_tracks(updated_pairs)
+            self._refresh_filter_combos_from_model()
+            self.proxy.invalidate()
+            self.update_stats()
+            self._refresh_artwork_panel()
+
+        if errors:
+            QMessageBox.warning(
+                self,
+                "Tag Save Warnings",
+                f"Updated: {len(updated_pairs)}  |  Failed: {len(errors)}\n\n"
+                + "\n".join(errors[:10]),
+            )
+        elif updated_pairs:
+            self.statusBar().showMessage(
+                f"{self._meta_label}: saved {len(updated_pairs)} song(s).", 3500
+            )
 
     def _on_crate_changed(self):
         n = self.crate_panel.count()
@@ -2745,6 +4447,7 @@ class MainWindow(QMainWindow):
         self.crate_panel.apply_moved_paths(moved_pairs, lib_path)
         self._refresh_filter_combos_from_model()
         self.apply_filters()
+        self._refresh_artwork_panel()
 
     def _on_tracks_trashed(self, trashed_paths: list[str]):
         removed = set(trashed_paths)
@@ -2754,6 +4457,7 @@ class MainWindow(QMainWindow):
         self.table.setCurrentIndex(QModelIndex())
         self.table.viewport().update()
         self.update_stats()
+        self._refresh_artwork_panel()
 
     def _open_transfer_for_tracks(self, mode: str, tracks: list[Track]):
         if not tracks:
@@ -2900,7 +4604,15 @@ def main():
     window = MainWindow()
     if not icon.isNull():
         window.setWindowIcon(icon)
-    window.show()
+    app.aboutToQuit.connect(window._save_ui_state)
+
+    # Allow clean Ctrl+C exit from terminal while still flushing UI settings
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    sig_timer = QTimer()
+    sig_timer.start(400)
+    sig_timer.timeout.connect(lambda: None)
+
+    window.show_with_saved_state()
     sys.exit(app.exec())
 
 

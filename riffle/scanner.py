@@ -430,12 +430,20 @@ def read_track_metadata(filepath: Path, library_root: Path) -> Track:
             ]
             for cand in date_candidates:
                 if cand and _parse_year(cand) is not None:
-                    raw_date = cand
+                    raw_date = cand.strip()
                     break
+            if raw_date and len(raw_date) <= 4:
+                primary_year = _parse_year(raw_date)
+                if primary_year is not None:
+                    for cand in date_candidates:
+                        c_clean = cand.strip() if cand else ""
+                        if len(c_clean) > len(raw_date) and _parse_year(c_clean) == primary_year:
+                            raw_date = c_clean
+                            break
             if not raw_date:
                 for cand in date_candidates:
                     if cand and cand.strip("0 -/."):
-                        raw_date = cand
+                        raw_date = cand.strip()
                         break
             track_num = reader.get_num(
                 exact_keys=("TRCK", "trkn", "WM/TrackNumber", "ITRK", "IPRT"),
