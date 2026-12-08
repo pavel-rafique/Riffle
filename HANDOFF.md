@@ -1,15 +1,16 @@
 # HANDOFF (rewrite each session)
 
 ## Status
-All features implemented and verified (15/15 tests). Work is **uncommitted** locally: modified `riffle/app.py`, `riffle/scanner.py`; new `riffle/tag_editor.py`, `tests/`, `docs/`, `GEMINI.md`, `HANDOFF.md`, `scripts/render_screenshots.py` (see git status).
+**v1.0.0** released (17/17 tests passing). All features, README, screenshots, and standalone Playlist Path Editor are complete, committed, and tagged `v1.0.0`.
 
 ## Done
-F2 inline tag editing (batch prompt) · cover artwork panel (set/remove/export, drag-drop) · always-visible 84px thumbnail (click toggles Artwork panel) · artwork quality/missing warnings · live F2 language autocomplete (120+ languages, Enter selects) · saved column widths, window size/maximized, sidebar width · non-collapsible splitters · full release date in Year column · playlist dialog radio separator + remembered options/paths · copy dialog title fix + auto-close · window-height overflow bug fixed.
+- Standalone **Edit Playlist Paths...** dialog (`PlaylistPathEditorDialog`) & atomic path rewriter in `riffle/playlist.py` (prefix replace, strip-to-relative, prepend, root `/` & `//` normalization, `/` vs `\` conversion, case-insensitive toggle, CRLF/LF, live Before → After preview, Save / Save As).
+- F2 inline tag editing (batch prompt, live 120+ language autocomplete) · Cover Artwork panel (set/remove/export, drag-drop, quality/missing warnings) · always-visible 84px thumbnail · saved layout/columns · full release date in Year column · playlist dialog & copy dialog improvements.
+- Updated `README.md`, `riffle/__init__.py` (`__version__ = "1.0.0"`), and regenerated `assets/screenshot.png` + `docs/` screenshots.
+- Automated tests: `tests/test_riffle.py` (17/17 OK).
 
 ## Next
-1. User hands-on testing of the above.
-2. Update README / project description.
-3. Commit, tag and publish `v1.0.0` GitHub Release (only after user approves).
+- Future maintenance / v1.1 ideas: split `riffle/app.py` into smaller UI modules (`dialogs.py`, `artwork.py`, `crate.py`) to keep files modular and low-cost to work on.
 
 ## Notes
-No known blocking bugs. Ideas: split `app.py` into modules to cut token cost.
+- No known blocking bugs.

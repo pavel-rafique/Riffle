@@ -36,6 +36,7 @@ from riffle.app import (
     ArtworkThumb,
     MainWindow,
     PlaylistDialog,
+    PlaylistPathEditorDialog,
     TransferDialog,
     UNTAGGED_FILTER,
     build_artist_album_text,
@@ -49,8 +50,12 @@ from riffle.playlist import (
     analyze_playlist_update,
     append_to_playlist,
     create_playlist,
+    detect_common_path_prefix,
     detect_playlist_settings,
+    inspect_playlist_entries,
     resolve_playlist_tracks,
+    rewrite_playlist_entry,
+    save_rewritten_playlist,
 )
 from riffle.scanner import ScanWorker, Track, _TagReader, _detect_format_and_quality, read_track_metadata
 
@@ -1146,6 +1151,136 @@ class TestEightPolishImprovementsAndHeightBug(unittest.TestCase):
             app.processEvents()
             self.assertLessEqual(win.minimumSizeHint().height(), baseline_min_h)
             win.close()
+
+
+class TestPlaylistPathEditor(unittest.TestCase):
+    def test_detect_common_prefix_and_rewrite_playlist_entry(self):
+        self.assertEqual(
+            detect_common_path_prefix(
+                ["/home/pavel/Music/Rock/a.flac", "/home/pavel/Music/Jazz/b.flac"]
+            ),
+            "/home/pavel/Music",
+        )
+        self.assertEqual(
+            detect_common_path_prefix(["D:\\Music\\Pop\\a.mp3", "D:\\Music\\Pop\\b.mp3"]),
+            "D:\\Music\\Pop",
+        )
+        self.assertEqual(detect_common_path_prefix(["a.flac", "b.flac"]), "")
+        # Relative paths in a shared subfolder should not auto-fill Old Prefix
+        self.assertEqual(detect_common_path_prefix(["Rock/a.flac", "Rock/b.flac"]), "")
+
+        # Root "/" as old_prefix (strip leading slash) and as new_prefix
+        self.assertEqual(
+            rewrite_playlist_entry("/mnt/a.flac", "/", ""),
+            ("mnt/a.flac", True),
+        )
+        self.assertEqual(
+            rewrite_playlist_entry("/home/pavel/Music/a.flac", "/home/pavel", "/"),
+            ("/Music/a.flac", True),
+        )
+        # Duplicate slashes still match detected prefix
+        self.assertEqual(
+            rewrite_playlist_entry(
+                "/home/pavel//Music/Rock/a.flac", "/home/pavel/Music", "/storage/Music"
+            ),
+            ("/storage/Music/Rock/a.flac", True),
+        )
+
+        # Boundary safety: /home/pavel/Music must not match /home/pavel/Music2
+        self.assertEqual(
+            rewrite_playlist_entry(
+                "/home/pavel/Music2/a.flac", "/home/pavel/Music", "/storage/Music"
+            ),
+            ("/home/pavel/Music2/a.flac", False),
+        )
+        # POSIX -> Windows backslash rewrite
+        self.assertEqual(
+            rewrite_playlist_entry(
+                "/home/pavel/Music/Rock/a.flac", "/home/pavel/Music", "D:\\Music", "\\"
+            ),
+            ("D:\\Music\\Rock\\a.flac", True),
+        )
+        # Strip to relative
+        self.assertEqual(
+            rewrite_playlist_entry("/home/pavel/Music/Rock/a.flac", "/home/pavel/Music", ""),
+            ("Rock/a.flac", True),
+        )
+        # Prepend prefix to relative
+        self.assertEqual(
+            rewrite_playlist_entry("Rock/a.flac", "", "/storage/9C33/Music"),
+            ("/storage/9C33/Music/Rock/a.flac", True),
+        )
+        # Case-insensitive matching
+        self.assertEqual(
+            rewrite_playlist_entry(
+                "d:/music/Rock/a.flac", "D:\\Music", "/mnt/music", "/", case_insensitive=True
+            ),
+            ("/mnt/music/Rock/a.flac", True),
+        )
+
+    def test_save_rewritten_playlist_and_headless_dialog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pl = root / "mix.m3u8"
+            pl.write_text(
+                "#EXTM3U\n"
+                "#EXTINF:180,Artist A - Song 1\n"
+                "/home/pavel/Music/Rock/a.flac\n"
+                "#EXTINF:210,Artist B - Song 2\n"
+                "/home/pavel/Music/Jazz/b.flac\n",
+                encoding="utf-8",
+            )
+
+            info = inspect_playlist_entries(pl)
+            self.assertEqual(info["entry_count"], 2)
+            self.assertEqual(info["common_prefix"], "/home/pavel/Music")
+            self.assertFalse(info["use_crlf"])
+
+            settings = QSettings(str(root / "ui.ini"), QSettings.Format.IniFormat)
+            dlg = PlaylistPathEditorDialog(settings)
+            dlg.load_playlist(pl)
+            self.assertEqual(dlg.old_prefix_edit.text(), "/home/pavel/Music")
+            # Initially New Prefix is empty, so stripping /home/pavel/Music would change 2 entries
+            self.assertTrue(dlg.save_btn.isEnabled())
+
+            # Setting New Prefix == Old Prefix means 0 changes -> Save (Overwrite) disabled
+            dlg.new_prefix_combo.setCurrentText("/home/pavel/Music")
+            app.processEvents()
+            self.assertFalse(dlg.save_btn.isEnabled())
+            self.assertTrue(dlg.save_as_btn.isEnabled())
+
+            # Toggling CRLF counts as a change -> Save (Overwrite) enabled
+            dlg.crlf_cb.setChecked(True)
+            app.processEvents()
+            self.assertTrue(dlg.save_btn.isEnabled())
+            dlg.crlf_cb.setChecked(False)
+            app.processEvents()
+            self.assertFalse(dlg.save_btn.isEnabled())
+
+            dlg.new_prefix_combo.setCurrentText("/storage/SD/Music")
+            app.processEvents()
+            self.assertTrue(dlg.save_btn.isEnabled())
+            self.assertIn("Updated: <b>2</b>", dlg.preview_stats_label.text())
+            self.assertIn("NEW: /storage/SD/Music/Rock/a.flac", dlg.preview_box.toPlainText())
+
+            # Save As to a new file with CRLF
+            out_pl = root / "sd_mix.m3u8"
+            stats = save_rewritten_playlist(
+                source_path=pl,
+                dest_path=out_pl,
+                old_prefix=dlg.old_prefix_edit.text(),
+                new_prefix=dlg.new_prefix_combo.currentText(),
+                separator_mode="/",
+                use_crlf=True,
+            )
+            self.assertEqual(stats["changed"], 2)
+            raw_out = out_pl.read_bytes()
+            self.assertIn(b"\r\n", raw_out)
+            text_out = raw_out.decode("utf-8")
+            self.assertIn("#EXTINF:180,Artist A - Song 1", text_out)
+            self.assertIn("/storage/SD/Music/Rock/a.flac", text_out)
+            self.assertIn("/storage/SD/Music/Jazz/b.flac", text_out)
+            dlg.close()
 
 
 if __name__ == "__main__":

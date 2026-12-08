@@ -3,6 +3,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import dataclasses
+import html
 import re
 import signal
 from dataclasses import dataclass
@@ -93,7 +94,10 @@ from riffle.playlist import (
     create_playlist,
     detect_playlist_settings,
     format_track_path,
+    inspect_playlist_entries,
     resolve_playlist_tracks,
+    rewrite_playlist_lines,
+    save_rewritten_playlist,
 )
 from riffle.scanner import ScanWorker, Track
 from riffle.tag_editor import (
@@ -1624,7 +1628,6 @@ class PlaylistDialog(QDialog):
                 self.accept()
             except Exception as exc:
                 QMessageBox.critical(self, "Error", str(exc))
-
         else:
             if not self.target_playlist_path or not self.target_playlist_path.is_file():
                 QMessageBox.warning(self, "Missing File", "Please choose a valid existing playlist file.")
@@ -1667,6 +1670,326 @@ class PlaylistDialog(QDialog):
                 self.accept()
             except Exception as exc:
                 QMessageBox.critical(self, "Error", str(exc))
+
+
+class PlaylistPathEditorDialog(QDialog):
+    """Standalone editor to rewrite base path prefixes, slashes, and EOL in .m3u/.m3u8 files."""
+
+    def __init__(self, settings: QSettings, parent=None):
+        super().__init__(parent)
+        self.settings = settings
+        self.source_path: Optional[Path] = None
+        self._loaded_lines: list[str] = []
+        self._loaded_use_crlf: bool = False
+
+        self.setWindowTitle("Edit Playlist Paths (.m3u / .m3u8)")
+        self.setMinimumWidth(680)
+
+        layout = QVBoxLayout(self)
+
+        file_group = QGroupBox("1. Playlist File")
+        fg_layout = QVBoxLayout(file_group)
+        file_row = QHBoxLayout()
+        self.target_edit = QLineEdit()
+        self.target_edit.setPlaceholderText("Select or type an existing .m3u or .m3u8 file...")
+        self.target_edit.textChanged.connect(self._on_path_text_changed)
+        browse_btn = QPushButton("Browse Playlist...")
+        browse_btn.setAutoDefault(False)
+        browse_btn.setIcon(ui_icon("document-open", QStyle.StandardPixmap.SP_DialogOpenButton))
+        browse_btn.clicked.connect(self._pick_playlist_file)
+        file_row.addWidget(self.target_edit, 1)
+        file_row.addWidget(browse_btn)
+        fg_layout.addLayout(file_row)
+
+        self.info_label = QLabel("Choose a playlist file to inspect and rewrite its track paths.")
+        fg_layout.addWidget(self.info_label)
+        layout.addWidget(file_group)
+
+        rules_group = QGroupBox("2. Path Rewrite Rules")
+        rg_layout = QGridLayout(rules_group)
+
+        rg_layout.addWidget(QLabel("Old Prefix to Replace:"), 0, 0)
+        self.old_prefix_edit = QLineEdit()
+        self.old_prefix_edit.setClearButtonEnabled(True)
+        self.old_prefix_edit.setPlaceholderText(
+            "Auto-detected common prefix (leave empty to prepend New Prefix)"
+        )
+        self.old_prefix_edit.textChanged.connect(self._refresh_preview)
+        rg_layout.addWidget(self.old_prefix_edit, 0, 1, 1, 2)
+
+        rg_layout.addWidget(QLabel("New Prefix:"), 1, 0)
+        self.new_prefix_combo = QComboBox()
+        self.new_prefix_combo.setEditable(True)
+        self.new_prefix_combo.lineEdit().setPlaceholderText(
+            "Leave EMPTY to strip to relative — or e.g. /storage/9C33-6BBD/Music"
+        )
+        recent_prefixes = self.settings.value("recent_prefixes", [], type=list)
+        self.new_prefix_combo.addItem("")
+        for p in recent_prefixes:
+            if p:
+                self.new_prefix_combo.addItem(str(p))
+        self.new_prefix_combo.currentTextChanged.connect(self._refresh_preview)
+        rg_layout.addWidget(self.new_prefix_combo, 1, 1)
+
+        pick_dir_btn = QPushButton("Browse Folder...")
+        pick_dir_btn.setAutoDefault(False)
+        pick_dir_btn.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
+        pick_dir_btn.clicked.connect(self._pick_new_prefix_folder)
+        rg_layout.addWidget(pick_dir_btn, 1, 2)
+
+        rg_layout.addWidget(QLabel("Path Separator:"), 2, 0)
+        sep_box = QWidget()
+        sep_row = QHBoxLayout(sep_box)
+        sep_row.setContentsMargins(0, 0, 0, 0)
+        sep_row.setSpacing(14)
+        self.sep_auto_rb = QRadioButton("Auto (keep / from new prefix)")
+        self.sep_fwd_rb = QRadioButton("Forward Slash (/)")
+        self.sep_back_rb = QRadioButton("Backslash (\\)")
+        self.sep_auto_rb.setChecked(True)
+        self.sep_group = QButtonGroup(self)
+        self.sep_group.addButton(self.sep_auto_rb, 0)
+        self.sep_group.addButton(self.sep_fwd_rb, 1)
+        self.sep_group.addButton(self.sep_back_rb, 2)
+        self.sep_group.idToggled.connect(
+            lambda _btn_id, checked: checked and self._refresh_preview()
+        )
+        sep_row.addWidget(self.sep_auto_rb)
+        sep_row.addWidget(self.sep_fwd_rb)
+        sep_row.addWidget(self.sep_back_rb)
+        sep_row.addStretch()
+        rg_layout.addWidget(sep_box, 2, 1, 1, 2)
+
+        self.case_cb = QCheckBox("Ignore case when matching old prefix")
+        self.case_cb.setChecked(False)
+        self.case_cb.stateChanged.connect(self._refresh_preview)
+        rg_layout.addWidget(self.case_cb, 3, 0, 1, 3)
+
+        self.crlf_cb = QCheckBox("Use Windows line endings (CRLF)")
+        self.crlf_cb.setChecked(False)
+        self.crlf_cb.stateChanged.connect(self._refresh_preview)
+        rg_layout.addWidget(self.crlf_cb, 4, 0, 1, 3)
+
+        layout.addWidget(rules_group)
+
+        self.preview_stats_label = QLabel("Live Preview (Before → After):")
+        layout.addWidget(self.preview_stats_label)
+        self.preview_box = QPlainTextEdit()
+        self.preview_box.setReadOnly(True)
+        self.preview_box.setMinimumHeight(140)
+        self.preview_box.setMaximumHeight(190)
+        layout.addWidget(self.preview_box)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        self.save_btn = QPushButton("Save (Overwrite)")
+        self.save_btn.setAutoDefault(False)
+        self.save_btn.setIcon(ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton))
+        self.save_btn.setEnabled(False)
+        self.save_btn.clicked.connect(self._save_in_place)
+
+        self.save_as_btn = QPushButton("Save As...")
+        self.save_as_btn.setAutoDefault(False)
+        self.save_as_btn.setIcon(
+            ui_icon("document-save-as", QStyle.StandardPixmap.SP_DialogSaveButton)
+        )
+        self.save_as_btn.setEnabled(False)
+        self.save_as_btn.clicked.connect(self._save_as)
+
+        close_btn = QPushButton("Close")
+        close_btn.setAutoDefault(False)
+        close_btn.clicked.connect(self.reject)
+
+        btn_row.addWidget(self.save_btn)
+        btn_row.addWidget(self.save_as_btn)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        last_edit = self.settings.value("pl_last_edit_path", "", type=str)
+        if last_edit:
+            cand = Path(last_edit).expanduser()
+            if cand.is_file():
+                self.load_playlist(cand)
+
+    def _separator_mode(self) -> str:
+        checked_id = self.sep_group.checkedId()
+        if checked_id == 1:
+            return "/"
+        if checked_id == 2:
+            return "\\"
+        return "auto"
+
+    def _remember_prefix(self, prefix: str):
+        prefix = prefix.strip()
+        if not prefix:
+            return
+        recent = [str(x) for x in self.settings.value("recent_prefixes", [], type=list) if x]
+        if prefix in recent:
+            recent.remove(prefix)
+        recent.insert(0, prefix)
+        recent = recent[:12]
+        self.settings.setValue("recent_prefixes", recent)
+        current_txt = self.new_prefix_combo.currentText()
+        self.new_prefix_combo.blockSignals(True)
+        self.new_prefix_combo.clear()
+        self.new_prefix_combo.addItem("")
+        for p in recent:
+            self.new_prefix_combo.addItem(p)
+        self.new_prefix_combo.setCurrentText(current_txt)
+        self.new_prefix_combo.blockSignals(False)
+
+    def _on_path_text_changed(self, text: str):
+        raw = text.strip()
+        if not raw:
+            self.source_path = None
+            self._loaded_lines = []
+            self._refresh_preview()
+            return
+        cand = Path(raw).expanduser()
+        if cand.is_file() and cand.suffix.lower() in {".m3u", ".m3u8"}:
+            self.load_playlist(cand, update_text=False)
+        else:
+            self.source_path = None
+            self._loaded_lines = []
+            self.info_label.setText("Enter or browse to an existing .m3u or .m3u8 file.")
+            self._refresh_preview()
+
+    def _pick_playlist_file(self):
+        last_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)
+        start_open = (
+            str(self.source_path)
+            if (self.source_path and self.source_path.exists())
+            else last_dir
+        )
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Playlist to Edit",
+            start_open,
+            "Playlists (*.m3u8 *.m3u);;All Files (*)",
+        )
+        if not path_str:
+            return
+        self.load_playlist(Path(path_str))
+
+    def _pick_new_prefix_folder(self):
+        start_dir = self.new_prefix_combo.currentText().strip()
+        if not start_dir or not Path(start_dir).is_dir():
+            start_dir = str(self.source_path.parent) if self.source_path else str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "Choose New Base Folder", start_dir)
+        if chosen:
+            self.new_prefix_combo.setCurrentText(chosen)
+
+    def load_playlist(self, playlist_path: Path, update_text: bool = True):
+        try:
+            info = inspect_playlist_entries(playlist_path)
+            raw_bytes = playlist_path.read_bytes()
+            self._loaded_lines = raw_bytes.decode("utf-8-sig", errors="replace").splitlines()
+        except Exception as exc:
+            QMessageBox.warning(self, "Read Error", f"Could not inspect playlist:\n{exc}")
+            return
+
+        self.source_path = playlist_path
+        if update_text:
+            self.target_edit.blockSignals(True)
+            self.target_edit.setText(str(playlist_path))
+            self.target_edit.blockSignals(False)
+
+        self.settings.setValue("last_playlist_dir", str(playlist_path.parent))
+        self.settings.setValue("pl_last_edit_path", str(playlist_path))
+
+        self.old_prefix_edit.blockSignals(True)
+        self.old_prefix_edit.setText(info["common_prefix"])
+        self.old_prefix_edit.blockSignals(False)
+
+        self._loaded_use_crlf = info["use_crlf"]
+        self.crlf_cb.blockSignals(True)
+        self.crlf_cb.setChecked(info["use_crlf"])
+        self.crlf_cb.blockSignals(False)
+        self.sep_auto_rb.setChecked(True)
+
+        common_disp = info["common_prefix"] or "(none / relative)"
+        self.info_label.setText(
+            f"Loaded <b>{info['entry_count']}</b> entries  |  "
+            f"Detected common prefix: <code>{html.escape(common_disp)}</code>"
+        )
+        self._refresh_preview()
+
+    def _refresh_preview(self):
+        has_file = self.source_path is not None and self.source_path.is_file()
+        self.save_as_btn.setEnabled(has_file)
+
+        if not has_file:
+            self.save_btn.setEnabled(False)
+            self.preview_stats_label.setText("Live Preview (Before → After):")
+            self.preview_box.setPlainText("")
+            return
+
+        _, stats = rewrite_playlist_lines(
+            self._loaded_lines,
+            old_prefix=self.old_prefix_edit.text(),
+            new_prefix=self.new_prefix_combo.currentText(),
+            separator_mode=self._separator_mode(),
+            case_insensitive=self.case_cb.isChecked(),
+        )
+        eol_changed = self.crlf_cb.isChecked() != self._loaded_use_crlf
+        self.save_btn.setEnabled(stats["changed"] > 0 or eol_changed)
+        self.preview_stats_label.setText(
+            f"Live Preview (Before → After) — Entries: <b>{stats['total']}</b>  |  "
+            f"Updated: <b>{stats['changed']}</b>  |  Unchanged: <b>{stats['unchanged']}</b>"
+        )
+        preview_lines = []
+        for old_e, new_e, _changed in stats["samples"]:
+            preview_lines.append(f"OLD: {old_e}")
+            preview_lines.append(f"NEW: {new_e}")
+            preview_lines.append("")
+        self.preview_box.setPlainText("\n".join(preview_lines).rstrip())
+
+    def _write_to_dest(self, dest_path: Path):
+        if self.source_path is None:
+            return
+        new_prefix = self.new_prefix_combo.currentText()
+        try:
+            stats = save_rewritten_playlist(
+                source_path=self.source_path,
+                dest_path=dest_path,
+                old_prefix=self.old_prefix_edit.text(),
+                new_prefix=new_prefix,
+                separator_mode=self._separator_mode(),
+                use_crlf=self.crlf_cb.isChecked(),
+                case_insensitive=self.case_cb.isChecked(),
+            )
+            self._remember_prefix(new_prefix)
+            self.settings.setValue("last_playlist_dir", str(dest_path.parent))
+            self.settings.setValue("pl_last_edit_path", str(dest_path))
+            QMessageBox.information(
+                self,
+                "Playlist Saved",
+                f"Updated {stats['changed']} of {stats['total']} entries "
+                f"({stats['unchanged']} unchanged) in:\n{dest_path}",
+            )
+            self.load_playlist(dest_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Error", str(exc))
+
+    def _save_in_place(self):
+        if self.source_path is None:
+            return
+        self._write_to_dest(self.source_path)
+
+    def _save_as(self):
+        if self.source_path is None:
+            return
+        path_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Edited Playlist As",
+            str(self.source_path),
+            "M3U8 Playlist (*.m3u8);;M3U Playlist (*.m3u)",
+        )
+        if not path_str:
+            return
+        dest_path = Path(path_str)
+        if dest_path.suffix.lower() not in {".m3u", ".m3u8"}:
+            dest_path = dest_path.with_suffix(self.source_path.suffix or ".m3u8")
+        self._write_to_dest(dest_path)
 
 
 class CrateTreeWidget(QTreeWidget):
@@ -3114,6 +3437,12 @@ class MainWindow(QMainWindow):
         self.update_pl_btn = QPushButton("Update Playlist...")
         self.update_pl_btn.clicked.connect(lambda: self.open_playlist_dialog("update"))
 
+        self.edit_pl_paths_btn = QPushButton("Edit Playlist Paths...")
+        self.edit_pl_paths_btn.setToolTip(
+            "Rewrite base path prefixes, slashes, or line endings in an existing .m3u / .m3u8 file"
+        )
+        self.edit_pl_paths_btn.clicked.connect(self.open_playlist_path_editor)
+
         bottom_row.addWidget(select_all_btn)
         bottom_row.addWidget(self.add_crate_btn)
         bottom_row.addWidget(self.copy_files_btn)
@@ -3121,6 +3450,7 @@ class MainWindow(QMainWindow):
         bottom_row.addWidget(self.trash_files_btn)
         bottom_row.addWidget(self.create_pl_btn)
         bottom_row.addWidget(self.update_pl_btn)
+        bottom_row.addWidget(self.edit_pl_paths_btn)
         main_layout.addLayout(bottom_row)
 
         # Pre-initialize status bar with Ignored horizontal policy so it never pops in mid-session
@@ -4503,6 +4833,10 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "No Selection", "Select one or more songs in the table first.")
             return
         self._open_playlist_for_tracks(mode, tracks)
+
+    def open_playlist_path_editor(self):
+        dlg = PlaylistPathEditorDialog(self.settings, self)
+        dlg.exec()
 
     def trash_selected_tracks(self):
         tracks = self.selected_tracks()

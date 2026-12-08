@@ -14,7 +14,7 @@ from PyQt6.QtCore import QBuffer, QIODevice, QSettings, Qt
 from PyQt6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import QApplication
 
-from riffle.app import MainWindow, PlaylistDialog
+from riffle.app import MainWindow, PlaylistDialog, PlaylistPathEditorDialog
 from riffle.scanner import Track
 from riffle.tag_editor import ArtworkPayload
 
@@ -216,7 +216,9 @@ with tempfile.TemporaryDirectory() as tmp:
 
     win.show()
     app.processEvents()
-    win.grab().save(str(ARTIFACT_DIR / "riffle_artwork_and_f2.png"))
+    main_shot = win.grab()
+    main_shot.save(str(ARTIFACT_DIR / "riffle_artwork_and_f2.png"))
+    main_shot.save(str(APP_DIR / "assets" / "screenshot.png"))
 
     # Capture missing-artwork in-box warning state
     for r in range(win.proxy.rowCount()):
@@ -263,4 +265,25 @@ with tempfile.TemporaryDirectory() as tmp:
     app.processEvents()
     pl_dlg.grab().save(str(ARTIFACT_DIR / "riffle_playlist_dialog.png"))
     pl_dlg.close()
+
+    # Capture standalone Playlist Path Editor dialog
+    sample_pl = Path(tmp) / "Prog_Favorites.m3u8"
+    sample_pl.write_text(
+        "#EXTM3U\n"
+        "#EXTINF:980,Artcell - Oniket Prantor\n"
+        "/home/pavel/Music/Bangla/Artcell/2006 - Oniket Prantor/01 Oniket Prantor.flac\n"
+        "#EXTINF:413,Pink Floyd - Time\n"
+        "/home/pavel/Music/Rock/Pink Floyd/1973 - The Dark Side of the Moon/04 Time.flac\n"
+        "#EXTINF:286,Ryuichi Sakamoto - Merry Christmas Mr. Lawrence\n"
+        "/home/pavel/Music/Classical/Sakamoto/1996/05 Merry Christmas Mr. Lawrence.m4a\n",
+        encoding="utf-8",
+    )
+    edit_dlg = PlaylistPathEditorDialog(settings, win)
+    edit_dlg.load_playlist(sample_pl)
+    edit_dlg.new_prefix_combo.setCurrentText("/storage/9C33-6BBD/Music")
+    edit_dlg.resize(720, 520)
+    edit_dlg.show()
+    app.processEvents()
+    edit_dlg.grab().save(str(ARTIFACT_DIR / "riffle_playlist_path_editor.png"))
+    edit_dlg.close()
     win.close()
