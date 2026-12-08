@@ -107,7 +107,7 @@ Riffle/
 ├── assets/
 │   ├── Riffle_Icon.png      # Application icon
 │   └── screenshot.png       # Main UI preview screenshot
-├── docs/                    # Additional UI screenshots & walkthrough
+├── docs/                    # Additional UI screenshots for README
 ├── riffle/
 │   ├── __init__.py
 │   ├── app.py               # Main PyQt6 window, 4-column filters, Crate, Artwork & dialogs

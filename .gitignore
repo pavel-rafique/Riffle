@@ -11,6 +11,8 @@ env/
 # Local personal desktop launcher & notes (not part of repo)
 Riffle.desktop
 agy ses.txt
+GEMINI.md
+HANDOFF.md
 
 # Editor & OS metadata
 .idea/
