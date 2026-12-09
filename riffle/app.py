@@ -23,6 +23,7 @@ from PyQt6.QtCore import (
     QObject,
     QPoint,
     QRect,
+    QRectF,
     QSettings,
     QSize,
     QSortFilterProxyModel,
@@ -51,6 +52,7 @@ from PyQt6.QtGui import (
     QKeySequence,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPalette,
     QPen,
     QPixmap,
@@ -361,6 +363,31 @@ def make_move_icon() -> QIcon:
     return QIcon(pix)
 
 
+def make_clear_list_icon() -> QIcon:
+    """Crisp monochrome line-art Clear List icon (list lines + x) matching system symbolic icons."""
+    app_inst = QApplication.instance()
+    fg = (
+        app_inst.palette().color(QPalette.ColorRole.ButtonText)
+        if app_inst is not None
+        else QColor(220, 220, 220)
+    )
+    pix = QPixmap(24, 24)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(fg, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    # Three list lines (bottom two shortened to leave room for the ×)
+    painter.drawLine(3, 6, 19, 6)
+    painter.drawLine(3, 12, 13, 12)
+    painter.drawLine(3, 18, 11, 18)
+    # Crisp × at bottom-right
+    painter.drawLine(15, 13, 21, 19)
+    painter.drawLine(21, 13, 15, 19)
+    painter.end()
+    return QIcon(pix)
+
+
 def _rlabel(text: str) -> QLabel:
     lbl = QLabel(text)
     lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -556,7 +583,7 @@ class TrackTableModel(QAbstractTableModel):
         "Album Artist",
         "Disc #",
         "Cover",
-        "Relative Path",
+        "Absolute Path",
     ]
     DEFAULT_HIDDEN_COLS = {11, 12, 13, 14, 15, 16}
     RIGHT_ALIGNED_COLS = {0, 6, 7, 8, 9, 10, 12, 15}
@@ -827,7 +854,7 @@ class TrackTableModel(QAbstractTableModel):
             if col == 16:
                 return "✓" if track.has_cover else "—"
             if col == 17:
-                return track.rel_path
+                return track.abs_path
 
         is_del = track.abs_path in self._trashed_paths
 
@@ -1003,7 +1030,10 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
             return False
         if c.path_sub:
             norm_p = c.path_sub.replace("\\", "/").lower()
-            if norm_p not in track.rel_path.lower():
+            if (
+                norm_p not in track.abs_path.replace("\\", "/").lower()
+                and norm_p not in track.rel_path.lower()
+            ):
                 return False
 
         # 10. Smart Everything Search (phrases + negation)
@@ -1067,7 +1097,7 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
             return (disc, trk, alb, art, ttl, rel)
         if col == 16:
             return (0 if track.has_cover else 1, art, alb, disc, trk, rel)
-        return (rel,)
+        return (track.abs_path.lower(),)
 
     def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
         model: TrackTableModel = self.sourceModel()
@@ -3550,19 +3580,19 @@ class ClickableCoverLabel(QFrame):
 
 
 class ArtworkThumb(ClickableCoverLabel):
-    """Small always-visible cover thumbnail; click toggles the Cover Artwork panel."""
+    """Small always-visible square cover thumbnail; click toggles the Cover Artwork panel."""
 
     SIZE = 96
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self._pad = 1
-        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self._pad = 2
+        self.setFrameShape(QFrame.Shape.NoFrame)
         self.setStyleSheet("")
         self.setMinimumSize(self.SIZE, self.SIZE)
         self.setFixedSize(self.SIZE, self.SIZE)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.set_cover_pixmap(None, "No art")
+        self.set_cover_pixmap(None, "No Artwork")
 
     def minimumSizeHint(self) -> QSize:
         return QSize(self.SIZE, self.SIZE)
@@ -3573,12 +3603,81 @@ class ArtworkThumb(ClickableCoverLabel):
     def set_cover_pixmap(
         self,
         pixmap: Optional[QPixmap],
-        placeholder: str = "No art",
+        placeholder: str = "No Artwork",
         warning_text: str = "",
     ):
         super().set_cover_pixmap(pixmap, placeholder, warning_text)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip("Click to show or hide the Cover Artwork viewer & editor")
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        box = self.rect().adjusted(1, 1, -1, -1)
+        border_col = QColor(self.palette().color(QPalette.ColorRole.Mid))
+        border_col.setAlpha(150)
+
+        if self._orig_pixmap is not None:
+            inner = box.adjusted(self._pad, self._pad, -self._pad, -self._pad)
+            if inner.width() > 4 and inner.height() > 4:
+                key = (id(self._orig_pixmap), inner.width(), inner.height())
+                if self._cached_key != key or self._cached_scaled is None:
+                    self._cached_scaled = self._orig_pixmap.scaled(
+                        inner.width(),
+                        inner.height(),
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    self._cached_key = key
+                sc = self._cached_scaled
+                x = inner.x() + (inner.width() - sc.width()) // 2
+                y = inner.y() + (inner.height() - sc.height()) // 2
+                painter.save()
+                clip = QPainterPath()
+                clip.addRoundedRect(QRectF(x, y, sc.width(), sc.height()), 4.0, 4.0)
+                painter.setClipPath(clip)
+                painter.drawPixmap(x, y, sc)
+                painter.restore()
+            painter.setPen(QPen(border_col, 1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(box, 6, 6)
+            painter.end()
+            return
+
+        # Empty square placeholder: soft rounded background + vinyl disc icon + label
+        bg_col = QColor(self.palette().color(QPalette.ColorRole.Text))
+        bg_col.setAlpha(18)
+        painter.setPen(QPen(border_col, 1))
+        painter.setBrush(bg_col)
+        painter.drawRoundedRect(box, 6, 6)
+
+        muted = QColor(self.palette().color(QPalette.ColorRole.Text))
+        muted.setAlpha(155)
+        cx = box.center().x()
+        cy = box.top() + 36
+        r_outer = 16
+        painter.setPen(QPen(muted, 1.8))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(cx - r_outer, cy - r_outer, r_outer * 2, r_outer * 2)
+        painter.setPen(QPen(muted, 1.3))
+        painter.drawEllipse(cx - 5, cy - 5, 10, 10)
+        painter.setBrush(muted)
+        painter.drawEllipse(cx - 2, cy - 2, 4, 4)
+
+        lbl = self._placeholder.strip() or "No Artwork"
+        font = painter.font()
+        font.setPointSizeF(max(7.5, font.pointSizeF() - 1.0))
+        painter.setFont(font)
+        painter.setPen(muted)
+        text_rect = QRect(box.left() + 4, box.bottom() - 28, box.width() - 8, 22)
+        painter.drawText(
+            text_rect,
+            int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
+            lbl,
+        )
+        painter.end()
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -3930,7 +4029,7 @@ class MainWindow(QMainWindow):
         self.scan_btn.clicked.connect(self.start_scan)
 
         self.clear_scan_btn = QPushButton("Clear")
-        self.clear_scan_btn.setIcon(ui_icon("edit-clear", QStyle.StandardPixmap.SP_DialogResetButton))
+        self.clear_scan_btn.setIcon(make_clear_list_icon())
         self.clear_scan_btn.setMaximumWidth(72)
         self.clear_scan_btn.setToolTip("Clear the scanned track list (keeps The Crate intact)")
         self.clear_scan_btn.clicked.connect(self.clear_scan)
@@ -4025,11 +4124,18 @@ class MainWindow(QMainWindow):
 
         # --- Symmetrical 4-Column Filter Grid ---
         filter_box = QFrame()
-        filter_box.setFrameShape(QFrame.Shape.StyledPanel)
+        filter_box.setObjectName("filter_box")
+        filter_box.setFrameShape(QFrame.Shape.NoFrame)
+        filter_box.setStyleSheet(
+            "QFrame#filter_box {"
+            "  border: 1px solid rgba(128, 128, 128, 0.38);"
+            "  border-radius: 8px;"
+            "}"
+        )
         f_grid = QGridLayout(filter_box)
-        f_grid.setContentsMargins(10, 6, 6, 6)
-        f_grid.setHorizontalSpacing(8)
-        f_grid.setVerticalSpacing(5)
+        f_grid.setContentsMargins(10, 8, 8, 8)
+        f_grid.setHorizontalSpacing(10)
+        f_grid.setVerticalSpacing(7)
         for field_col in (1, 3, 5, 7):
             f_grid.setColumnStretch(field_col, 1)
 
@@ -4119,7 +4225,7 @@ class MainWindow(QMainWindow):
         decade_row.addWidget(self.more_filters_btn)
 
         clear_btn = QPushButton("Clear All Filters")
-        clear_btn.setIcon(ui_icon("edit-clear", QStyle.StandardPixmap.SP_DialogResetButton))
+        clear_btn.setIcon(ui_icon("window-close", QStyle.StandardPixmap.SP_DialogCloseButton))
         clear_btn.clicked.connect(self.clear_filters)
         decade_row.addWidget(clear_btn)
 
@@ -4133,7 +4239,7 @@ class MainWindow(QMainWindow):
         f_grid.addWidget(more_divider, 3, 0, 1, 9)
         self._more_filter_widgets.append(more_divider)
 
-        # Row 4 (More Filters): Title | Composer | Comment | Folder
+        # Row 4 (More Filters): Title | Folder | Composer | Length
         self.title_edit = QLineEdit()
         self.title_edit.setClearButtonEnabled(True)
         self.title_edit.setPlaceholderText("Song title...")
@@ -4150,20 +4256,7 @@ class MainWindow(QMainWindow):
         self.path_edit.setClearButtonEnabled(True)
         self.path_edit.setPlaceholderText("Subfolder / path...")
 
-        for col_idx, (lbl_txt, field_w) in enumerate(
-            [
-                ("Title:", self.title_edit),
-                ("Composer:", self.composer_edit),
-                ("Comment:", self.comment_edit),
-                ("Folder:", self.path_edit),
-            ]
-        ):
-            lbl = _rlabel(lbl_txt)
-            f_grid.addWidget(lbl, 4, col_idx * 2)
-            f_grid.addWidget(field_w, 4, col_idx * 2 + 1)
-            self._more_filter_widgets.extend([lbl, field_w])
-
-        # Row 5 (More Filters): Audio Spec | Bitrate | Length | Tag Audit
+        # Row 5 (More Filters): Quality | Bitrate | Comment | Audit
         self.audio_spec_combo = QComboBox()
         self.audio_spec_combo.addItems(
             [
@@ -4214,16 +4307,58 @@ class MainWindow(QMainWindow):
 
         for col_idx, (lbl_txt, field_w) in enumerate(
             [
-                ("Audio Spec:", self.audio_spec_combo),
-                ("Bitrate:", br_box),
+                ("Title:", self.title_edit),
+                ("Folder:", self.path_edit),
+                ("Composer:", self.composer_edit),
                 ("Length:", dur_box),
-                ("Tag Audit:", self.audit_combo),
+            ]
+        ):
+            lbl = _rlabel(lbl_txt)
+            f_grid.addWidget(lbl, 4, col_idx * 2)
+            f_grid.addWidget(field_w, 4, col_idx * 2 + 1)
+            self._more_filter_widgets.extend([lbl, field_w])
+
+        for col_idx, (lbl_txt, field_w) in enumerate(
+            [
+                ("Quality:", self.audio_spec_combo),
+                ("Bitrate:", br_box),
+                ("Comment:", self.comment_edit),
+                ("Audit:", self.audit_combo),
             ]
         ):
             lbl = _rlabel(lbl_txt)
             f_grid.addWidget(lbl, 5, col_idx * 2)
             f_grid.addWidget(field_w, 5, col_idx * 2 + 1)
             self._more_filter_widgets.extend([lbl, field_w])
+
+        # Lock label column widths across both collapsed and expanded rows so
+        # toggling More Filters never shifts any textbox horizontally.
+        for lbl_col in (0, 2, 4, 6):
+            max_w = 0
+            for r in range(f_grid.rowCount()):
+                item = f_grid.itemAtPosition(r, lbl_col)
+                w = item.widget() if item is not None else None
+                if isinstance(w, QLabel):
+                    max_w = max(max_w, w.sizeHint().width())
+            if max_w > 0:
+                f_grid.setColumnMinimumWidth(lbl_col, max_w)
+
+        # Keep all 4 field columns consistent regardless of combo item lengths
+        # or whether More Filters is expanded/collapsed (zero horizontal shift).
+        for cb in (
+            self.language_combo,
+            self.genre_combo,
+            self.format_combo,
+            self.audio_spec_combo,
+            self.audit_combo,
+        ):
+            cb.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            cb.setMinimumContentsLength(6)
+            cb.setSizePolicy(QSizePolicy.Policy.Expanding, cb.sizePolicy().verticalPolicy())
+        for rng in (br_box, dur_box):
+            rng.setSizePolicy(QSizePolicy.Policy.Expanding, rng.sizePolicy().verticalPolicy())
 
         for w in self._more_filter_widgets:
             w.setVisible(False)
@@ -4323,7 +4458,7 @@ class MainWindow(QMainWindow):
             14: 140, # Album Artist
             15: 56,  # Disc #
             16: 54,  # Cover
-            17: 180, # Relative Path
+            17: 260, # Absolute Path
         }
         self._table_col_widths: dict[int, int] = dict(self._default_table_widths)
         for col_idx, width in self._default_table_widths.items():
@@ -5610,7 +5745,7 @@ class MainWindow(QMainWindow):
                 QPixmap.fromImage(QImage.fromData(payload.data))
             )
         else:
-            self.artwork_thumb.set_cover_pixmap(None, "No art")
+            self.artwork_thumb.set_cover_pixmap(None, "No Artwork")
 
         if self.toggle_artwork_btn.isChecked():
             self.artwork_panel.update_for_selection(
