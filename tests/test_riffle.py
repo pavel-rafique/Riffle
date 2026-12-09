@@ -37,12 +37,14 @@ from riffle.app import (
     MainWindow,
     PlaylistDialog,
     PlaylistPathEditorDialog,
+    SpotifyImportDialog,
     TransferDialog,
     UNTAGGED_FILTER,
     build_artist_album_text,
     build_release_date_query,
     build_web_lookup_url,
     load_app_icon,
+    make_move_icon,
     parse_duration_input,
     parse_search_query,
 )
@@ -53,11 +55,27 @@ from riffle.playlist import (
     detect_common_path_prefix,
     detect_playlist_settings,
     inspect_playlist_entries,
+    load_playlist_tracks_standalone,
     resolve_playlist_tracks,
     rewrite_playlist_entry,
     save_rewritten_playlist,
 )
 from riffle.scanner import ScanWorker, Track, _TagReader, _detect_format_and_quality, read_track_metadata
+from riffle.spotify import (
+    SpotifyPlaylistResult,
+    SpotifyTrack,
+    export_missing_tracks,
+    extract_spotify_playlist_id,
+    match_spotify_tracks_to_library,
+    parse_spotify_api_items,
+    parse_spotify_csv,
+    parse_spotify_embed_html,
+)
+from riffle.undo import (
+    CrateSnapshotAction,
+    PlaylistFileAction,
+    UndoManager,
+)
 
 app = QApplication.instance() or QApplication(sys.argv)
 
@@ -549,7 +567,10 @@ class TestHeadlessUI4ColGridAndMultiColumnCrate(unittest.TestCase):
 
             # Verify folder_edit is editable and label has no '(Read-Only)'
             self.assertFalse(win.folder_edit.isReadOnly())
-            self.assertEqual(win.crate_panel.save_pl_btn.text(), "Save Playlist...")
+            self.assertEqual(win.crate_panel.save_pl_act.text(), "Save Playlist...")
+            self.assertEqual(win.crate_panel.upd_pl_act.text(), "Update Playlist...")
+            self.assertEqual(win.crate_panel.copy_crate_act.text(), "Copy Crate...")
+            self.assertEqual(win.crate_panel.move_crate_act.text(), "Move Crate...")
             self.assertEqual(win.crate_panel.tree.columnCount(), 7)
 
             t_en_1 = _make_track(
@@ -1280,6 +1301,636 @@ class TestPlaylistPathEditor(unittest.TestCase):
             self.assertIn("#EXTINF:180,Artist A - Song 1", text_out)
             self.assertIn("/storage/SD/Music/Rock/a.flac", text_out)
             self.assertIn("/storage/SD/Music/Jazz/b.flac", text_out)
+            dlg.close()
+
+
+class TestV11WorkflowUpgrades(unittest.TestCase):
+    def test_clear_scan_compact_bottom_bar_and_move_icon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "ui.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+
+            self.assertEqual(win.add_crate_btn.text(), "Crate →")
+            self.assertEqual(win.copy_files_btn.text(), "Copy...")
+            self.assertEqual(win.move_files_btn.text(), "Move...")
+            self.assertEqual(win.trash_files_btn.text(), "Delete...")
+            self.assertFalse(make_move_icon().isNull())
+            self.assertIsNotNone(win.crate_panel.load_pl_btn.menu())
+
+            t1 = Track(
+                abs_path=str(root / "a.flac"),
+                rel_path="a.flac",
+                title="Song A",
+                artist="Artist A",
+                album_artist="Artist A",
+                album="Album A",
+                composer="",
+                genre="Rock",
+                language="English",
+                comment="",
+                year=2020,
+                raw_date="2020",
+                track_num=1,
+                disc_num=1,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                bitrate=900,
+                sample_rate=44100,
+                bit_depth=16,
+                duration=200,
+                size=10_000_000,
+                has_cover=False,
+            )
+            win.on_scan_finished([t1])
+            win.crate_panel.add_tracks([t1])
+            # Duplicates are allowed in The Crate
+            added_dup, skipped_dup = win.crate_panel.add_tracks([t1])
+            self.assertEqual((added_dup, skipped_dup), (1, 0))
+            self.assertEqual(win.model.rowCount(), 1)
+            self.assertEqual(win.crate_panel.count(), 2)
+            self.assertTrue(win.crate_panel.save_pl_act.isEnabled())
+
+            win.clear_scan()
+            self.assertEqual(win.model.rowCount(), 0)
+            # Crate must stay intact after clearing scan
+            self.assertEqual(win.crate_panel.count(), 2)
+            win.close()
+
+    def test_independent_crate_playlist_loading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wav_file = root / "local_song.wav"
+            _write_silent_wav(wav_file, seconds=2)
+
+            pl = root / "mixed.m3u8"
+            pl.write_text(
+                "#EXTM3U\n"
+                "#EXTINF:2,Local Artist - Local Song\n"
+                "local_song.wav\n"
+                "#EXTINF:315,Artcell - Oniket Prantor\n"
+                "/storage/9C33-6BBD/Music/Artcell/01 Oniket Prantor.flac\n",
+                encoding="utf-8",
+            )
+
+            # Empty library_tracks -> standalone disk read + offline EXTINF entry
+            tracks, disk_n, offline_n = load_playlist_tracks_standalone(pl, library_tracks=[])
+            self.assertEqual(len(tracks), 2)
+            self.assertEqual(disk_n, 1)
+            self.assertEqual(offline_n, 1)
+            self.assertEqual(Path(tracks[0].abs_path).resolve(), wav_file.resolve())
+            self.assertEqual(tracks[1].artist, "Artcell")
+            self.assertEqual(tracks[1].title, "Oniket Prantor")
+            self.assertEqual(tracks[1].duration, 315)
+            self.assertEqual(
+                tracks[1].abs_path, "/storage/9C33-6BBD/Music/Artcell/01 Oniket Prantor.flac"
+            )
+
+    def test_spotify_parsing_matching_export_and_dialog(self):
+        self.assertEqual(
+            extract_spotify_playlist_id(
+                "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc123"
+            ),
+            "37i9dQZF1DXcBWIGoYBM5M",
+        )
+        self.assertEqual(
+            extract_spotify_playlist_id("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"),
+            "37i9dQZF1DXcBWIGoYBM5M",
+        )
+        with self.assertRaises(ValueError):
+            extract_spotify_playlist_id("https://example.com/not-spotify")
+
+        embed_html = (
+            '<html><script id="__NEXT_DATA__" type="application/json">'
+            '{"props":{"pageProps":{"state":{"data":{"entity":{'
+            '"name":"Prog Classics","trackList":['
+            '{"title":"Time (2011 Remastered Version)","subtitle":"Pink Floyd","duration":413000},'
+            '{"name":"So What","artists":[{"name":"Miles Davis"}],"duration":562000},'
+            '{"title":"Ghost Song","subtitle":"Unknown Artist","duration":180000}'
+            ']}}}}}}</script></html>'
+        )
+        pl_res = parse_spotify_embed_html(embed_html, "37i9dQZF1DXcBWIGoYBM5M")
+        self.assertEqual(pl_res.name, "Prog Classics")
+        self.assertEqual(len(pl_res.tracks), 3)
+        self.assertEqual(pl_res.tracks[0].artist, "Pink Floyd")
+        self.assertEqual(pl_res.tracks[1].artist, "Miles Davis")
+
+        api_tracks = parse_spotify_api_items(
+            [
+                {
+                    "track": {
+                        "name": "Time",
+                        "artists": [{"name": "Pink Floyd"}],
+                        "album": {"name": "DSOTM"},
+                        "duration_ms": 413000,
+                    }
+                }
+            ]
+        )
+        self.assertEqual(len(api_tracks), 1)
+        self.assertEqual(api_tracks[0].album, "DSOTM")
+
+        lib = [
+            Track(
+                abs_path="/lib/time_mp3.mp3",
+                rel_path="time_mp3.mp3",
+                title="Time",
+                artist="Pink Floyd",
+                album_artist="Pink Floyd",
+                album="DSOTM",
+                composer="",
+                genre="Rock",
+                language="English",
+                comment="",
+                year=1973,
+                raw_date="1973",
+                track_num=4,
+                disc_num=1,
+                fmt="MP3",
+                is_lossless=False,
+                is_hires=False,
+                bitrate=320,
+                sample_rate=44100,
+                bit_depth=16,
+                duration=413,
+                size=10_000_000,
+                has_cover=True,
+            ),
+            Track(
+                abs_path="/lib/time_flac.flac",
+                rel_path="time_flac.flac",
+                title="Time",
+                artist="Pink Floyd",
+                album_artist="Pink Floyd",
+                album="DSOTM",
+                composer="",
+                genre="Rock",
+                language="English",
+                comment="",
+                year=1973,
+                raw_date="1973",
+                track_num=4,
+                disc_num=1,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=True,
+                bitrate=2800,
+                sample_rate=96000,
+                bit_depth=24,
+                duration=413,
+                size=140_000_000,
+                has_cover=True,
+            ),
+            Track(
+                abs_path="/lib/so_what.dsf",
+                rel_path="so_what.dsf",
+                title="So What",
+                artist="Miles Davis",
+                album_artist="Miles Davis",
+                album="Kind of Blue",
+                composer="",
+                genre="Jazz",
+                language="Instrumental",
+                comment="",
+                year=1959,
+                raw_date="1959",
+                track_num=1,
+                disc_num=1,
+                fmt="DSF",
+                is_lossless=True,
+                is_hires=True,
+                bitrate=5645,
+                sample_rate=2822400,
+                bit_depth=1,
+                duration=562,
+                size=396_000_000,
+                has_cover=False,
+            ),
+        ]
+        matches = match_spotify_tracks_to_library(pl_res.tracks, lib)
+        self.assertEqual(matches[0].status, "exact")
+        # Lossless/hi-res FLAC should win tie-break over MP3
+        self.assertEqual(matches[0].best_track.abs_path, "/lib/time_flac.flac")
+        self.assertEqual(matches[1].status, "exact")
+        self.assertEqual(matches[2].status, "missing")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "sp.ini"), QSettings.Format.IniFormat)
+            dlg = SpotifyImportDialog(lib, settings)
+            dlg.populate_results(pl_res, matches)
+            self.assertEqual(len(dlg.selected_matched_tracks()), 2)
+            self.assertEqual(len(dlg.missing_spotify_tracks()), 1)
+            self.assertTrue(dlg.load_crate_btn.isEnabled())
+            self.assertTrue(dlg.export_missing_btn.isEnabled())
+
+            miss_txt = root / "missing.txt"
+            export_missing_tracks(miss_txt, dlg.missing_spotify_tracks())
+            self.assertIn("Unknown Artist - Ghost Song", miss_txt.read_text(encoding="utf-8"))
+            dlg.close()
+
+    def test_multi_step_undo_redo_crate_and_playlist_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "undo.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+
+            def _mk(n: int) -> Track:
+                return Track(
+                    abs_path=str(root / f"s{n}.flac"),
+                    rel_path=f"s{n}.flac",
+                    title=f"Song {n}",
+                    artist=f"Artist {n}",
+                    album_artist="",
+                    album="",
+                    composer="",
+                    genre="",
+                    language="",
+                    comment="",
+                    year=2020,
+                    raw_date="2020",
+                    track_num=n,
+                    disc_num=1,
+                    fmt="FLAC",
+                    is_lossless=True,
+                    is_hires=False,
+                    bitrate=900,
+                    sample_rate=44100,
+                    bit_depth=16,
+                    duration=180,
+                    size=1_000_000,
+                    has_cover=False,
+                )
+
+            t1, t2 = _mk(1), _mk(2)
+            win.crate_panel.add_tracks([t1, t2])
+            self.assertEqual([t.title for t in win.crate_panel.tracks()], ["Song 1", "Song 2"])
+            self.assertTrue(win.undo_btn.isEnabled())
+
+            win.crate_panel.clear_all()
+            self.assertEqual(win.crate_panel.count(), 0)
+
+            # Undo Clear -> restores 2 tracks
+            win.undo_last_action()
+            self.assertEqual([t.title for t in win.crate_panel.tracks()], ["Song 1", "Song 2"])
+            self.assertTrue(win.redo_btn.isEnabled())
+
+            # Undo Add -> back to empty
+            win.undo_last_action()
+            self.assertEqual(win.crate_panel.count(), 0)
+
+            # Redo Add -> back to 2 tracks
+            win.redo_last_action()
+            self.assertEqual([t.title for t in win.crate_panel.tracks()], ["Song 1", "Song 2"])
+
+            # Playlist file overwrite undo & redo
+            pl = root / "test.m3u8"
+            before_b = b"/old/a.flac\n"
+            after_b = b"/new/a.flac\n"
+            pl.write_bytes(after_b)
+            win._record_undo(
+                PlaylistFileAction(
+                    label="Edit Paths in test.m3u8",
+                    path=pl,
+                    before_bytes=before_b,
+                    after_bytes=after_b,
+                )
+            )
+            win.undo_last_action()
+            self.assertEqual(pl.read_bytes(), before_b)
+            win.redo_last_action()
+            self.assertEqual(pl.read_bytes(), after_b)
+            win.close()
+
+    def test_playlist_overwrite_confirmation_and_loaded_crate_bypass(self):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QMessageBox
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "ovw.ini"), QSettings.Format.IniFormat)
+            existing_pl = root / "favs.m3u8"
+            existing_pl.write_text("#EXTM3U\nold_song.flac\n", encoding="utf-8")
+
+            t1 = Track(
+                abs_path=str(root / "new_song.flac"),
+                rel_path="new_song.flac",
+                title="New Song",
+                artist="Artist",
+                album_artist="",
+                album="",
+                composer="",
+                genre="",
+                language="",
+                comment="",
+                year=2024,
+                raw_date="2024",
+                track_num=1,
+                disc_num=1,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                bitrate=900,
+                sample_rate=44100,
+                bit_depth=16,
+                duration=180,
+                size=1_000_000,
+                has_cover=False,
+            )
+
+            # 1. Creating new playlist over existing file -> user clicks No -> NOT overwritten
+            dlg1 = PlaylistDialog("create", [t1], [t1], str(root), settings)
+            dlg1.target_edit.setText(str(existing_pl))
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as q_mock:
+                dlg1._execute()
+                q_mock.assert_called_once()
+            self.assertIn("old_song.flac", existing_pl.read_text(encoding="utf-8"))
+            dlg1.close()
+
+            # 2. User clicks Yes -> overwritten + emits file_overwritten for Undo
+            overwritten_events = []
+            dlg2 = PlaylistDialog("create", [t1], [t1], str(root), settings)
+            dlg2.file_overwritten.connect(lambda p, b, a: overwritten_events.append((p, b, a)))
+            dlg2.target_edit.setText(str(existing_pl))
+            with (
+                patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as q_mock,
+                patch.object(QMessageBox, "information"),
+            ):
+                dlg2._execute()
+                q_mock.assert_called_once()
+            self.assertIn("new_song.flac", existing_pl.read_text(encoding="utf-8"))
+            self.assertEqual(len(overwritten_events), 1)
+            dlg2.close()
+
+            # 3. Even when loaded_playlist_path is set, Save Playlist ("create") ALWAYS warns on overwrite
+            existing_pl.write_text("#EXTM3U\nloaded_v1.flac\n", encoding="utf-8")
+            dlg3 = PlaylistDialog(
+                "create", [t1], [t1], str(root), settings, loaded_playlist_path=existing_pl
+            )
+            dlg3.target_edit.setText(str(existing_pl))
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as q_mock:
+                dlg3._execute()
+                q_mock.assert_called_once()
+            self.assertIn("loaded_v1.flac", existing_pl.read_text(encoding="utf-8"))
+            dlg3.close()
+
+    def test_zero_scan_crate_playlist_edit_sync_update_no_prefix_doubling(self):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QMessageBox
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "sync.ini"), QSettings.Format.IniFormat)
+            # Pre-seed stale pl_last_prefix to prove it never doubles the loaded playlist's prefix
+            settings.setValue("pl_last_prefix", "/storage/9C33-6BBD/Music")
+
+            pl = root / "sd_prog.m3u8"
+            original_text = (
+                "#EXTM3U\n"
+                "#EXTINF:980,Artcell - Oniket Prantor\n"
+                "/storage/9C33-6BBD/Music/Bangla/Artcell/01 Oniket Prantor.flac\n"
+                "#EXTINF:413,Pink Floyd - Time\n"
+                "/storage/9C33-6BBD/Music/Rock/Pink Floyd/04 Time.flac\n"
+                "#EXTINF:286,Sakamoto - Lawrence\n"
+                "/storage/9C33-6BBD/Music/Classical/Sakamoto/05 Lawrence.m4a\n"
+            )
+            pl.write_text(original_text, encoding="utf-8")
+
+            # Standalone detection with 0 scanned tracks
+            det = detect_playlist_settings(pl, [])
+            self.assertEqual(det["prefix"], "/storage/9C33-6BBD/Music")
+
+            # Load into Crate with 0 scanned tracks
+            tracks, _disk_n, offline_n = load_playlist_tracks_standalone(pl, library_tracks=[])
+            self.assertEqual(len(tracks), 3)
+            self.assertEqual(offline_n, 3)
+            # Prefix MUST be stripped from rel_path!
+            self.assertEqual(tracks[0].rel_path, "Bangla/Artcell/01 Oniket Prantor.flac")
+            self.assertEqual(tracks[1].rel_path, "Rock/Pink Floyd/04 Time.flac")
+
+            # Remove middle song and swap order of remaining 2 (0 added songs!)
+            edited_tracks = [tracks[2], tracks[0]]
+
+            overwritten_events = []
+            upd_dlg = PlaylistDialog(
+                "update",
+                edited_tracks,
+                [],
+                "",
+                settings,
+                loaded_playlist_path=pl,
+                default_update_action="sync",
+            )
+            upd_dlg.file_overwritten.connect(lambda p, b, a: overwritten_events.append((p, b, a)))
+
+            self.assertTrue(upd_dlg.upd_sync_rb.isChecked())
+            self.assertEqual(upd_dlg.prefix_combo.currentText(), "/storage/9C33-6BBD/Music")
+            self.assertTrue(upd_dlg.action_btn.isEnabled())
+            self.assertIn("-1", upd_dlg.diff_label.text())
+
+            with patch.object(QMessageBox, "information"):
+                upd_dlg._execute()
+
+            saved_text = pl.read_text(encoding="utf-8")
+            self.assertNotIn("/storage/9C33-6BBD/Music/storage/", saved_text)
+            path_lines = [
+                ln.strip()
+                for ln in saved_text.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            self.assertEqual(
+                path_lines,
+                [
+                    "/storage/9C33-6BBD/Music/Classical/Sakamoto/05 Lawrence.m4a",
+                    "/storage/9C33-6BBD/Music/Bangla/Artcell/01 Oniket Prantor.flac",
+                ],
+            )
+            self.assertEqual(len(overwritten_events), 1)
+            self.assertEqual(overwritten_events[0][1].decode("utf-8"), original_text)
+            upd_dlg.close()
+
+            # Saved pl_last_rel_to_file=True must not be clobbered by loaded_playlist_path detection
+            settings.setValue("pl_last_rel_to_file", True)
+            c_dlg = PlaylistDialog(
+                "create", edited_tracks, [], "", settings, loaded_playlist_path=pl
+            )
+            self.assertTrue(c_dlg.rel_to_file_cb.isChecked())
+            c_dlg.close()
+            u_dlg = PlaylistDialog(
+                "update",
+                edited_tracks,
+                [],
+                "",
+                settings,
+                loaded_playlist_path=pl,
+                default_update_action="sync",
+            )
+            self.assertTrue(u_dlg.rel_to_file_cb.isChecked())
+            u_dlg.close()
+
+    def test_crate_sync_preserves_existing_paths_and_applies_prefix_to_new_songs_only(self):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QMessageBox
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "multi_loc.ini"), QSettings.Format.IniFormat)
+            pl = root / "multi.m3u8"
+            pl.write_text(
+                "#EXTM3U\n"
+                "#EXTINF:200,Artist A - Song A\n"
+                "/storage/SD1/Rock/a.flac\n"
+                "#EXTINF:220,Artist B - Song B\n"
+                "/storage/SD2/Jazz/b.flac\n",
+                encoding="utf-8",
+            )
+
+            existing_tracks, _, _ = load_playlist_tracks_standalone(pl, library_tracks=[])
+            new_track = Track(
+                abs_path="/home/pavel/Music/Pop/c.flac",
+                rel_path="Pop/c.flac",
+                title="Song C",
+                artist="Artist C",
+                album_artist="Artist C",
+                album="Album C",
+                composer="",
+                genre="Pop",
+                language="English",
+                comment="",
+                year=2025,
+                raw_date="2025",
+                track_num=1,
+                disc_num=1,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                bitrate=900,
+                sample_rate=44100,
+                bit_depth=16,
+                duration=240,
+                size=10_000_000,
+                has_cover=False,
+            )
+
+            # Crate has existing songs from SD1 & SD2 + new song to be prefixed with /storage/SD3/New
+            dlg = PlaylistDialog(
+                "update",
+                existing_tracks + [new_track],
+                [new_track],
+                "/home/pavel/Music",
+                settings,
+                loaded_playlist_path=pl,
+                default_update_action="sync",
+            )
+            self.assertTrue(dlg.preserve_existing_cb.isChecked())
+            dlg.prefix_combo.setCurrentText("/storage/SD3/New")
+            app.processEvents()
+
+            with patch.object(QMessageBox, "information"):
+                dlg._execute()
+
+            path_lines = [
+                ln.strip()
+                for ln in pl.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            self.assertEqual(
+                path_lines,
+                [
+                    "/storage/SD1/Rock/a.flac",
+                    "/storage/SD2/Jazz/b.flac",
+                    "/storage/SD3/New/Pop/c.flac",
+                ],
+            )
+            dlg.close()
+
+            # Adding a second copy of an already-present song should get the new prefix (1-to-1 matching)
+            dup_track = Track(
+                abs_path="/home/pavel/Music/Rock/a.flac",
+                rel_path="Rock/a.flac",
+                title="Song A",
+                artist="Artist A",
+                album_artist="Artist A",
+                album="Album A",
+                composer="",
+                genre="Rock",
+                language="English",
+                comment="",
+                year=2020,
+                raw_date="2020",
+                track_num=1,
+                disc_num=1,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                bitrate=900,
+                sample_rate=44100,
+                bit_depth=16,
+                duration=200,
+                size=10_000_000,
+                has_cover=False,
+            )
+            dlg2 = PlaylistDialog(
+                "update",
+                existing_tracks + [dup_track],
+                [dup_track],
+                "/home/pavel/Music",
+                settings,
+                loaded_playlist_path=pl,
+                default_update_action="sync",
+            )
+            dlg2.prefix_combo.setCurrentText("F:")
+            dlg2.sep_back_rb.setChecked(True)
+            app.processEvents()
+            with patch.object(QMessageBox, "information"):
+                dlg2._execute()
+            path_lines2 = [
+                ln.strip()
+                for ln in pl.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            self.assertEqual(
+                path_lines2,
+                [
+                    "/storage/SD1/Rock/a.flac",
+                    "/storage/SD2/Jazz/b.flac",
+                    "F:\\Rock\\a.flac",
+                ],
+            )
+            dlg2.close()
+
+    def test_spotify_standalone_zero_library_user_url_and_csv(self):
+        self.assertEqual(
+            extract_spotify_playlist_id(
+                "https://open.spotify.com/user/pavel123/playlist/37i9dQZF1DXcBWIGoYBM5M"
+            ),
+            "37i9dQZF1DXcBWIGoYBM5M",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_file = root / "my_spotify.csv"
+            csv_file.write_text(
+                "Track Name,Artist Name(s),Album Name,Duration (ms)\n"
+                "Oniket Prantor,Artcell,Oniket Prantor,980000\n"
+                "Time,Pink Floyd,Dark Side of the Moon,413000\n",
+                encoding="utf-8",
+            )
+            pl_res = parse_spotify_csv(csv_file)
+            self.assertEqual(pl_res.name, "my_spotify")
+            self.assertEqual(len(pl_res.tracks), 2)
+            self.assertEqual(pl_res.tracks[0].duration_sec, 980)
+
+            # With 0 scanned tracks, no fake placeholder entries are allowed in Crate / .m3u8
+            settings = QSettings(str(root / "sp0.ini"), QSettings.Format.IniFormat)
+            dlg = SpotifyImportDialog([], settings)
+            matches = match_spotify_tracks_to_library(pl_res.tracks, [])
+            dlg.populate_results(pl_res, matches)
+            self.assertFalse(dlg.load_crate_btn.isEnabled())
+            self.assertFalse(dlg.save_pl_btn.isEnabled())
+            self.assertTrue(dlg.export_missing_btn.isEnabled())
+            self.assertEqual(dlg.selected_matched_tracks(), [])
+            self.assertEqual(len(dlg.missing_spotify_tracks()), 2)
             dlg.close()
 
 

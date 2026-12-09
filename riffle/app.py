@@ -4,6 +4,7 @@ sys.dont_write_bytecode = True
 
 import dataclasses
 import html
+import os
 import re
 import signal
 from dataclasses import dataclass
@@ -18,12 +19,14 @@ from PyQt6.QtCore import (
     QEvent,
     QModelIndex,
     QObject,
+    QPoint,
     QRect,
     QSettings,
     QSize,
     QSortFilterProxyModel,
     QStringListModel,
     Qt,
+    QThread,
     QTimer,
     QUrl,
     pyqtSignal,
@@ -45,7 +48,9 @@ from PyQt6.QtGui import (
     QMouseEvent,
     QPainter,
     QPalette,
+    QPen,
     QPixmap,
+    QPolygon,
     QResizeEvent,
     QShortcut,
 )
@@ -79,6 +84,8 @@ from PyQt6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QTableView,
+    QTableWidget,
+    QTableWidgetItem,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -89,22 +96,44 @@ from PyQt6.QtWidgets import (
 from riffle.file_ops import TransferWorker, TrashWorker, check_disk_space, is_inside_folder
 from riffle.player import ElidedLabel, PreviewPlayerBar
 from riffle.playlist import (
+    analyze_playlist_sync,
     analyze_playlist_update,
     append_to_playlist,
+    build_synced_playlist_lines,
     create_playlist,
     detect_playlist_settings,
     format_track_path,
     inspect_playlist_entries,
+    load_playlist_tracks_standalone,
     resolve_playlist_tracks,
     rewrite_playlist_lines,
     save_rewritten_playlist,
+    sync_playlist,
 )
 from riffle.scanner import ScanWorker, Track
+from riffle.spotify import (
+    MatchResult,
+    SpotifyPlaylistResult,
+    export_missing_tracks,
+    fetch_spotify_playlist,
+    match_spotify_tracks_to_library,
+    parse_spotify_csv,
+)
 from riffle.tag_editor import (
     ArtworkPayload,
     MetadataWriteWorker,
+    atomic_set_track_artwork,
+    atomic_update_track_tags,
     extract_track_artwork,
     prepare_artwork_payload,
+)
+from riffle.undo import (
+    ArtworkEditAction,
+    CrateSnapshotAction,
+    PlaylistFileAction,
+    TagEditAction,
+    UndoAction,
+    UndoManager,
 )
 
 UNTAGGED_FILTER = "<Untagged>"
@@ -289,6 +318,36 @@ def ui_icon(theme_name: str, fallback: Optional[QStyle.StandardPixmap] = None) -
         if style is not None:
             return style.standardIcon(fallback)
     return QIcon()
+
+
+def make_move_icon() -> QIcon:
+    """Crisp, theme-independent Move icon (folder + forward arrow)."""
+    pix = QPixmap(24, 24)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    # Folder silhouette
+    painter.setPen(QPen(QColor(180, 130, 40), 1.4))
+    painter.setBrush(QColor(232, 184, 74))
+    painter.drawRoundedRect(2, 6, 13, 12, 2, 2)
+    painter.drawRoundedRect(2, 4, 6, 4, 1.5, 1.5)
+    # Bold right-pointing move arrow
+    painter.setPen(QPen(QColor(24, 96, 178), 1.6))
+    painter.setBrush(QColor(46, 134, 232))
+    arrow = QPolygon(
+        [
+            QPoint(10, 12),
+            QPoint(16, 12),
+            QPoint(16, 9),
+            QPoint(22, 14),
+            QPoint(16, 19),
+            QPoint(16, 16),
+            QPoint(10, 16),
+        ]
+    )
+    painter.drawPolygon(arrow)
+    painter.end()
+    return QIcon(pix)
 
 
 def _rlabel(text: str) -> QLabel:
@@ -1248,6 +1307,8 @@ CopyDialog = TransferDialog
 class PlaylistDialog(QDialog):
     """Handles both creating a new playlist and updating an existing .m3u/.m3u8."""
 
+    file_overwritten = pyqtSignal(object, bytes, bytes)  # (Path, before_bytes, after_bytes)
+
     def __init__(
         self,
         mode: str,  # "create" or "update"
@@ -1256,6 +1317,8 @@ class PlaylistDialog(QDialog):
         library_root: str,
         settings: QSettings,
         parent=None,
+        loaded_playlist_path: Optional[Path] = None,
+        default_update_action: str = "append",  # "sync" or "append"
     ):
         super().__init__(parent)
         self.mode = mode
@@ -1263,6 +1326,8 @@ class PlaylistDialog(QDialog):
         self.all_tracks = all_tracks
         self.library_root = Path(library_root).resolve() if library_root else Path.home()
         self.settings = settings
+        self.loaded_playlist_path: Optional[Path] = loaded_playlist_path
+        self.default_update_action = default_update_action
         self.target_playlist_path: Optional[Path] = None
 
         self.setWindowTitle(
@@ -1298,7 +1363,40 @@ class PlaylistDialog(QDialog):
         fg_layout.addLayout(row)
 
         if self.mode == "update":
-            self.diff_label = QLabel("Select a playlist file to check for new songs.")
+            upd_mode_row = QHBoxLayout()
+            upd_mode_row.addWidget(QLabel("Update Mode:"))
+            self.upd_sync_rb = QRadioButton(
+                "Sync Full List (adds, removals & order)"
+            )
+            self.upd_append_rb = QRadioButton(
+                "Append New Songs Only"
+            )
+            if self.default_update_action == "sync":
+                self.upd_sync_rb.setChecked(True)
+            else:
+                self.upd_append_rb.setChecked(True)
+            self.upd_mode_group = QButtonGroup(self)
+            self.upd_mode_group.addButton(self.upd_sync_rb, 0)
+            self.upd_mode_group.addButton(self.upd_append_rb, 1)
+            self.upd_mode_group.idToggled.connect(
+                lambda _id, checked: checked and self._refresh_preview()
+            )
+            upd_mode_row.addWidget(self.upd_sync_rb)
+            upd_mode_row.addWidget(self.upd_append_rb)
+            upd_mode_row.addStretch()
+            fg_layout.addLayout(upd_mode_row)
+
+            self.preserve_existing_cb = QCheckBox(
+                "Keep existing paths for songs already in playlist (apply prefix to new songs only)"
+            )
+            self.preserve_existing_cb.setChecked(True)
+            self.preserve_existing_cb.stateChanged.connect(self._refresh_preview)
+            self.preserve_existing_cb.setVisible(self.upd_sync_rb.isChecked())
+            self.upd_sync_rb.toggled.connect(self.preserve_existing_cb.setVisible)
+            fg_layout.addWidget(self.preserve_existing_cb)
+
+            self.diff_label = QLabel("Select a playlist file to inspect changes.")
+            self.diff_label.setWordWrap(True)
             fg_layout.addWidget(self.diff_label)
         layout.addWidget(file_group)
 
@@ -1348,6 +1446,7 @@ class PlaylistDialog(QDialog):
 
         self.crlf_cb = QCheckBox("Use Windows line endings (CRLF)")
         self.crlf_cb.setChecked(False)
+        self.crlf_cb.stateChanged.connect(self._refresh_preview)
         pg_layout.addWidget(self.crlf_cb, 3, 0, 1, 2)
 
         self.rel_to_file_cb = QCheckBox(
@@ -1355,7 +1454,7 @@ class PlaylistDialog(QDialog):
             "(unchecked = relative to music library root)"
         )
         self.rel_to_file_cb.setChecked(False)
-        self.rel_to_file_cb.stateChanged.connect(self._refresh_preview)
+        self.rel_to_file_cb.toggled.connect(self._on_rel_to_file_toggled)
         pg_layout.addWidget(self.rel_to_file_cb, 4, 0, 1, 2)
 
         layout.addWidget(path_group)
@@ -1397,6 +1496,22 @@ class PlaylistDialog(QDialog):
         else:
             self.sep_auto_rb.setChecked(True)
 
+    def _is_sync_update_mode(self) -> bool:
+        return self.mode == "update" and hasattr(self, "upd_sync_rb") and self.upd_sync_rb.isChecked()
+
+    def _on_rel_to_file_toggled(self, checked: bool):
+        self.settings.setValue("pl_last_rel_to_file", checked)
+        self._refresh_preview()
+
+    def _apply_detected_playlist_settings(self, playlist_path: Path):
+        detected = detect_playlist_settings(playlist_path, self.all_tracks)
+        self.prefix_combo.setCurrentText(detected["prefix"])
+        self._set_separator_mode(detected["separator"])
+        self.crlf_cb.setChecked(detected["use_crlf"])
+        self.extinf_cb.setChecked(detected["use_extinf"])
+        if detected.get("relative_to_file", False):
+            self.rel_to_file_cb.setChecked(True)
+
     def _restore_saved_options(self):
         widgets_to_block = (
             self.prefix_combo,
@@ -1425,18 +1540,33 @@ class PlaylistDialog(QDialog):
             )
 
             if self.mode == "create":
+                if self.loaded_playlist_path is not None and self.loaded_playlist_path.is_file():
+                    try:
+                        self._apply_detected_playlist_settings(self.loaded_playlist_path)
+                    except Exception:
+                        pass
                 last_create = self.settings.value("pl_last_create_path", "", type=str)
                 if last_create:
                     p = Path(last_create).expanduser()
                     self.target_playlist_path = p
                     self.target_edit.setText(str(p))
             else:
-                last_update = self.settings.value("pl_last_update_path", "", type=str)
-                if last_update:
-                    p = Path(last_update).expanduser()
-                    if p.is_file():
-                        self.target_playlist_path = p
-                        self.target_edit.setText(str(p))
+                cand_update: Optional[Path] = None
+                if self.loaded_playlist_path is not None and self.loaded_playlist_path.is_file():
+                    cand_update = self.loaded_playlist_path
+                else:
+                    last_update = self.settings.value("pl_last_update_path", "", type=str)
+                    if last_update:
+                        p = Path(last_update).expanduser()
+                        if p.is_file():
+                            cand_update = p
+                if cand_update is not None:
+                    self.target_playlist_path = cand_update
+                    self.target_edit.setText(str(cand_update))
+                    try:
+                        self._apply_detected_playlist_settings(cand_update)
+                    except Exception:
+                        pass
         finally:
             for w in widgets_to_block:
                 w.blockSignals(False)
@@ -1464,7 +1594,25 @@ class PlaylistDialog(QDialog):
         cand = Path(raw).expanduser()
         if self.mode == "create" and cand.suffix.lower() not in {".m3u", ".m3u8"}:
             cand = cand.with_suffix(".m3u8")
+        prev_target = self.target_playlist_path
         self.target_playlist_path = cand
+        if self.mode == "update" and cand.is_file() and cand != prev_target:
+            widgets_to_block = (
+                self.prefix_combo,
+                self.sep_group,
+                self.extinf_cb,
+                self.crlf_cb,
+                self.rel_to_file_cb,
+            )
+            for w in widgets_to_block:
+                w.blockSignals(True)
+            try:
+                self._apply_detected_playlist_settings(cand)
+            except Exception:
+                pass
+            finally:
+                for w in widgets_to_block:
+                    w.blockSignals(False)
         self._refresh_preview()
 
     def _separator_mode(self) -> str:
@@ -1536,12 +1684,7 @@ class PlaylistDialog(QDialog):
         self.settings.setValue("pl_last_update_path", str(playlist_path))
 
         try:
-            detected = detect_playlist_settings(playlist_path, self.all_tracks)
-            self.prefix_combo.setCurrentText(detected["prefix"])
-            self._set_separator_mode(detected["separator"])
-            self.crlf_cb.setChecked(detected["use_crlf"])
-            self.extinf_cb.setChecked(detected["use_extinf"])
-            self.rel_to_file_cb.setChecked(detected.get("relative_to_file", False))
+            self._apply_detected_playlist_settings(playlist_path)
         except Exception as exc:
             QMessageBox.warning(self, "Read Error", f"Could not inspect playlist:\n{exc}")
             return
@@ -1563,33 +1706,86 @@ class PlaylistDialog(QDialog):
         sep_mode = self._separator_mode()
         rel_dir = self._effective_rel_dir()
 
-        sample_tracks = self.selected_tracks[:3]
-        lines = []
-        if self.extinf_cb.isChecked():
-            lines.append("#EXTM3U")
-        for track in sample_tracks:
+        if (
+            self._is_sync_update_mode()
+            and self.target_playlist_path
+            and self.target_playlist_path.is_file()
+        ):
+            preserve_existing = self.preserve_existing_cb.isChecked()
+            full_lines = build_synced_playlist_lines(
+                playlist_path=self.target_playlist_path,
+                tracks=self.selected_tracks,
+                custom_prefix=prefix,
+                separator_mode=sep_mode,
+                use_extinf=self.extinf_cb.isChecked(),
+                relative_to_dir=rel_dir,
+                preserve_existing_paths=preserve_existing,
+            )
+            # Show first 3 entries (plus newly added entry if outside top 3)
+            max_lines = 7 if self.extinf_cb.isChecked() else 4
+            self.preview_box.setPlainText("\n".join(full_lines[:max_lines]))
+        else:
+            sample_tracks = self.selected_tracks[:3]
+            lines = []
             if self.extinf_cb.isChecked():
-                display = f"{track.artist} - {track.title}" if track.artist else track.title
-                lines.append(f"#EXTINF:{track.duration},{display}")
-            lines.append(format_track_path(track, prefix, sep_mode, rel_dir))
-        self.preview_box.setPlainText("\n".join(lines))
+                lines.append("#EXTM3U")
+            for track in sample_tracks:
+                if self.extinf_cb.isChecked():
+                    display = f"{track.artist} - {track.title}" if track.artist else track.title
+                    lines.append(f"#EXTINF:{track.duration},{display}")
+                lines.append(format_track_path(track, prefix, sep_mode, rel_dir))
+            self.preview_box.setPlainText("\n".join(lines))
 
-        if self.mode == "update" and self.target_playlist_path and self.target_playlist_path.is_file():
+        if self.mode == "update":
+            if not self.target_playlist_path or not self.target_playlist_path.is_file():
+                self.diff_label.setText("Select an existing .m3u or .m3u8 file to inspect changes.")
+                self.action_btn.setEnabled(False)
+                return
             try:
-                existing_n, new_tracks, dups = analyze_playlist_update(
-                    self.target_playlist_path,
-                    self.selected_tracks,
-                    prefix,
-                    sep_mode,
-                    rel_dir,
-                )
-                self.diff_label.setText(
-                    f"Existing songs in file: <b>{existing_n}</b>  |  "
-                    f"New songs to append: <b>{len(new_tracks)}</b>  |  "
-                    f"Already present (skipped): <b>{dups}</b>"
-                )
-                self.action_btn.setEnabled(len(new_tracks) > 0)
-                self.action_btn.setText(f"Append {len(new_tracks)} New Songs")
+                if self._is_sync_update_mode():
+                    sync_info = analyze_playlist_sync(
+                        playlist_path=self.target_playlist_path,
+                        tracks=self.selected_tracks,
+                        custom_prefix=prefix,
+                        separator_mode=sep_mode,
+                        use_extinf=self.extinf_cb.isChecked(),
+                        use_crlf=self.crlf_cb.isChecked(),
+                        relative_to_dir=rel_dir,
+                        preserve_existing_paths=self.preserve_existing_cb.isChecked(),
+                    )
+                    details: list[str] = []
+                    if sync_info["added_count"]:
+                        details.append(f"<b>+{sync_info['added_count']}</b> added")
+                    if sync_info["removed_count"]:
+                        details.append(f"<b>-{sync_info['removed_count']}</b> removed")
+                    if sync_info["reordered"]:
+                        details.append("reordered")
+                    if sync_info["format_changed"]:
+                        details.append("path/format changed")
+                    detail_str = ", ".join(details) if details else "already identical to file"
+                    self.diff_label.setText(
+                        f"In file: <b>{sync_info['existing_count']}</b>  →  "
+                        f"Updated total: <b>{sync_info['new_total']}</b>  ({detail_str})"
+                    )
+                    self.action_btn.setEnabled(sync_info["has_any_change"])
+                    self.action_btn.setText(
+                        f"Save Updated Playlist ({sync_info['new_total']} songs)"
+                    )
+                else:
+                    existing_n, new_tracks, dups = analyze_playlist_update(
+                        self.target_playlist_path,
+                        self.selected_tracks,
+                        prefix,
+                        sep_mode,
+                        rel_dir,
+                    )
+                    self.diff_label.setText(
+                        f"Existing songs in file: <b>{existing_n}</b>  |  "
+                        f"New songs to append: <b>{len(new_tracks)}</b>  |  "
+                        f"Already present (skipped): <b>{dups}</b>"
+                    )
+                    self.action_btn.setEnabled(len(new_tracks) > 0)
+                    self.action_btn.setText(f"Append {len(new_tracks)} New Songs")
             except Exception as exc:
                 self.diff_label.setText(f"Error analyzing playlist: {exc}")
                 self.action_btn.setEnabled(False)
@@ -1607,6 +1803,23 @@ class PlaylistDialog(QDialog):
                     return
 
             out_path = self.target_playlist_path
+            before_bytes: Optional[bytes] = None
+            if out_path.exists():
+                ans = QMessageBox.question(
+                    self,
+                    "Overwrite Existing Playlist?",
+                    f"The file already exists:\n{out_path}\n\n"
+                    "Do you want to overwrite it?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+                try:
+                    before_bytes = out_path.read_bytes()
+                except OSError:
+                    before_bytes = None
+
             rel_dir = out_path.parent if self.rel_to_file_cb.isChecked() else None
             try:
                 create_playlist(
@@ -1619,6 +1832,13 @@ class PlaylistDialog(QDialog):
                     use_crlf=use_crlf,
                     relative_to_dir=rel_dir,
                 )
+                if before_bytes is not None:
+                    try:
+                        after_bytes = out_path.read_bytes()
+                        if after_bytes != before_bytes:
+                            self.file_overwritten.emit(out_path, before_bytes, after_bytes)
+                    except OSError:
+                        pass
                 self._save_dialog_preferences(out_path)
                 QMessageBox.information(
                     self,
@@ -1637,36 +1857,85 @@ class PlaylistDialog(QDialog):
                 if self.rel_to_file_cb.isChecked()
                 else None
             )
+            before_bytes: Optional[bytes] = None
             try:
-                _, new_tracks, dups = analyze_playlist_update(
-                    self.target_playlist_path,
-                    self.selected_tracks,
-                    prefix,
-                    sep_mode,
-                    rel_dir,
-                )
-                if not new_tracks:
-                    QMessageBox.information(
-                        self, "Up to Date", "All selected songs are already in this playlist."
+                before_bytes = self.target_playlist_path.read_bytes()
+            except OSError:
+                before_bytes = None
+
+            try:
+                if self._is_sync_update_mode():
+                    preserve_existing = self.preserve_existing_cb.isChecked()
+                    sync_info = analyze_playlist_sync(
+                        playlist_path=self.target_playlist_path,
+                        tracks=self.selected_tracks,
+                        custom_prefix=prefix,
+                        separator_mode=sep_mode,
+                        use_extinf=use_extinf,
+                        use_crlf=use_crlf,
+                        relative_to_dir=rel_dir,
+                        preserve_existing_paths=preserve_existing,
                     )
-                    return
-                append_to_playlist(
-                    playlist_path=self.target_playlist_path,
-                    new_tracks=new_tracks,
-                    library_root=self.library_root,
-                    custom_prefix=prefix,
-                    separator_mode=sep_mode,
-                    use_extinf=use_extinf,
-                    use_crlf=use_crlf,
-                    relative_to_dir=rel_dir,
-                )
+                    if not sync_info["has_any_change"]:
+                        QMessageBox.information(
+                            self, "Up to Date", "The playlist on disk already matches these tracks and settings."
+                        )
+                        return
+                    sync_playlist(
+                        playlist_path=self.target_playlist_path,
+                        tracks=self.selected_tracks,
+                        library_root=self.library_root,
+                        custom_prefix=prefix,
+                        separator_mode=sep_mode,
+                        use_extinf=use_extinf,
+                        use_crlf=use_crlf,
+                        relative_to_dir=rel_dir,
+                        preserve_existing_paths=preserve_existing,
+                    )
+                    msg_body = (
+                        f"Synced {sync_info['new_total']} song(s) "
+                        f"(+{sync_info['added_count']} added, -{sync_info['removed_count']} removed) in:\n"
+                        f"{self.target_playlist_path}"
+                    )
+                else:
+                    _, new_tracks, dups = analyze_playlist_update(
+                        self.target_playlist_path,
+                        self.selected_tracks,
+                        prefix,
+                        sep_mode,
+                        rel_dir,
+                    )
+                    if not new_tracks:
+                        QMessageBox.information(
+                            self, "Up to Date", "All selected songs are already in this playlist."
+                        )
+                        return
+                    append_to_playlist(
+                        playlist_path=self.target_playlist_path,
+                        new_tracks=new_tracks,
+                        library_root=self.library_root,
+                        custom_prefix=prefix,
+                        separator_mode=sep_mode,
+                        use_extinf=use_extinf,
+                        use_crlf=use_crlf,
+                        relative_to_dir=rel_dir,
+                    )
+                    msg_body = (
+                        f"Appended {len(new_tracks)} new songs ({dups} duplicates skipped) to:\n"
+                        f"{self.target_playlist_path}"
+                    )
+
+                if before_bytes is not None:
+                    try:
+                        after_bytes = self.target_playlist_path.read_bytes()
+                        if after_bytes != before_bytes:
+                            self.file_overwritten.emit(
+                                self.target_playlist_path, before_bytes, after_bytes
+                            )
+                    except OSError:
+                        pass
                 self._save_dialog_preferences(self.target_playlist_path)
-                QMessageBox.information(
-                    self,
-                    "Playlist Updated",
-                    f"Appended {len(new_tracks)} new songs ({dups} duplicates skipped) to:\n"
-                    f"{self.target_playlist_path}",
-                )
+                QMessageBox.information(self, "Playlist Updated", msg_body)
                 self.accept()
             except Exception as exc:
                 QMessageBox.critical(self, "Error", str(exc))
@@ -1674,6 +1943,8 @@ class PlaylistDialog(QDialog):
 
 class PlaylistPathEditorDialog(QDialog):
     """Standalone editor to rewrite base path prefixes, slashes, and EOL in .m3u/.m3u8 files."""
+
+    file_overwritten = pyqtSignal(object, bytes, bytes)  # (Path, before_bytes, after_bytes)
 
     def __init__(self, settings: QSettings, parent=None):
         super().__init__(parent)
@@ -1947,6 +2218,12 @@ class PlaylistPathEditorDialog(QDialog):
         if self.source_path is None:
             return
         new_prefix = self.new_prefix_combo.currentText()
+        before_bytes: Optional[bytes] = None
+        if dest_path == self.source_path and dest_path.is_file():
+            try:
+                before_bytes = dest_path.read_bytes()
+            except OSError:
+                before_bytes = None
         try:
             stats = save_rewritten_playlist(
                 source_path=self.source_path,
@@ -1957,6 +2234,13 @@ class PlaylistPathEditorDialog(QDialog):
                 use_crlf=self.crlf_cb.isChecked(),
                 case_insensitive=self.case_cb.isChecked(),
             )
+            if before_bytes is not None:
+                try:
+                    after_bytes = dest_path.read_bytes()
+                    if after_bytes != before_bytes:
+                        self.file_overwritten.emit(dest_path, before_bytes, after_bytes)
+                except OSError:
+                    pass
             self._remember_prefix(new_prefix)
             self.settings.setValue("last_playlist_dir", str(dest_path.parent))
             self.settings.setValue("pl_last_edit_path", str(dest_path))
@@ -1992,6 +2276,405 @@ class PlaylistPathEditorDialog(QDialog):
         self._write_to_dest(dest_path)
 
 
+class SpotifyFetchWorker(QThread):
+    finished_ok = pyqtSignal(object, list)  # (SpotifyPlaylistResult, list[MatchResult])
+    failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        url_or_uri: str,
+        library_tracks: list[Track],
+        client_id: str = "",
+        client_secret: str = "",
+    ):
+        super().__init__()
+        self.url_or_uri = url_or_uri
+        self.library_tracks = library_tracks
+        self.client_id = client_id
+        self.client_secret = client_secret
+
+    def run(self):
+        try:
+            pl_res = fetch_spotify_playlist(
+                self.url_or_uri,
+                client_id=self.client_id,
+                client_secret=self.client_secret,
+            )
+            matches = match_spotify_tracks_to_library(pl_res.tracks, self.library_tracks)
+            self.finished_ok.emit(pl_res, matches)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class SpotifyImportDialog(QDialog):
+    """Fetch a Spotify playlist link, match against local library, and send to Crate or .m3u8."""
+
+    def __init__(
+        self,
+        library_tracks: list[Track],
+        settings: QSettings,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.library_tracks = library_tracks
+        self.settings = settings
+        self.worker: Optional[SpotifyFetchWorker] = None
+        self.playlist_result: Optional[SpotifyPlaylistResult] = None
+        self.match_results: list[MatchResult] = []
+        self._row_combos: dict[int, QComboBox] = {}
+        self.chosen_action: str = ""  # "crate" or "playlist"
+
+        self.setWindowTitle("Import Spotify Playlist")
+        self.setMinimumSize(820, 560)
+
+        layout = QVBoxLayout(self)
+
+        src_group = QGroupBox("1. Spotify Playlist Link")
+        sg_layout = QVBoxLayout(src_group)
+        url_row = QHBoxLayout()
+        self.url_edit = QLineEdit()
+        self.url_edit.setClearButtonEnabled(True)
+        self.url_edit.setPlaceholderText(
+            "Paste Spotify playlist URL (e.g. https://open.spotify.com/playlist/...)"
+        )
+        self.url_edit.returnPressed.connect(self._start_fetch)
+        self.fetch_btn = QPushButton("Fetch & Match")
+        self.fetch_btn.setAutoDefault(False)
+        self.fetch_btn.setIcon(ui_icon("view-refresh", QStyle.StandardPixmap.SP_BrowserReload))
+        self.fetch_btn.clicked.connect(self._start_fetch)
+
+        self.csv_btn = QPushButton("Import CSV...")
+        self.csv_btn.setAutoDefault(False)
+        self.csv_btn.setIcon(ui_icon("document-open", QStyle.StandardPixmap.SP_DialogOpenButton))
+        self.csv_btn.setToolTip(
+            "Load an Exportify / Spotify CSV file (works for private, personalized, or >100-track playlists)"
+        )
+        self.csv_btn.clicked.connect(self._import_csv)
+
+        url_row.addWidget(self.url_edit, 1)
+        url_row.addWidget(self.fetch_btn)
+        url_row.addWidget(self.csv_btn)
+        sg_layout.addLayout(url_row)
+
+        self.api_toggle_cb = QCheckBox(
+            "Use Spotify Web API credentials (optional — needed for playlists with >100 tracks)"
+        )
+        saved_cid = self.settings.value("spotify_client_id", "", type=str)
+        saved_csec = self.settings.value("spotify_client_secret", "", type=str)
+        self.api_toggle_cb.setChecked(bool(saved_cid and saved_csec))
+        sg_layout.addWidget(self.api_toggle_cb)
+
+        self.api_box = QWidget()
+        api_grid = QGridLayout(self.api_box)
+        api_grid.setContentsMargins(12, 2, 0, 2)
+        api_grid.addWidget(QLabel("Client ID:"), 0, 0)
+        self.client_id_edit = QLineEdit(saved_cid)
+        self.client_id_edit.setPlaceholderText("Spotify Developer Client ID")
+        api_grid.addWidget(self.client_id_edit, 0, 1)
+        api_grid.addWidget(QLabel("Client Secret:"), 0, 2)
+        self.client_secret_edit = QLineEdit(saved_csec)
+        self.client_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.client_secret_edit.setPlaceholderText("Spotify Developer Client Secret")
+        api_grid.addWidget(self.client_secret_edit, 0, 3)
+        self.api_box.setVisible(self.api_toggle_cb.isChecked())
+        self.api_toggle_cb.toggled.connect(self.api_box.setVisible)
+        sg_layout.addWidget(self.api_box)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(False)
+        sg_layout.addWidget(self.progress_bar)
+
+        self.status_label = QLabel(
+            f"Ready — will match against <b>{len(library_tracks)}</b> scanned local tracks."
+            if library_tracks
+            else "<b>Note:</b> No local tracks scanned — scan a music folder so Spotify tracks can be matched to real file paths."
+        )
+        self.status_label.setWordWrap(True)
+        sg_layout.addWidget(self.status_label)
+        layout.addWidget(src_group)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(
+            ["Use", "#", "Spotify Track", "Match", "Local Library Match"]
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.table, 1)
+
+        btn_row = QHBoxLayout()
+        self.export_missing_btn = QPushButton("Export Missing...")
+        self.export_missing_btn.setAutoDefault(False)
+        self.export_missing_btn.setEnabled(False)
+        self.export_missing_btn.clicked.connect(self._export_missing)
+
+        btn_row.addWidget(self.export_missing_btn)
+        btn_row.addStretch()
+
+        self.load_crate_btn = QPushButton("Load Matched into Crate")
+        self.load_crate_btn.setAutoDefault(False)
+        self.load_crate_btn.setIcon(
+            ui_icon("folder-favorites", QStyle.StandardPixmap.SP_FileDialogListView)
+        )
+        self.load_crate_btn.setEnabled(False)
+        self.load_crate_btn.clicked.connect(self._choose_crate)
+
+        self.save_pl_btn = QPushButton("Create Playlist (.m3u8)...")
+        self.save_pl_btn.setAutoDefault(False)
+        self.save_pl_btn.setIcon(
+            ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton)
+        )
+        self.save_pl_btn.setEnabled(False)
+        self.save_pl_btn.clicked.connect(self._choose_playlist)
+
+        close_btn = QPushButton("Close")
+        close_btn.setAutoDefault(False)
+        close_btn.clicked.connect(self.reject)
+
+        btn_row.addWidget(self.load_crate_btn)
+        btn_row.addWidget(self.save_pl_btn)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+    def _start_fetch(self):
+        url = self.url_edit.text().strip()
+        if not url:
+            QMessageBox.information(self, "Spotify URL", "Paste a Spotify playlist URL first.")
+            return
+        if self.worker and self.worker.isRunning():
+            return
+
+        cid = self.client_id_edit.text().strip() if self.api_toggle_cb.isChecked() else ""
+        csec = self.client_secret_edit.text().strip() if self.api_toggle_cb.isChecked() else ""
+        if self.api_toggle_cb.isChecked():
+            self.settings.setValue("spotify_client_id", cid)
+            self.settings.setValue("spotify_client_secret", csec)
+
+        self.fetch_btn.setEnabled(False)
+        self.progress_bar.setVisible(True)
+        self.status_label.setText("Fetching Spotify playlist and matching against local library...")
+
+        self.worker = SpotifyFetchWorker(url, self.library_tracks, cid, csec)
+        self.worker.finished_ok.connect(self._on_fetch_ok)
+        self.worker.failed.connect(self._on_fetch_failed)
+        self.worker.start()
+
+    def _import_csv(self):
+        last_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Spotify / Exportify CSV",
+            last_dir,
+            "CSV Files (*.csv);;All Files (*)",
+        )
+        if not path_str:
+            return
+        try:
+            pl_res = parse_spotify_csv(Path(path_str))
+            matches = match_spotify_tracks_to_library(pl_res.tracks, self.library_tracks)
+            self.populate_results(pl_res, matches)
+        except Exception as exc:
+            QMessageBox.warning(self, "CSV Import Error", str(exc))
+
+    def _on_fetch_ok(self, pl_res: SpotifyPlaylistResult, matches: list[MatchResult]):
+        self.fetch_btn.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.populate_results(pl_res, matches)
+
+    def _on_fetch_failed(self, err: str):
+        self.fetch_btn.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.status_label.setText(f"<span style='color:#c62828;'>Error: {html.escape(err)}</span>")
+        QMessageBox.warning(self, "Spotify Import Error", err)
+
+    def populate_results(self, pl_res: SpotifyPlaylistResult, matches: list[MatchResult]):
+        self.playlist_result = pl_res
+        self.match_results = matches
+        self._row_combos.clear()
+        self.table.setRowCount(len(matches))
+
+        exact_n = sum(1 for m in matches if m.status == "exact")
+        fuzzy_n = sum(1 for m in matches if m.status == "fuzzy")
+        miss_n = sum(1 for m in matches if m.status == "missing")
+
+        for row, mr in enumerate(matches):
+            sp = mr.spotify_track
+            chk_item = QTableWidgetItem()
+            has_match = mr.best_track is not None
+            chk_item.setFlags(
+                (Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+                if has_match
+                else Qt.ItemFlag.ItemIsEnabled
+            )
+            chk_item.setCheckState(
+                Qt.CheckState.Checked if has_match else Qt.CheckState.Unchecked
+            )
+            self.table.setItem(row, 0, chk_item)
+
+            num_item = QTableWidgetItem(str(sp.index))
+            num_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            self.table.setItem(row, 1, num_item)
+
+            sp_disp = f"{sp.artist} — {sp.title}" if sp.artist else sp.title
+            sp_item = QTableWidgetItem(sp_disp)
+            sp_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            self.table.setItem(row, 2, sp_item)
+
+            if mr.status == "exact":
+                st_text, st_color = f"Exact ({int(mr.score * 100)}%)", QColor(46, 125, 50)
+            elif mr.status == "fuzzy":
+                st_text, st_color = f"Fuzzy ({int(mr.score * 100)}%)", QColor(180, 110, 0)
+            else:
+                st_text, st_color = "Missing", QColor(198, 40, 40)
+            st_item = QTableWidgetItem(st_text)
+            st_item.setForeground(QBrush(st_color))
+            st_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            self.table.setItem(row, 3, st_item)
+
+            if mr.status == "fuzzy" and len(mr.candidates) > 1:
+                combo = QComboBox()
+                for cand_trk, cand_sc in mr.candidates:
+                    lbl = f"{cand_trk.artist} — {cand_trk.title} [{cand_trk.fmt}] ({int(cand_sc * 100)}%)"
+                    combo.addItem(lbl, cand_trk)
+                self._row_combos[row] = combo
+                self.table.setCellWidget(row, 4, combo)
+            elif mr.best_track is not None:
+                bt = mr.best_track
+                loc_item = QTableWidgetItem(f"{bt.artist} — {bt.title} [{bt.fmt}]  ({bt.rel_path})")
+                loc_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.table.setItem(row, 4, loc_item)
+            else:
+                loc_item = QTableWidgetItem("— Not found in scanned library —")
+                loc_item.setForeground(QBrush(QColor(150, 150, 150)))
+                loc_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.table.setItem(row, 4, loc_item)
+
+        note = ""
+        if pl_res.truncated_hint:
+            note = " <i>(Embed fetch caps at 100 tracks; enter Spotify API credentials above for full playlist.)</i>"
+        self.status_label.setText(
+            f"Playlist: <b>{html.escape(pl_res.name)}</b> ({len(matches)} tracks via {pl_res.source}) — "
+            f"<b>{exact_n}</b> Exact · <b>{fuzzy_n}</b> Fuzzy · <b>{miss_n}</b> Missing.{note}"
+        )
+        has_any_selected = bool(self.selected_matched_tracks())
+        self.load_crate_btn.setEnabled(has_any_selected)
+        self.save_pl_btn.setEnabled(has_any_selected)
+        self.export_missing_btn.setEnabled(miss_n > 0)
+
+    def selected_matched_tracks(self) -> list[Track]:
+        out: list[Track] = []
+        for row, mr in enumerate(self.match_results):
+            chk_item = self.table.item(row, 0)
+            if chk_item is None or chk_item.checkState() != Qt.CheckState.Checked:
+                continue
+            combo = self._row_combos.get(row)
+            if combo is not None:
+                trk = combo.currentData()
+                if isinstance(trk, Track):
+                    out.append(trk)
+            elif mr.best_track is not None:
+                out.append(mr.best_track)
+        return out
+
+    def missing_spotify_tracks(self):
+        return [
+            mr.spotify_track
+            for mr in self.match_results
+            if mr.best_track is None
+        ]
+
+    def _export_missing(self):
+        missing = self.missing_spotify_tracks()
+        if not missing:
+            return
+        last_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)
+        base_name = (
+            re.sub(r"[^\w\- ]+", "_", self.playlist_result.name).strip()
+            if self.playlist_result
+            else "spotify"
+        )
+        path_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Missing Tracks",
+            str(Path(last_dir) / f"{base_name}_missing.txt"),
+            "Text File (*.txt);;CSV File (*.csv)",
+        )
+        if not path_str:
+            return
+        try:
+            export_missing_tracks(Path(path_str), missing)
+            QMessageBox.information(
+                self, "Exported", f"Saved {len(missing)} missing track(s) to:\n{path_str}"
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Error", str(exc))
+
+    def _choose_crate(self):
+        if not self.selected_matched_tracks():
+            QMessageBox.information(self, "No Tracks Checked", "Check at least one matched track.")
+            return
+        self.chosen_action = "crate"
+        self.accept()
+
+    def _choose_playlist(self):
+        if not self.selected_matched_tracks():
+            QMessageBox.information(self, "No Tracks Checked", "Check at least one matched track.")
+            return
+        self.chosen_action = "playlist"
+        self.accept()
+
+
+class UndoMetadataWorker(QThread):
+    """Atomically applies per-track tag or artwork snapshots for Undo / Redo."""
+
+    finished_apply = pyqtSignal(list, list)  # (updated_pairs, errors)
+
+    def __init__(
+        self,
+        tracks_by_path: dict[str, Track],
+        library_root: Optional[Path],
+        tag_map: Optional[dict[str, dict[str, str]]] = None,
+        art_map: Optional[dict[str, Optional[ArtworkPayload]]] = None,
+    ):
+        super().__init__()
+        self.tracks_by_path = tracks_by_path
+        self.library_root = library_root
+        self.tag_map = tag_map
+        self.art_map = art_map
+
+    def run(self):
+        updated: list[tuple[str, Track]] = []
+        errors: list[str] = []
+        if self.tag_map:
+            for abs_p, changes in self.tag_map.items():
+                trk = self.tracks_by_path.get(abs_p)
+                if trk is None:
+                    continue
+                try:
+                    new_trk = atomic_update_track_tags(trk, changes, self.library_root)
+                    updated.append((abs_p, new_trk))
+                except Exception as exc:
+                    errors.append(f"{Path(abs_p).name}: {exc}")
+        elif self.art_map:
+            for abs_p, payload in self.art_map.items():
+                trk = self.tracks_by_path.get(abs_p)
+                if trk is None:
+                    continue
+                try:
+                    new_trk = atomic_set_track_artwork(trk, payload, self.library_root)
+                    updated.append((abs_p, new_trk))
+                except Exception as exc:
+                    errors.append(f"{Path(abs_p).name}: {exc}")
+        self.finished_apply.emit(updated, errors)
+
+
 class CrateTreeWidget(QTreeWidget):
     """Flat multi-column list supporting clean between-row drag-and-drop reordering."""
 
@@ -2019,11 +2702,16 @@ class CratePanel(QFrame):
     create_playlist_requested = pyqtSignal()
     update_playlist_requested = pyqtSignal()
     load_playlist_requested = pyqtSignal()
+    import_spotify_requested = pyqtSignal()
+    detach_loaded_playlist_requested = pyqtSignal()
+    crate_mutated = pyqtSignal(str, list, list)  # (label, before_tracks, after_tracks)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setMinimumWidth(290)
+        self._last_snapshot: list[Track] = []
+        self._suppress_undo_emit = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -2033,12 +2721,77 @@ class CratePanel(QFrame):
         title_lbl = QLabel("<b>The Crate</b> (Staging List)")
         header_row.addWidget(title_lbl, 1)
 
-        load_btn = QPushButton("Load Playlist...")
-        load_btn.setIcon(ui_icon("document-open", QStyle.StandardPixmap.SP_DialogOpenButton))
-        load_btn.setToolTip("Load an existing .m3u / .m3u8 playlist into The Crate")
-        load_btn.clicked.connect(self.load_playlist_requested.emit)
-        header_row.addWidget(load_btn)
+        self.crate_actions_btn = QPushButton("Crate Actions")
+        self.crate_actions_btn.setIcon(
+            ui_icon("application-menu", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        )
+        self.crate_actions_btn.setToolTip(
+            "Load playlists, import Spotify, save/update playlists, or copy/move Crate files"
+        )
+        crate_menu = QMenu(self.crate_actions_btn)
+        self.load_file_act = QAction("Load .m3u / .m3u8 File...", crate_menu)
+        self.load_file_act.setIcon(
+            ui_icon("document-open", QStyle.StandardPixmap.SP_DialogOpenButton)
+        )
+        self.load_file_act.triggered.connect(self.load_playlist_requested.emit)
+
+        self.load_spotify_act = QAction("Import Spotify Playlist Link...", crate_menu)
+        self.load_spotify_act.setIcon(
+            ui_icon("network-workgroup", QStyle.StandardPixmap.SP_DriveNetIcon)
+        )
+        self.load_spotify_act.triggered.connect(self.import_spotify_requested.emit)
+
+        self.save_pl_act = QAction("Save Playlist...", crate_menu)
+        self.save_pl_act.setIcon(
+            ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton)
+        )
+        self.save_pl_act.triggered.connect(self.create_playlist_requested.emit)
+
+        self.upd_pl_act = QAction("Update Playlist...", crate_menu)
+        self.upd_pl_act.setIcon(
+            ui_icon("view-refresh", QStyle.StandardPixmap.SP_BrowserReload)
+        )
+        self.upd_pl_act.triggered.connect(self.update_playlist_requested.emit)
+
+        self.copy_crate_act = QAction("Copy Crate...", crate_menu)
+        self.copy_crate_act.setIcon(
+            ui_icon("edit-copy", QStyle.StandardPixmap.SP_DirLinkIcon)
+        )
+        self.copy_crate_act.triggered.connect(self.copy_requested.emit)
+
+        self.move_crate_act = QAction("Move Crate...", crate_menu)
+        self.move_crate_act.setIcon(make_move_icon())
+        self.move_crate_act.triggered.connect(self.move_requested.emit)
+
+        crate_menu.addAction(self.load_file_act)
+        crate_menu.addAction(self.load_spotify_act)
+        crate_menu.addSeparator()
+        crate_menu.addAction(self.save_pl_act)
+        crate_menu.addAction(self.upd_pl_act)
+        crate_menu.addSeparator()
+        crate_menu.addAction(self.copy_crate_act)
+        crate_menu.addAction(self.move_crate_act)
+
+        self.crate_actions_btn.setMenu(crate_menu)
+        # Keep alias for backwards compatibility
+        self.load_pl_btn = self.crate_actions_btn
+        header_row.addWidget(self.crate_actions_btn)
         layout.addLayout(header_row)
+
+        self.loaded_pl_bar = QWidget()
+        lp_row = QHBoxLayout(self.loaded_pl_bar)
+        lp_row.setContentsMargins(2, 0, 2, 0)
+        lp_row.setSpacing(4)
+        self.loaded_pl_label = ElidedLabel("")
+        self.loaded_pl_label.setStyleSheet("color: #2e7d32; font-size: 11px;")
+        self.detach_pl_btn = QToolButton()
+        self.detach_pl_btn.setText("×")
+        self.detach_pl_btn.setToolTip("Detach loaded playlist file")
+        self.detach_pl_btn.clicked.connect(self.detach_loaded_playlist_requested.emit)
+        lp_row.addWidget(self.loaded_pl_label, 1)
+        lp_row.addWidget(self.detach_pl_btn)
+        self.loaded_pl_bar.setVisible(False)
+        layout.addWidget(self.loaded_pl_bar)
 
         self.tree = CrateTreeWidget()
         self.tree.setMinimumHeight(44)
@@ -2112,34 +2865,6 @@ class CratePanel(QFrame):
         self.summary_label.setMinimumWidth(60)
         layout.addWidget(self.summary_label)
 
-        act_grid = QGridLayout()
-        act_grid.setHorizontalSpacing(6)
-        act_grid.setVerticalSpacing(4)
-
-        self.copy_btn = QPushButton("Copy Crate...")
-        self.copy_btn.setIcon(ui_icon("edit-copy", QStyle.StandardPixmap.SP_DirLinkIcon))
-        self.copy_btn.clicked.connect(self.copy_requested.emit)
-
-        self.move_btn = QPushButton("Move Crate...")
-        self.move_btn.setIcon(ui_icon("folder-move", QStyle.StandardPixmap.SP_FileDialogEnd))
-        self.move_btn.clicked.connect(self.move_requested.emit)
-
-        self.save_pl_btn = QPushButton("Save Playlist...")
-        self.save_pl_btn.setIcon(
-            ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton)
-        )
-        self.save_pl_btn.clicked.connect(self.create_playlist_requested.emit)
-
-        self.upd_pl_btn = QPushButton("Update Playlist...")
-        self.upd_pl_btn.setToolTip("Append Crate tracks to an existing .m3u / .m3u8 playlist")
-        self.upd_pl_btn.clicked.connect(self.update_playlist_requested.emit)
-
-        act_grid.addWidget(self.copy_btn, 0, 0)
-        act_grid.addWidget(self.move_btn, 0, 1)
-        act_grid.addWidget(self.save_pl_btn, 1, 0)
-        act_grid.addWidget(self.upd_pl_btn, 1, 1)
-        layout.addLayout(act_grid)
-
         del_shortcut = QShortcut(QKeySequence.StandardKey.Delete, self.tree)
         del_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         del_shortcut.activated.connect(self.remove_selected)
@@ -2202,8 +2927,37 @@ class CratePanel(QFrame):
         for i in range(self.tree.topLevelItemCount()):
             self.tree.topLevelItem(i).setText(0, str(i + 1))
 
+    def set_loaded_playlist_display(self, playlist_path: Optional[Path]):
+        if playlist_path is None:
+            self.loaded_pl_label.set_full_text("")
+            self.loaded_pl_bar.setVisible(False)
+        else:
+            self.loaded_pl_label.set_full_text(f"Editing: {playlist_path.name}")
+            self.loaded_pl_label.setToolTip(str(playlist_path))
+            self.loaded_pl_bar.setVisible(True)
+
+    def _emit_mutation(self, label: str, before: list[Track]):
+        after = self.tracks()
+        self._last_snapshot = list(after)
+        if not self._suppress_undo_emit and before != after:
+            self.crate_mutated.emit(label, before, after)
+
+    def set_tracks_snapshot(self, tracks: list[Track]):
+        """Restores Crate items without pushing a new Undo entry."""
+        self._suppress_undo_emit = True
+        try:
+            self.tree.clear()
+            for idx, trk in enumerate(tracks, start=1):
+                self.tree.addTopLevelItem(self._make_item(idx, trk))
+            self._last_snapshot = list(tracks)
+            self.changed.emit()
+        finally:
+            self._suppress_undo_emit = False
+
     def _on_reordered(self):
+        before = list(self._last_snapshot)
         self._renumber_rows()
+        self._emit_mutation("Reorder Crate", before)
         self.changed.emit()
 
     def tracks(self) -> list[Track]:
@@ -2218,21 +2972,21 @@ class CratePanel(QFrame):
     def count(self) -> int:
         return self.tree.topLevelItemCount()
 
-    def add_tracks(self, new_tracks: list[Track]) -> tuple[int, int]:
-        existing_paths = {t.abs_path for t in self.tracks()}
-        added = 0
-        skipped = 0
+    def add_tracks(self, new_tracks: list[Track], undo_label: str = "") -> tuple[int, int]:
+        """Adds tracks to The Crate (duplicates are allowed)."""
+        if not new_tracks:
+            return 0, 0
+        before = self.tracks()
         base_num = self.tree.topLevelItemCount()
+        added = 0
         for track in new_tracks:
-            if track.abs_path in existing_paths:
-                skipped += 1
-                continue
-            existing_paths.add(track.abs_path)
             added += 1
             self.tree.addTopLevelItem(self._make_item(base_num + added, track))
         if added:
+            lbl = undo_label or f"Add {added} song(s) to Crate"
+            self._emit_mutation(lbl, before)
             self.changed.emit()
-        return added, skipped
+        return added, 0
 
     def remove_by_paths(self, abs_paths: set[str]):
         if not abs_paths:
@@ -2316,15 +3070,19 @@ class CratePanel(QFrame):
         )
         if not rows:
             return
+        before = self.tracks()
         for row in rows:
             self.tree.takeTopLevelItem(row)
         self._renumber_rows()
+        self._emit_mutation(f"Remove {len(rows)} from Crate", before)
         self.changed.emit()
 
     def clear_all(self):
         if self.tree.topLevelItemCount() == 0:
             return
+        before = self.tracks()
         self.tree.clear()
+        self._emit_mutation(f"Clear Crate ({len(before)} songs)", before)
         self.changed.emit()
 
     def _move_selected(self, delta: int):
@@ -2339,6 +3097,7 @@ class CratePanel(QFrame):
         if delta > 0 and rows[-1] == count - 1:
             return
 
+        before = self.tracks()
         order = rows if delta < 0 else list(reversed(rows))
         new_rows: list[int] = []
         for row in order:
@@ -2351,6 +3110,7 @@ class CratePanel(QFrame):
         for r in new_rows:
             self.tree.topLevelItem(r).setSelected(True)
         self._renumber_rows()
+        self._emit_mutation("Reorder Crate", before)
         self.changed.emit()
 
     def _on_item_double_clicked(self, item: QTreeWidgetItem, _column: int):
@@ -2361,10 +3121,10 @@ class CratePanel(QFrame):
     def _refresh_summary(self):
         trks = self.tracks()
         has_items = len(trks) > 0
-        self.copy_btn.setEnabled(has_items)
-        self.move_btn.setEnabled(has_items)
-        self.save_pl_btn.setEnabled(has_items)
-        self.upd_pl_btn.setEnabled(has_items)
+        self.copy_crate_act.setEnabled(has_items)
+        self.move_crate_act.setEnabled(has_items)
+        self.save_pl_act.setEnabled(has_items)
+        self.upd_pl_act.setEnabled(has_items)
         if not trks:
             self.summary_label.setText("Crate is empty.")
             return
@@ -2936,7 +3696,12 @@ class MainWindow(QMainWindow):
         self.scan_worker: Optional[ScanWorker] = None
         self.trash_worker: Optional[TrashWorker] = None
         self.meta_worker: Optional[MetadataWriteWorker] = None
+        self._undo_meta_worker: Optional[UndoMetadataWorker] = None
         self._meta_prog: Optional[QProgressDialog] = None
+        self.undo_manager = UndoManager(max_steps=50)
+        self._pending_undo_action: Optional[UndoAction] = None
+        self._loaded_crate_playlist_path: Optional[Path] = None
+        self._open_spotify_after_scan: bool = False
         self._decade_buttons: list[tuple[QPushButton, int, int]] = []
         self._more_filter_widgets: list[QWidget] = []
         self._dir_completer_initialized = False
@@ -2950,10 +3715,10 @@ class MainWindow(QMainWindow):
             290, self.settings.value("sidebar_width", 380, type=int)
         )
         self._last_artwork_height = max(
-            120, self.settings.value("sidebar_artwork_height", 250, type=int)
+            120, self.settings.value("sidebar_artwork_height", 220, type=int)
         )
         self._last_crate_height = max(
-            120, self.settings.value("sidebar_crate_height", 340, type=int)
+            120, self.settings.value("sidebar_crate_height", 410, type=int)
         )
         self._initial_show_done = False
 
@@ -3002,6 +3767,23 @@ class MainWindow(QMainWindow):
         self.scan_btn.setIcon(ui_icon("view-refresh", QStyle.StandardPixmap.SP_BrowserReload))
         self.scan_btn.clicked.connect(self.start_scan)
 
+        self.clear_scan_btn = QPushButton("Clear")
+        self.clear_scan_btn.setIcon(ui_icon("edit-clear", QStyle.StandardPixmap.SP_DialogResetButton))
+        self.clear_scan_btn.setToolTip("Clear the scanned track list (keeps The Crate intact)")
+        self.clear_scan_btn.clicked.connect(self.clear_scan)
+
+        self.undo_btn = QToolButton()
+        self.undo_btn.setIcon(ui_icon("edit-undo", QStyle.StandardPixmap.SP_ArrowBack))
+        self.undo_btn.setToolTip("Undo (Ctrl+Z)")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self.undo_last_action)
+
+        self.redo_btn = QToolButton()
+        self.redo_btn.setIcon(ui_icon("edit-redo", QStyle.StandardPixmap.SP_ArrowForward))
+        self.redo_btn.setToolTip("Redo (Ctrl+Shift+Z)")
+        self.redo_btn.setEnabled(False)
+        self.redo_btn.clicked.connect(self.redo_last_action)
+
         self.scan_progress = QProgressBar()
         self.scan_progress.setFixedWidth(160)
         self.scan_progress.setVisible(False)
@@ -3035,7 +3817,10 @@ class MainWindow(QMainWindow):
         top_row.addWidget(self.scan_progress)
         top_row.addWidget(browse_btn)
         top_row.addWidget(self.scan_btn)
+        top_row.addWidget(self.clear_scan_btn)
         top_row.addWidget(self.cancel_scan_btn)
+        top_row.addWidget(self.undo_btn)
+        top_row.addWidget(self.redo_btn)
         top_row.addWidget(self.toggle_artwork_btn)
         top_row.addWidget(self.toggle_crate_btn)
         main_layout.addLayout(top_row)
@@ -3362,12 +4147,26 @@ class MainWindow(QMainWindow):
             lambda: self._open_transfer_for_tracks("move", self.crate_panel.tracks())
         )
         self.crate_panel.create_playlist_requested.connect(
-            lambda: self._open_playlist_for_tracks("create", self.crate_panel.tracks())
+            lambda: self._open_playlist_for_tracks(
+                "create",
+                self.crate_panel.tracks(),
+                loaded_playlist_path=self._loaded_crate_playlist_path,
+            )
         )
         self.crate_panel.update_playlist_requested.connect(
-            lambda: self._open_playlist_for_tracks("update", self.crate_panel.tracks())
+            lambda: self._open_playlist_for_tracks(
+                "update",
+                self.crate_panel.tracks(),
+                loaded_playlist_path=self._loaded_crate_playlist_path,
+                default_update_action="sync",
+            )
+        )
+        self.crate_panel.detach_loaded_playlist_requested.connect(
+            lambda: self._set_loaded_crate_playlist(None)
         )
         self.crate_panel.load_playlist_requested.connect(self.load_playlist_into_crate)
+        self.crate_panel.import_spotify_requested.connect(self.import_spotify_into_crate)
+        self.crate_panel.crate_mutated.connect(self._on_crate_mutated)
 
         self.right_sidebar = QSplitter(Qt.Orientation.Vertical)
         self.right_sidebar.setChildrenCollapsible(False)
@@ -3412,32 +4211,37 @@ class MainWindow(QMainWindow):
         select_all_btn = QPushButton("Select All")
         select_all_btn.clicked.connect(self.table.selectAll)
 
-        self.add_crate_btn = QPushButton("+ Add to Crate")
+        self.add_crate_btn = QPushButton("Crate →")
         self.add_crate_btn.setToolTip("Add selected songs to The Crate (Ctrl+D)")
         self.add_crate_btn.clicked.connect(self.add_selected_to_crate)
 
-        self.copy_files_btn = QPushButton("Copy Selected...")
+        self.copy_files_btn = QPushButton("Copy...")
         self.copy_files_btn.setIcon(ui_icon("edit-copy", QStyle.StandardPixmap.SP_DirLinkIcon))
+        self.copy_files_btn.setToolTip("Copy selected songs to another folder")
         self.copy_files_btn.clicked.connect(lambda: self.open_transfer_dialog("copy"))
 
-        self.move_files_btn = QPushButton("Move Selected...")
-        self.move_files_btn.setIcon(ui_icon("folder-move", QStyle.StandardPixmap.SP_FileDialogEnd))
+        self.move_files_btn = QPushButton("Move...")
+        self.move_files_btn.setIcon(make_move_icon())
+        self.move_files_btn.setToolTip("Move selected songs (SHA-256 verified)")
         self.move_files_btn.clicked.connect(lambda: self.open_transfer_dialog("move"))
 
-        self.trash_files_btn = QPushButton("Move to Trash...")
+        self.trash_files_btn = QPushButton("Delete...")
         self.trash_files_btn.setIcon(ui_icon("user-trash", QStyle.StandardPixmap.SP_TrashIcon))
+        self.trash_files_btn.setToolTip("Move selected songs to system Trash (Del)")
         self.trash_files_btn.clicked.connect(self.trash_selected_tracks)
 
-        self.create_pl_btn = QPushButton("Create Playlist...")
+        self.create_pl_btn = QPushButton("New Playlist...")
         self.create_pl_btn.setIcon(
             ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton)
         )
+        self.create_pl_btn.setToolTip("Create a new .m3u / .m3u8 playlist from selected songs")
         self.create_pl_btn.clicked.connect(lambda: self.open_playlist_dialog("create"))
 
         self.update_pl_btn = QPushButton("Update Playlist...")
+        self.update_pl_btn.setToolTip("Append selected songs to an existing .m3u / .m3u8 playlist")
         self.update_pl_btn.clicked.connect(lambda: self.open_playlist_dialog("update"))
 
-        self.edit_pl_paths_btn = QPushButton("Edit Playlist Paths...")
+        self.edit_pl_paths_btn = QPushButton("Edit Paths...")
         self.edit_pl_paths_btn.setToolTip(
             "Rewrite base path prefixes, slashes, or line endings in an existing .m3u / .m3u8 file"
         )
@@ -3473,6 +4277,15 @@ class MainWindow(QMainWindow):
 
         google_shortcut = QShortcut(QKeySequence("Ctrl+G"), self)
         google_shortcut.activated.connect(lambda: self.lookup_current_on_web("google"))
+
+        undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
+        undo_shortcut.activated.connect(self._on_undo_shortcut)
+
+        redo_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        redo_shortcut.activated.connect(self._on_redo_shortcut)
+
+        redo_shortcut_y = QShortcut(QKeySequence("Ctrl+Y"), self)
+        redo_shortcut_y.activated.connect(self._on_redo_shortcut)
 
         crate_shortcut = QShortcut(QKeySequence("Ctrl+D"), self)
         crate_shortcut.activated.connect(self.add_selected_to_crate)
@@ -3918,8 +4731,13 @@ class MainWindow(QMainWindow):
         self._refresh_filter_combos_from_model()
         self.apply_filters()
         self._refresh_artwork_panel()
+        if self._open_spotify_after_scan:
+            self._open_spotify_after_scan = False
+            if tracks:
+                QTimer.singleShot(0, self.import_spotify_into_crate)
 
     def on_scan_error(self, message: str):
+        self._open_spotify_after_scan = False
         self.scan_btn.setEnabled(True)
         self.cancel_scan_btn.setVisible(False)
         self.scan_progress.setVisible(False)
@@ -4639,6 +5457,42 @@ class MainWindow(QMainWindow):
         self._meta_prog.setMinimumDuration(250)
 
         self._meta_label = label
+        self._pending_undo_action = None
+        if tag_changes:
+            before_tags: dict[str, dict[str, str]] = {}
+            after_tags: dict[str, dict[str, str]] = {}
+            for trk in tracks:
+                prev_map: dict[str, str] = {}
+                for field_name in tag_changes:
+                    if field_name == "year":
+                        prev_map[field_name] = trk.raw_date or (str(trk.year) if trk.year else "")
+                    elif field_name == "track_num":
+                        prev_map[field_name] = str(trk.track_num) if trk.track_num else ""
+                    else:
+                        prev_map[field_name] = str(getattr(trk, field_name, "") or "")
+                before_tags[trk.abs_path] = prev_map
+                after_tags[trk.abs_path] = dict(tag_changes)
+            self._pending_undo_action = TagEditAction(
+                label=f"{label} ({len(tracks)} song(s))",
+                before_tags=before_tags,
+                after_tags=after_tags,
+            )
+        elif artwork_mode in {"set", "remove"}:
+            before_art: dict[str, Optional[ArtworkPayload]] = {}
+            after_art: dict[str, Optional[ArtworkPayload]] = {}
+            new_art = artwork_payload if artwork_mode == "set" else None
+            for trk in tracks:
+                try:
+                    before_art[trk.abs_path] = extract_track_artwork(trk.abs_path)
+                except Exception:
+                    before_art[trk.abs_path] = None
+                after_art[trk.abs_path] = new_art
+            self._pending_undo_action = ArtworkEditAction(
+                label=f"{label} ({len(tracks)} song(s))",
+                before_art=before_art,
+                after_art=after_art,
+            )
+
         self.meta_worker = MetadataWriteWorker(
             tracks=tracks,
             library_root=lib_path,
@@ -4667,12 +5521,28 @@ class MainWindow(QMainWindow):
             self._meta_prog = None
 
         if updated_pairs:
+            if self._pending_undo_action is not None:
+                succeeded = {old_p for old_p, _ in updated_pairs}
+                act = self._pending_undo_action
+                if isinstance(act, TagEditAction):
+                    act.before_tags = {k: v for k, v in act.before_tags.items() if k in succeeded}
+                    act.after_tags = {k: v for k, v in act.after_tags.items() if k in succeeded}
+                    if act.before_tags:
+                        self._record_undo(act)
+                elif isinstance(act, ArtworkEditAction):
+                    act.before_art = {k: v for k, v in act.before_art.items() if k in succeeded}
+                    act.after_art = {k: v for k, v in act.after_art.items() if k in succeeded}
+                    if act.before_art:
+                        self._record_undo(act)
+            self._pending_undo_action = None
             self.model.apply_updated_tracks(updated_pairs)
             self.crate_panel.apply_updated_tracks(updated_pairs)
             self._refresh_filter_combos_from_model()
             self.proxy.invalidate()
             self.update_stats()
             self._refresh_artwork_panel()
+        else:
+            self._pending_undo_action = None
 
         if errors:
             QMessageBox.warning(
@@ -4686,8 +5556,14 @@ class MainWindow(QMainWindow):
                 f"{self._meta_label}: saved {len(updated_pairs)} song(s).", 3500
             )
 
+    def _set_loaded_crate_playlist(self, playlist_path: Optional[Path]):
+        self._loaded_crate_playlist_path = playlist_path
+        self.crate_panel.set_loaded_playlist_display(playlist_path)
+
     def _on_crate_changed(self):
         n = self.crate_panel.count()
+        if n == 0:
+            self._set_loaded_crate_playlist(None)
         self.toggle_crate_btn.setText(f"Crate ({n})")
 
     def add_selected_to_crate(self):
@@ -4703,15 +5579,190 @@ class MainWindow(QMainWindow):
             msg += f" ({skipped} already in Crate)"
         self.statusBar().showMessage(msg, 3000)
 
+    def clear_scan(self):
+        if self.scan_worker and self.scan_worker.isRunning():
+            self.cancel_scan()
+        self.model.set_tracks([])
+        self.language_combo.blockSignals(True)
+        self.genre_combo.blockSignals(True)
+        self.format_combo.blockSignals(True)
+        self.language_combo.clear()
+        self.language_combo.addItem("ALL")
+        self.genre_combo.clear()
+        self.genre_combo.addItem("ALL")
+        self.format_combo.clear()
+        self.format_combo.addItem("ALL")
+        self.language_combo.blockSignals(False)
+        self.genre_combo.blockSignals(False)
+        self.format_combo.blockSignals(False)
+        self.proxy.invalidate()
+        self.update_stats()
+        self._refresh_artwork_panel()
+        self.statusBar().showMessage("Cleared scanned track list (The Crate was kept).", 3000)
+
+    def _refresh_undo_buttons(self):
+        can_u = self.undo_manager.can_undo()
+        can_r = self.undo_manager.can_redo()
+        self.undo_btn.setEnabled(can_u)
+        self.redo_btn.setEnabled(can_r)
+        self.undo_btn.setToolTip(
+            f"Undo: {self.undo_manager.undo_label()} (Ctrl+Z)" if can_u else "Undo (Ctrl+Z)"
+        )
+        self.redo_btn.setToolTip(
+            f"Redo: {self.undo_manager.redo_label()} (Ctrl+Shift+Z)"
+            if can_r
+            else "Redo (Ctrl+Shift+Z)"
+        )
+
+    def _record_undo(self, action: UndoAction):
+        self.undo_manager.push(action)
+        self._refresh_undo_buttons()
+
+    def _on_crate_mutated(self, label: str, before: list, after: list):
+        self._record_undo(CrateSnapshotAction(label=label, before=list(before), after=list(after)))
+
+    def _on_undo_shortcut(self):
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+            fw.undo()
+            return
+        self.undo_last_action()
+
+    def _on_redo_shortcut(self):
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+            fw.redo()
+            return
+        self.redo_last_action()
+
+    def _apply_undo_or_redo(self, action: UndoAction, is_undo: bool):
+        verb = "Undid" if is_undo else "Redid"
+        if isinstance(action, CrateSnapshotAction):
+            target = action.before if is_undo else action.after
+            self.crate_panel.set_tracks_snapshot(target)
+            self.statusBar().showMessage(f"{verb}: {action.label}", 3500)
+            self._refresh_undo_buttons()
+            return
+
+        if isinstance(action, PlaylistFileAction):
+            raw = action.before_bytes if is_undo else action.after_bytes
+            try:
+                tmp_path = action.path.with_name(f".{action.path.name}.undo.{os.getpid()}")
+                with open(tmp_path, "wb") as fh:
+                    fh.write(raw)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, action.path)
+                self.statusBar().showMessage(f"{verb}: {action.label}", 3500)
+            except Exception as exc:
+                QMessageBox.critical(self, "Undo Error", f"Could not restore {action.path}:\n{exc}")
+            self._refresh_undo_buttons()
+            return
+
+        if (self.meta_worker and self.meta_worker.isRunning()) or (
+            self._undo_meta_worker and self._undo_meta_worker.isRunning()
+        ):
+            QMessageBox.information(self, "Busy", "Wait for the current tag operation to finish.")
+            return
+
+        tracks_by_path: dict[str, Track] = {t.abs_path: t for t in self.model.active_tracks()}
+        for t in self.crate_panel.tracks():
+            tracks_by_path.setdefault(t.abs_path, t)
+
+        lib_path = Path(self.library_root) if self.library_root else None
+        if isinstance(action, TagEditAction):
+            tag_map = action.before_tags if is_undo else action.after_tags
+            affected = [tracks_by_path[p] for p in tag_map if p in tracks_by_path]
+            self._release_player_if_affected(affected)
+            self._undo_meta_label = f"{verb}: {action.label}"
+            self._undo_meta_worker = UndoMetadataWorker(
+                tracks_by_path=tracks_by_path,
+                library_root=lib_path,
+                tag_map=tag_map,
+            )
+        elif isinstance(action, ArtworkEditAction):
+            art_map = action.before_art if is_undo else action.after_art
+            affected = [tracks_by_path[p] for p in art_map if p in tracks_by_path]
+            self._release_player_if_affected(affected)
+            self._undo_meta_label = f"{verb}: {action.label}"
+            self._undo_meta_worker = UndoMetadataWorker(
+                tracks_by_path=tracks_by_path,
+                library_root=lib_path,
+                art_map=art_map,
+            )
+        else:
+            return
+
+        self._undo_meta_worker.finished_apply.connect(self._on_undo_meta_finished)
+        self._undo_meta_worker.start()
+        self._refresh_undo_buttons()
+
+    def _on_undo_meta_finished(self, updated_pairs: list, errors: list):
+        if updated_pairs:
+            self.model.apply_updated_tracks(updated_pairs)
+            self.crate_panel.apply_updated_tracks(updated_pairs)
+            self._refresh_filter_combos_from_model()
+            self.proxy.invalidate()
+            self.update_stats()
+            self._refresh_artwork_panel()
+        if errors:
+            QMessageBox.warning(
+                self, "Undo / Redo Warnings", "\n".join(errors[:10])
+            )
+        else:
+            self.statusBar().showMessage(getattr(self, "_undo_meta_label", "Done"), 3500)
+
+    def undo_last_action(self):
+        action = self.undo_manager.pop_undo()
+        if action is None:
+            return
+        self._apply_undo_or_redo(action, is_undo=True)
+
+    def redo_last_action(self):
+        action = self.undo_manager.pop_redo()
+        if action is None:
+            return
+        self._apply_undo_or_redo(action, is_undo=False)
+
+    def _load_tracks_into_crate_with_prompt(
+        self, tracks: list[Track], source_label: str
+    ) -> tuple[int, int]:
+        if not tracks:
+            return 0, 0
+        before = self.crate_panel.tracks()
+        replace = False
+        if self.crate_panel.count() > 0:
+            ans = QMessageBox.question(
+                self,
+                "Load into Crate",
+                f"Loaded {len(tracks)} song(s) from '{source_label}'.\n\n"
+                "Click Yes to replace current Crate items, or No to append to existing Crate.",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Cancel:
+                return 0, 0
+            replace = ans == QMessageBox.StandardButton.Yes
+
+        if replace:
+            self.crate_panel.set_tracks_snapshot(tracks)
+            self._record_undo(
+                CrateSnapshotAction(
+                    label=f"Load '{source_label}' into Crate",
+                    before=before,
+                    after=list(tracks),
+                )
+            )
+            return len(tracks), 0
+        return self.crate_panel.add_tracks(
+            tracks, undo_label=f"Load '{source_label}' into Crate"
+        )
+
     def load_playlist_into_crate(self):
         all_tracks = self.model.active_tracks()
-        if not all_tracks:
-            QMessageBox.information(
-                self,
-                "Scan Library First",
-                "Please scan a music folder first so playlist entries can be matched.",
-            )
-            return
+        lib_root = Path(self.library_root) if self.library_root else None
 
         last_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)
         path_str, _ = QFileDialog.getOpenFileName(
@@ -4726,48 +5777,82 @@ class MainWindow(QMainWindow):
         pl_path = Path(path_str)
         self.settings.setValue("last_playlist_dir", str(pl_path.parent))
         try:
-            matched, unmatched = resolve_playlist_tracks(pl_path, all_tracks)
+            loaded_tracks, disk_n, offline_n = load_playlist_tracks_standalone(
+                pl_path, library_tracks=all_tracks, library_root=lib_root
+            )
         except Exception as exc:
             QMessageBox.critical(self, "Load Error", f"Could not read playlist:\n{exc}")
             return
 
-        if not matched:
+        if not loaded_tracks:
             QMessageBox.warning(
                 self,
-                "No Matching Songs",
-                f"None of the {len(unmatched)} entries in '{pl_path.name}' matched your scanned folder.",
+                "Empty Playlist",
+                f"No playable entries were found in '{pl_path.name}'.",
             )
             return
 
-        if self.crate_panel.count() > 0:
-            ans = QMessageBox.question(
-                self,
-                "Load into Crate",
-                f"Found {len(matched)} matching songs in '{pl_path.name}'.\n\n"
-                "Click Yes to replace current Crate items, or No to append to existing Crate.",
-                QMessageBox.StandardButton.Yes
-                | QMessageBox.StandardButton.No
-                | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.No,
-            )
-            if ans == QMessageBox.StandardButton.Cancel:
-                return
-            if ans == QMessageBox.StandardButton.Yes:
-                self.crate_panel.clear_all()
-
-        added, skipped = self.crate_panel.add_tracks(matched)
-        info = f"Loaded {added} song(s) into Crate"
+        was_empty = self.crate_panel.count() == 0
+        added, skipped = self._load_tracks_into_crate_with_prompt(loaded_tracks, pl_path.name)
+        if added == 0 and skipped == 0:
+            return
+        if was_empty or self.crate_panel.count() == len(loaded_tracks):
+            self._set_loaded_crate_playlist(pl_path)
+        parts = [f"Loaded {added} song(s) into Crate"]
+        if disk_n:
+            parts.append(f"{disk_n} read from disk")
+        if offline_n:
+            parts.append(f"{offline_n} external/offline entries")
         if skipped:
-            info += f" ({skipped} duplicates skipped)"
-        if unmatched:
-            QMessageBox.warning(
-                self,
-                "Loaded with Missing Entries",
-                f"{info}.\n\n{len(unmatched)} playlist entry(s) were not found:\n"
-                + "\n".join(unmatched[:8]),
+            parts.append(f"{skipped} duplicates skipped")
+        self.statusBar().showMessage(" · ".join(parts), 4500)
+
+    def import_spotify_into_crate(self):
+        all_tracks = self.model.active_tracks()
+        if not all_tracks:
+            folder_txt = self.folder_edit.text().strip()
+            has_valid_folder = bool(folder_txt and Path(folder_txt).expanduser().is_dir())
+            box = QMessageBox(self)
+            box.setWindowTitle("Scan Music Folder First")
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setText(
+                "Spotify playlists only contain song titles and artists.\n\n"
+                "Riffle needs a scanned local music folder to match those songs to real "
+                "audio file paths for your .m3u / .m3u8 playlist."
             )
-        else:
-            self.statusBar().showMessage(info, 3500)
+            scan_btn = box.addButton(
+                "Scan Folder Now" if has_valid_folder else "Choose Folder & Scan...",
+                QMessageBox.ButtonRole.AcceptRole,
+            )
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() != scan_btn:
+                return
+            if not has_valid_folder:
+                self.choose_folder()
+                folder_txt = self.folder_edit.text().strip()
+                if not folder_txt or not Path(folder_txt).expanduser().is_dir():
+                    return
+            self._open_spotify_after_scan = True
+            self.start_scan()
+            return
+
+        dlg = SpotifyImportDialog(all_tracks, self.settings, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        matched_tracks = dlg.selected_matched_tracks()
+        if not matched_tracks:
+            return
+        pl_name = dlg.playlist_result.name if dlg.playlist_result else "Spotify Playlist"
+        if dlg.chosen_action == "crate":
+            added, skipped = self._load_tracks_into_crate_with_prompt(matched_tracks, pl_name)
+            if added or skipped:
+                msg = f"Loaded {added} Spotify match(es) into Crate"
+                if skipped:
+                    msg += f" ({skipped} duplicates skipped)"
+                self.statusBar().showMessage(msg, 4000)
+        elif dlg.chosen_action == "playlist":
+            self._open_playlist_for_tracks("create", matched_tracks)
 
     # --- Copy, Verified Move, Move to Trash & Playlist Triggers ---
 
@@ -4803,7 +5888,13 @@ class MainWindow(QMainWindow):
         )
         dlg.exec()
 
-    def _open_playlist_for_tracks(self, mode: str, tracks: list[Track]):
+    def _open_playlist_for_tracks(
+        self,
+        mode: str,
+        tracks: list[Track],
+        loaded_playlist_path: Optional[Path] = None,
+        default_update_action: str = "append",
+    ):
         if not tracks:
             QMessageBox.information(self, "No Selection", "Select one or more songs first.")
             return
@@ -4814,6 +5905,19 @@ class MainWindow(QMainWindow):
             library_root=self.library_root,
             settings=self.settings,
             parent=self,
+            loaded_playlist_path=loaded_playlist_path,
+            default_update_action=default_update_action,
+        )
+        action_verb = "Update Playlist" if mode == "update" else "Overwrite Playlist"
+        dlg.file_overwritten.connect(
+            lambda p, before_b, after_b: self._record_undo(
+                PlaylistFileAction(
+                    label=f"{action_verb} {p.name}",
+                    path=p,
+                    before_bytes=before_b,
+                    after_bytes=after_b,
+                )
+            )
         )
         dlg.exec()
 
@@ -4836,6 +5940,16 @@ class MainWindow(QMainWindow):
 
     def open_playlist_path_editor(self):
         dlg = PlaylistPathEditorDialog(self.settings, self)
+        dlg.file_overwritten.connect(
+            lambda p, before_b, after_b: self._record_undo(
+                PlaylistFileAction(
+                    label=f"Edit Paths in {p.name}",
+                    path=p,
+                    before_bytes=before_b,
+                    after_bytes=after_b,
+                )
+            )
+        )
         dlg.exec()
 
     def trash_selected_tracks(self):

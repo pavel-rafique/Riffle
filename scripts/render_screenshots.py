@@ -216,39 +216,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     win.show()
     app.processEvents()
-    main_shot = win.grab()
-    main_shot.save(str(ARTIFACT_DIR / "riffle_artwork_and_f2.png"))
-    main_shot.save(str(APP_DIR / "assets" / "screenshot.png"))
-
-    # Capture missing-artwork in-box warning state
-    for r in range(win.proxy.rowCount()):
-        idx = win.proxy.index(r, 0)
-        trk = win._track_from_proxy_index(idx)
-        if trk and trk.title == "So What":
-            win.table.selectRow(r)
-            break
-    win._refresh_artwork_panel()
-    app.processEvents()
-    win.artwork_panel.grab().save(str(ARTIFACT_DIR / "riffle_artwork_missing_warn.png"))
-
-    # Capture non-square low-res bottom artwork warning state
-    bad_img = QImage(420, 280, QImage.Format.Format_RGB32)
-    bad_img.fill(QColor(48, 68, 108))
-    p_bad = QPainter(bad_img)
-    p_bad.setPen(QPen(QColor(230, 180, 90), 4))
-    p_bad.drawRect(24, 24, 372, 232)
-    p_bad.end()
-    qbuf = QBuffer()
-    qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
-    bad_img.save(qbuf, "JPEG")
-    bad_payload = ArtworkPayload(
-        data=bytes(qbuf.data()), mime="image/jpeg", width=420, height=280
-    )
-    win.artwork_panel.update_for_selection(
-        [sample_tracks[1]], sample_tracks[1], payload=bad_payload, payload_prefetched=True
-    )
-    app.processEvents()
-    win.artwork_panel.grab().save(str(ARTIFACT_DIR / "riffle_artwork_bad_warn.png"))
+    win.grab().save(str(APP_DIR / "assets" / "screenshot.png"))
 
     pl_dlg = PlaylistDialog(
         "create",
