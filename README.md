@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, drag-and-drop Crate workbench, and cross-device playlist tool</b><br>
-  Built with Python, PyQt6, and Mutagen · <b>v1.2.0</b>
+  Built with Python, PyQt6, and Mutagen · <b>v1.2.1</b>
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.2.0 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.2.1 Main Window" width="960" />
 </p>
 
 ---
@@ -30,7 +30,7 @@
 - **Crate-Digging Search & 15+ Filters**
   - Instant search across Title, Artist, Album Artist, Album, Composer, Genre, Language, Comment, Year/Release Date, Format, and Folder Path — with `"exact phrase"` and `-exclude` support (e.g. `jazz -live`).
   - Dedicated dropdowns for **Language**, **Genre**, and **Format** (including `<Untagged>` detection) and toggleable **Decade** chips (`≤50s` through `2020s`).
-  - Collapsible **More Filters** panel for **Audio Spec** (`Lossless Only`, `Hi-Res / DSD Only`, `Lossy Only`, `DSD`, `24-bit+`, `16-bit`, `88.2+ kHz`, `48 kHz`, `44.1 kHz`), **Bitrate** (`Min–Max kbps`), **Track Length**, **Composer**, **Comment**, **Subfolder**, and **Tag Completeness Audit** (`Missing Year`, `Missing Language`, `Missing Genre`, `Missing Cover Art`, etc.).
+  - Collapsible **More Filters** panel for **Title**, **Folder**, **Composer**, **Length**, **Quality** (`Lossless Only`, `Hi-Res / DSD Only`, `Lossy Only`, `DSD`, `24-bit+`, `16-bit`, `88.2+ kHz`, `48 kHz`, `44.1 kHz`), **Bitrate** (`Min–Max kbps`), **Comment**, and **Audit** (`Missing Year`, `Missing Language`, `Missing Genre`, `Missing Cover Art`, etc.).
 
 - **Always-Visible Built-in Audio Preview**
   - Compact inline audio player right in the top bar (`PyQt6.QtMultimedia`) with **Play/Pause**, **Previous/Next**, **Stop**, clickable seek slider with timecode, **Auto-Next**, and remembered volume.
@@ -164,7 +164,7 @@ Riffle/
 | `Ctrl+C` | Copy current table cell text |
 | `Ctrl+Del` | Move selected tracks in the main table to system Trash |
 | `Del` | Remove selected tracks from **The Crate** |
-| `Right-Click Header` | Show or hide optional columns (`Composer`, `Sample Rate`, `Comment`, Crate `Path`, etc.) |
+| `Right-Click Header` | Show or hide optional columns (`Composer`, `Sample Rate`, `Comment`, `Absolute Path`, Crate `Path`, etc.) |
 
 ---
 
