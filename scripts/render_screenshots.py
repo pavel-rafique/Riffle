@@ -11,7 +11,7 @@ ARTIFACT_DIR = APP_DIR / "docs"
 sys.path.insert(0, str(APP_DIR))
 
 from PyQt6.QtCore import QBuffer, QIODevice, QSettings, Qt
-from PyQt6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import QApplication
 
 from riffle.app import MainWindow, PlaylistDialog, PlaylistPathEditorDialog
@@ -19,6 +19,12 @@ from riffle.scanner import Track
 from riffle.tag_editor import ArtworkPayload
 
 app = QApplication(sys.argv)
+if Path("/usr/share/icons/breeze").is_dir():
+    paths = list(QIcon.themeSearchPaths())
+    if "/usr/share/icons" not in paths:
+        paths.insert(0, "/usr/share/icons")
+    QIcon.setThemeSearchPaths(paths)
+    QIcon.setThemeName("breeze")
 
 
 def _make_sample_cover() -> ArtworkPayload:
@@ -213,6 +219,7 @@ with tempfile.TemporaryDirectory() as tmp:
     win.player_bar.seek_slider.setValue(262_000)
     win.player_bar.time_label.setText("4:22 / 16:20")
     win.player_bar.setVisible(True)
+    win.player_bar.track_label.setVisible(True)
 
     win.show()
     app.processEvents()

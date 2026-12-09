@@ -4,6 +4,7 @@ sys.dont_write_bytecode = True
 
 import dataclasses
 import html
+import json
 import os
 import re
 import signal
@@ -17,6 +18,7 @@ from PyQt6.QtCore import (
     QByteArray,
     QDir,
     QEvent,
+    QMimeData,
     QModelIndex,
     QObject,
     QPoint,
@@ -38,9 +40,11 @@ from PyQt6.QtGui import (
     QColor,
     QCursor,
     QDesktopServices,
+    QDrag,
     QDragEnterEvent,
     QDropEvent,
     QFileSystemModel,
+    QFont,
     QIcon,
     QImage,
     QIntValidator,
@@ -110,7 +114,7 @@ from riffle.playlist import (
     save_rewritten_playlist,
     sync_playlist,
 )
-from riffle.scanner import ScanWorker, Track
+from riffle.scanner import SUPPORTED_EXTENSIONS, DropScanWorker, ScanWorker, Track
 from riffle.spotify import (
     MatchResult,
     SpotifyPlaylistResult,
@@ -130,6 +134,7 @@ from riffle.tag_editor import (
 from riffle.undo import (
     ArtworkEditAction,
     CrateSnapshotAction,
+    MainListSnapshotAction,
     PlaylistFileAction,
     TagEditAction,
     UndoAction,
@@ -138,6 +143,7 @@ from riffle.undo import (
 
 UNTAGGED_FILTER = "<Untagged>"
 QUERY_TOKEN_RE = re.compile(r'(-?)"([^"]*)"|(\S+)')
+RIFFLE_TRACKS_MIME = "application/x-riffle-tracks"
 
 ARTWORK_MIN_RECOMMENDED_PX = 500
 ARTWORK_MAX_RECOMMENDED_PX = 3000
@@ -321,31 +327,36 @@ def ui_icon(theme_name: str, fallback: Optional[QStyle.StandardPixmap] = None) -
 
 
 def make_move_icon() -> QIcon:
-    """Crisp, theme-independent Move icon (folder + forward arrow)."""
+    """Crisp monochrome line-art Move icon (folder + arrow) matching system symbolic icons."""
+    app_inst = QApplication.instance()
+    fg = (
+        app_inst.palette().color(QPalette.ColorRole.ButtonText)
+        if app_inst is not None
+        else QColor(220, 220, 220)
+    )
     pix = QPixmap(24, 24)
     pix.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pix)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    # Folder silhouette
-    painter.setPen(QPen(QColor(180, 130, 40), 1.4))
-    painter.setBrush(QColor(232, 184, 74))
-    painter.drawRoundedRect(2, 6, 13, 12, 2, 2)
-    painter.drawRoundedRect(2, 4, 6, 4, 1.5, 1.5)
-    # Bold right-pointing move arrow
-    painter.setPen(QPen(QColor(24, 96, 178), 1.6))
-    painter.setBrush(QColor(46, 134, 232))
-    arrow = QPolygon(
-        [
-            QPoint(10, 12),
-            QPoint(16, 12),
-            QPoint(16, 9),
-            QPoint(22, 14),
-            QPoint(16, 19),
-            QPoint(16, 16),
-            QPoint(10, 16),
-        ]
+    pen = QPen(fg, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    # Minimal folder outline (open on right for the arrow)
+    painter.drawPolyline(
+        QPolygon(
+            [
+                QPoint(14, 7),
+                QPoint(10, 7),
+                QPoint(8, 5),
+                QPoint(3, 5),
+                QPoint(3, 18),
+                QPoint(14, 18),
+            ]
+        )
     )
-    painter.drawPolygon(arrow)
+    # Crisp right-pointing arrow
+    painter.drawLine(10, 12, 20, 12)
+    painter.drawPolyline(QPolygon([QPoint(16, 8), QPoint(20, 12), QPoint(16, 16)]))
     painter.end()
     return QIcon(pix)
 
@@ -589,6 +600,26 @@ class TrackTableModel(QAbstractTableModel):
         self._trashed_paths.clear()
         self.endResetModel()
 
+    def append_tracks(self, new_tracks: list[Track]) -> tuple[int, int]:
+        """Appends tracks not already in the table (deduplicated by abs_path)."""
+        if not new_tracks:
+            return 0, 0
+        existing = {t.abs_path for t in self._tracks}
+        to_add: list[Track] = []
+        skipped = 0
+        for trk in new_tracks:
+            if trk.abs_path in existing:
+                skipped += 1
+                continue
+            existing.add(trk.abs_path)
+            to_add.append(trk)
+        if to_add:
+            start_row = len(self._tracks)
+            self.beginInsertRows(QModelIndex(), start_row, start_row + len(to_add) - 1)
+            self._tracks.extend(to_add)
+            self.endInsertRows()
+        return len(to_add), skipped
+
     def apply_updated_tracks(self, updated_pairs: list[tuple[str, Track]]):
         if not updated_pairs:
             return
@@ -692,10 +723,11 @@ class TrackTableModel(QAbstractTableModel):
         base = super().flags(index)
         if not index.isValid():
             return base
-        if index.column() in self.COLUMN_TO_TAG_FIELD:
-            track = self._tracks[index.row()]
-            if track.abs_path not in self._trashed_paths:
-                return base | Qt.ItemFlag.ItemIsEditable
+        track = self._tracks[index.row()]
+        if track.abs_path not in self._trashed_paths:
+            base |= Qt.ItemFlag.ItemIsDragEnabled
+            if index.column() in self.COLUMN_TO_TAG_FIELD:
+                base |= Qt.ItemFlag.ItemIsEditable
         return base
 
     def setData(self, index: QModelIndex, value, role=Qt.ItemDataRole.EditRole) -> bool:
@@ -2676,14 +2708,50 @@ class UndoMetadataWorker(QThread):
 
 
 class CrateTreeWidget(QTreeWidget):
-    """Flat multi-column list supporting clean between-row drag-and-drop reordering."""
+    """Flat multi-column list supporting internal reorder and drag-drop from the main table."""
 
     reordered = pyqtSignal()
+    tracks_dropped = pyqtSignal(list, int)  # (abs_paths, insert_row; -1 = append)
 
     def minimumSizeHint(self) -> QSize:
         return QSize(80, 44)
 
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if event.mimeData().hasFormat(RIFFLE_TRACKS_MIME):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasFormat(RIFFLE_TRACKS_MIME):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            return
+        super().dragMoveEvent(event)
+
     def dropEvent(self, event):
+        if event.mimeData().hasFormat(RIFFLE_TRACKS_MIME):
+            try:
+                raw = bytes(event.mimeData().data(RIFFLE_TRACKS_MIME)).decode("utf-8")
+                abs_paths = json.loads(raw)
+                if not isinstance(abs_paths, list):
+                    abs_paths = []
+            except Exception:
+                abs_paths = []
+            if abs_paths:
+                target_item = self.itemAt(event.position().toPoint())
+                insert_row = (
+                    self.indexOfTopLevelItem(target_item)
+                    if target_item is not None
+                    else -1
+                )
+                event.setDropAction(Qt.DropAction.CopyAction)
+                event.accept()
+                self.tracks_dropped.emit(abs_paths, insert_row)
+                return
+            event.ignore()
+            return
         super().dropEvent(event)
         self.reordered.emit()
 
@@ -2691,8 +2759,8 @@ class CrateTreeWidget(QTreeWidget):
 class CratePanel(QFrame):
     """Multi-column persistent staging list across searches & playlist loader."""
 
-    COLUMNS = ["#", "Title", "Artist", "Duration", "Album", "Language", "Format"]
-    DEFAULT_HIDDEN_COLS = {4, 5, 6}
+    COLUMNS = ["#", "Title", "Artist", "Duration", "Album", "Language", "Format", "Path"]
+    DEFAULT_HIDDEN_COLS = {4, 5, 6, 7}
 
     changed = pyqtSignal()
     columns_changed = pyqtSignal()
@@ -2824,6 +2892,7 @@ class CratePanel(QFrame):
             4: 110,  # Album
             5: 76,   # Language
             6: 56,   # Format
+            7: 180,  # Path
         }
         for col_idx, width in self.DEFAULT_WIDTHS.items():
             self.tree.setColumnWidth(col_idx, width)
@@ -2903,6 +2972,7 @@ class CratePanel(QFrame):
                 track.album,
                 track.language,
                 track.fmt,
+                track.abs_path,
             ]
         )
         item.setFlags(
@@ -2972,16 +3042,30 @@ class CratePanel(QFrame):
     def count(self) -> int:
         return self.tree.topLevelItemCount()
 
-    def add_tracks(self, new_tracks: list[Track], undo_label: str = "") -> tuple[int, int]:
-        """Adds tracks to The Crate (duplicates are allowed)."""
+    def add_tracks(
+        self,
+        new_tracks: list[Track],
+        undo_label: str = "",
+        insert_at: int = -1,
+    ) -> tuple[int, int]:
+        """Adds tracks to The Crate (duplicates are allowed; optional insert_at row)."""
         if not new_tracks:
             return 0, 0
         before = self.tracks()
         base_num = self.tree.topLevelItemCount()
         added = 0
+        use_insert = 0 <= insert_at < base_num
+        pos = insert_at
         for track in new_tracks:
             added += 1
-            self.tree.addTopLevelItem(self._make_item(base_num + added, track))
+            item = self._make_item(base_num + added, track)
+            if use_insert:
+                self.tree.insertTopLevelItem(pos, item)
+                pos += 1
+            else:
+                self.tree.addTopLevelItem(item)
+        if use_insert:
+            self._renumber_rows()
         if added:
             lbl = undo_label or f"Add {added} song(s) to Crate"
             self._emit_mutation(lbl, before)
@@ -3026,6 +3110,7 @@ class CratePanel(QFrame):
             else:
                 rel = resolved_dst.name
             new_trk = dataclasses.replace(trk, abs_path=str(resolved_dst), rel_path=rel)
+            item.setText(7, str(resolved_dst))
             item.setData(0, Qt.ItemDataRole.UserRole, new_trk)
             changed_any = True
         if changed_any:
@@ -3050,6 +3135,7 @@ class CratePanel(QFrame):
             item.setText(4, replacement.album)
             item.setText(5, replacement.language)
             item.setText(6, replacement.fmt)
+            item.setText(7, replacement.abs_path)
             item.setData(0, Qt.ItemDataRole.UserRole, replacement)
             tip = (
                 f"{replacement.artist} — {replacement.title}\n"
@@ -3466,11 +3552,13 @@ class ClickableCoverLabel(QFrame):
 class ArtworkThumb(ClickableCoverLabel):
     """Small always-visible cover thumbnail; click toggles the Cover Artwork panel."""
 
-    SIZE = 84
+    SIZE = 96
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self._pad = 3
+        self._pad = 1
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setStyleSheet("")
         self.setMinimumSize(self.SIZE, self.SIZE)
         self.setFixedSize(self.SIZE, self.SIZE)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -3673,6 +3761,76 @@ class ArtworkPanel(QFrame):
         event.ignore()
 
 
+class TrackTableView(QTableView):
+    """Main track table supporting external file drops and dragging rows to The Crate."""
+
+    files_dropped = pyqtSignal(list)  # list[Path]
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.CopyAction)
+        self._selected_paths_provider: Optional[Callable[[], list[str]]] = None
+
+    def set_selected_paths_provider(self, provider: Callable[[], list[str]]):
+        self._selected_paths_provider = provider
+
+    def startDrag(self, supportedActions):
+        if self._selected_paths_provider is None:
+            return
+        abs_paths = self._selected_paths_provider()
+        if not abs_paths:
+            return
+        mime = QMimeData()
+        mime.setData(RIFFLE_TRACKS_MIME, json.dumps(abs_paths).encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.DropAction.CopyAction)
+
+    @staticmethod
+    def _extract_droppable_paths(mime_data) -> list[Path]:
+        if mime_data is None or not mime_data.hasUrls():
+            return []
+        valid: list[Path] = []
+        for url in mime_data.urls():
+            if not url.isLocalFile():
+                continue
+            p = Path(url.toLocalFile())
+            try:
+                if p.is_dir():
+                    valid.append(p)
+                elif p.is_file() and (
+                    p.suffix.lower() in SUPPORTED_EXTENSIONS
+                    or p.suffix.lower() in {".m3u", ".m3u8"}
+                ):
+                    valid.append(p)
+            except OSError:
+                continue
+        return valid
+
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if self._extract_droppable_paths(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event):
+        if self._extract_droppable_paths(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent):
+        paths = self._extract_droppable_paths(event.mimeData())
+        if paths:
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths)
+            return
+        event.ignore()
+
+
 class MainWindow(QMainWindow):
     DECADES = [
         ("≤50s", 1000, 1959),
@@ -3694,6 +3852,7 @@ class MainWindow(QMainWindow):
         self.settings = settings if settings is not None else init_app_settings()
         self.library_root = ""
         self.scan_worker: Optional[ScanWorker] = None
+        self.drop_worker: Optional[DropScanWorker] = None
         self.trash_worker: Optional[TrashWorker] = None
         self.meta_worker: Optional[MetadataWriteWorker] = None
         self._undo_meta_worker: Optional[UndoMetadataWorker] = None
@@ -3702,6 +3861,7 @@ class MainWindow(QMainWindow):
         self._pending_undo_action: Optional[UndoAction] = None
         self._loaded_crate_playlist_path: Optional[Path] = None
         self._open_spotify_after_scan: bool = False
+        self._last_active_list: str = "table"  # "table" or "crate"
         self._decade_buttons: list[tuple[QPushButton, int, int]] = []
         self._more_filter_widgets: list[QWidget] = []
         self._dir_completer_initialized = False
@@ -3743,10 +3903,11 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(10, 8, 10, 8)
         main_layout.setSpacing(6)
 
-        # --- Top Bar: Editable Library Folder, Manual Scan & Progress Bar ---
+        # --- Top Bar: Choose Folder, Editable Library Path, Manual Scan & Progress Bar ---
         top_row = QHBoxLayout()
-        top_row.addWidget(QLabel("Library Folder:"))
         self.folder_edit = QLineEdit()
+        self.folder_edit.setMinimumWidth(220)
+        self.folder_edit.setMaximumWidth(350)
         self.folder_edit.setClearButtonEnabled(True)
         self.folder_edit.setPlaceholderText(
             "Type, paste, or choose a music folder (e.g. ~/Music/Library), then click Scan..."
@@ -3765,10 +3926,12 @@ class MainWindow(QMainWindow):
 
         self.scan_btn = QPushButton("Scan")
         self.scan_btn.setIcon(ui_icon("view-refresh", QStyle.StandardPixmap.SP_BrowserReload))
+        self.scan_btn.setMaximumWidth(72)
         self.scan_btn.clicked.connect(self.start_scan)
 
         self.clear_scan_btn = QPushButton("Clear")
         self.clear_scan_btn.setIcon(ui_icon("edit-clear", QStyle.StandardPixmap.SP_DialogResetButton))
+        self.clear_scan_btn.setMaximumWidth(72)
         self.clear_scan_btn.setToolTip("Clear the scanned track list (keeps The Crate intact)")
         self.clear_scan_btn.clicked.connect(self.clear_scan)
 
@@ -3785,13 +3948,14 @@ class MainWindow(QMainWindow):
         self.redo_btn.clicked.connect(self.redo_last_action)
 
         self.scan_progress = QProgressBar()
-        self.scan_progress.setFixedWidth(160)
+        self.scan_progress.setFixedWidth(72)
         self.scan_progress.setVisible(False)
 
         self.cancel_scan_btn = QPushButton("Cancel")
         self.cancel_scan_btn.setIcon(
             ui_icon("process-stop", QStyle.StandardPixmap.SP_DialogCancelButton)
         )
+        self.cancel_scan_btn.setMaximumWidth(72)
         self.cancel_scan_btn.setVisible(False)
         self.cancel_scan_btn.clicked.connect(self.cancel_scan)
 
@@ -3813,24 +3977,59 @@ class MainWindow(QMainWindow):
         self.toggle_crate_btn.setToolTip("Show or hide The Crate staging panel")
         self.toggle_crate_btn.toggled.connect(self._on_toggle_crate)
 
-        top_row.addWidget(self.folder_edit, 1)
-        top_row.addWidget(self.scan_progress)
+        # --- Built-in Audio Preview Transport (Always Visible in Top Bar) ---
+        saved_vol = self.settings.value("player_volume", 80, type=int)
+        self.player_bar = PreviewPlayerBar(initial_volume=saved_vol, parent=self)
+        self.player_bar.play_requested.connect(self._play_selected_from_active_list)
+        self.player_bar.prev_requested.connect(lambda: self._step_preview_track(-1))
+        self.player_bar.next_requested.connect(lambda: self._step_preview_track(1))
+        self.player_bar.volume_changed.connect(
+            lambda v: self.settings.setValue("player_volume", v)
+        )
+        self._transport_slot = QWidget()
+        self._transport_slot.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        ts_layout = QHBoxLayout(self._transport_slot)
+        ts_layout.setContentsMargins(4, 0, 4, 0)
+        ts_layout.setSpacing(0)
+        ts_layout.addWidget(self.player_bar, 1)
+
+        def _vsep() -> QFrame:
+            line = QFrame()
+            line.setFrameShape(QFrame.Shape.VLine)
+            line.setFrameShadow(QFrame.Shadow.Sunken)
+            line.setFixedHeight(20)
+            return line
+
+        self._transport_sep_left = _vsep()
+        self._transport_sep_right = _vsep()
+
         top_row.addWidget(browse_btn)
+        top_row.addWidget(self.folder_edit, 1)
         top_row.addWidget(self.scan_btn)
-        top_row.addWidget(self.clear_scan_btn)
         top_row.addWidget(self.cancel_scan_btn)
+        top_row.addWidget(self.clear_scan_btn)
+        top_row.addWidget(self.scan_progress)
+        top_row.addSpacing(4)
+        top_row.addWidget(self._transport_sep_left)
+        top_row.addWidget(self._transport_slot, 2)
+        top_row.addWidget(self._transport_sep_right)
+        top_row.addSpacing(4)
         top_row.addWidget(self.undo_btn)
         top_row.addWidget(self.redo_btn)
+        top_row.addSpacing(4)
+        top_row.addWidget(_vsep())
+        top_row.addSpacing(4)
         top_row.addWidget(self.toggle_artwork_btn)
         top_row.addWidget(self.toggle_crate_btn)
         main_layout.addLayout(top_row)
 
         # --- Symmetrical 4-Column Filter Grid ---
-        filter_box = QGroupBox("Search && Filter")
+        filter_box = QFrame()
+        filter_box.setFrameShape(QFrame.Shape.StyledPanel)
         f_grid = QGridLayout(filter_box)
-        f_grid.setContentsMargins(10, 8, 10, 8)
+        f_grid.setContentsMargins(10, 6, 6, 6)
         f_grid.setHorizontalSpacing(8)
-        f_grid.setVerticalSpacing(6)
+        f_grid.setVerticalSpacing(5)
         for field_col in (1, 3, 5, 7):
             f_grid.setColumnStretch(field_col, 1)
 
@@ -3854,7 +4053,7 @@ class MainWindow(QMainWindow):
         f_grid.addWidget(_rlabel("Genre:"), 0, 6)
         f_grid.addWidget(self.genre_combo, 0, 7)
 
-        # Always-visible mini cover thumbnail (right edge, rows 0-2); click = toggle Artwork panel
+        # Always-visible mini cover thumbnail (right edge inside filter box); click toggles Artwork panel
         self.artwork_thumb = ArtworkThumb()
         self.artwork_thumb.clicked.connect(self.toggle_artwork_btn.toggle)
         f_grid.addWidget(
@@ -3863,7 +4062,7 @@ class MainWindow(QMainWindow):
             8,
             3,
             1,
-            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight,
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
         )
         f_grid.setColumnStretch(8, 0)
 
@@ -4073,8 +4272,12 @@ class MainWindow(QMainWindow):
         self.proxy = TrackFilterProxyModel()
         self.proxy.setSourceModel(self.model)
 
-        self.table = QTableView()
+        self.table = TrackTableView()
         self.table.setMinimumSize(260, 90)
+        self.table.files_dropped.connect(self.on_files_dropped_to_table)
+        self.table.set_selected_paths_provider(
+            lambda: [t.abs_path for t in self.selected_tracks()]
+        )
         self.table.setModel(self.proxy)
         self.table.setSortingEnabled(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -4087,6 +4290,9 @@ class MainWindow(QMainWindow):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_context_menu)
         self.table.doubleClicked.connect(self.preview_proxy_index)
+        self.table.selectionModel().selectionChanged.connect(
+            lambda *_: self._mark_active_list("table")
+        )
         self.table.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
         self.table.selectionModel().currentChanged.connect(
             lambda *_: self._schedule_artwork_refresh()
@@ -4094,6 +4300,7 @@ class MainWindow(QMainWindow):
 
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setSectionsMovable(True)
         header.setStretchLastSection(True)
         header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         header.customContextMenuRequested.connect(self._show_header_menu)
@@ -4139,7 +4346,10 @@ class MainWindow(QMainWindow):
         crate_hdr.sectionMoved.connect(lambda *_: self._schedule_ui_state_save())
         self.crate_panel.columns_changed.connect(self._schedule_ui_state_save)
         self.crate_panel.changed.connect(self._on_crate_changed)
-        self.crate_panel.play_requested.connect(self._play_track_in_preview)
+        self.crate_panel.play_requested.connect(self._play_crate_track_in_preview)
+        self.crate_panel.tree.itemSelectionChanged.connect(
+            lambda: self._mark_active_list("crate")
+        )
         self.crate_panel.copy_requested.connect(
             lambda: self._open_transfer_for_tracks("copy", self.crate_panel.tracks())
         )
@@ -4167,6 +4377,7 @@ class MainWindow(QMainWindow):
         self.crate_panel.load_playlist_requested.connect(self.load_playlist_into_crate)
         self.crate_panel.import_spotify_requested.connect(self.import_spotify_into_crate)
         self.crate_panel.crate_mutated.connect(self._on_crate_mutated)
+        self.crate_panel.tree.tracks_dropped.connect(self._on_tracks_dropped_to_crate)
 
         self.right_sidebar = QSplitter(Qt.Orientation.Vertical)
         self.right_sidebar.setChildrenCollapsible(False)
@@ -4179,34 +4390,10 @@ class MainWindow(QMainWindow):
         self.right_sidebar.setSizes([self._last_artwork_height, self._last_crate_height])
         self.right_sidebar.splitterMoved.connect(self._on_right_splitter_moved)
 
-        self.splitter.setChildrenCollapsible(False)
-        self.splitter.addWidget(self.table)
-        self.splitter.addWidget(self.right_sidebar)
-        self.splitter.setCollapsible(0, False)
-        self.splitter.setCollapsible(1, False)
-        self.splitter.setStretchFactor(0, 3)
-        self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([max(400, 1350 - self._last_sidebar_width), self._last_sidebar_width])
-        self.splitter.splitterMoved.connect(self._on_main_splitter_moved)
-
-        main_layout.addWidget(self.splitter, 1)
-
-        # --- Built-in Bottom Audio Preview Bar ---
-        saved_vol = self.settings.value("player_volume", 80, type=int)
-        self.player_bar = PreviewPlayerBar(initial_volume=saved_vol, parent=self)
-        self.player_bar.setVisible(False)
-        self.player_bar.prev_requested.connect(lambda: self._step_preview_track(-1))
-        self.player_bar.next_requested.connect(lambda: self._step_preview_track(1))
-        self.player_bar.volume_changed.connect(
-            lambda v: self.settings.setValue("player_volume", v)
-        )
-        main_layout.addWidget(self.player_bar)
-
-        # --- Bottom Action Bar (Strictly for Selected Table Rows) ---
+        # --- Bottom Action Bar (Attached beneath Main Table so Right Sidebar aligns flush) ---
         bottom_row = QHBoxLayout()
+        bottom_row.setContentsMargins(0, 0, 0, 0)
         bottom_row.setSpacing(6)
-        self.stats_label = ElidedLabel("No folder scanned yet.")
-        bottom_row.addWidget(self.stats_label, 1)
 
         select_all_btn = QPushButton("Select All")
         select_all_btn.clicked.connect(self.table.selectAll)
@@ -4225,50 +4412,80 @@ class MainWindow(QMainWindow):
         self.move_files_btn.setToolTip("Move selected songs (SHA-256 verified)")
         self.move_files_btn.clicked.connect(lambda: self.open_transfer_dialog("move"))
 
-        self.trash_files_btn = QPushButton("Delete...")
-        self.trash_files_btn.setIcon(ui_icon("user-trash", QStyle.StandardPixmap.SP_TrashIcon))
-        self.trash_files_btn.setToolTip("Move selected songs to system Trash (Del)")
-        self.trash_files_btn.clicked.connect(self.trash_selected_tracks)
-
-        self.create_pl_btn = QPushButton("New Playlist...")
-        self.create_pl_btn.setIcon(
+        self.playlist_menu_btn = QPushButton("Playlist")
+        self.playlist_menu_btn.setIcon(
             ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton)
         )
-        self.create_pl_btn.setToolTip("Create a new .m3u / .m3u8 playlist from selected songs")
-        self.create_pl_btn.clicked.connect(lambda: self.open_playlist_dialog("create"))
-
-        self.update_pl_btn = QPushButton("Update Playlist...")
-        self.update_pl_btn.setToolTip("Append selected songs to an existing .m3u / .m3u8 playlist")
-        self.update_pl_btn.clicked.connect(lambda: self.open_playlist_dialog("update"))
-
-        self.edit_pl_paths_btn = QPushButton("Edit Paths...")
-        self.edit_pl_paths_btn.setToolTip(
-            "Rewrite base path prefixes, slashes, or line endings in an existing .m3u / .m3u8 file"
+        self.playlist_menu_btn.setToolTip(
+            "Create a new playlist, update an existing playlist, or edit playlist paths"
         )
-        self.edit_pl_paths_btn.clicked.connect(self.open_playlist_path_editor)
+        pl_menu = QMenu(self.playlist_menu_btn)
+
+        self.create_pl_act = QAction("New Playlist...", pl_menu)
+        self.create_pl_act.setIcon(
+            ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton)
+        )
+        self.create_pl_act.triggered.connect(lambda: self.open_playlist_dialog("create"))
+
+        self.update_pl_act = QAction("Update Playlist...", pl_menu)
+        self.update_pl_act.setIcon(
+            ui_icon("view-refresh", QStyle.StandardPixmap.SP_BrowserReload)
+        )
+        self.update_pl_act.triggered.connect(lambda: self.open_playlist_dialog("update"))
+
+        self.edit_pl_paths_act = QAction("Edit Playlist Path...", pl_menu)
+        self.edit_pl_paths_act.setIcon(
+            ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        )
+        self.edit_pl_paths_act.triggered.connect(self.open_playlist_path_editor)
+
+        pl_menu.addAction(self.create_pl_act)
+        pl_menu.addAction(self.update_pl_act)
+        pl_menu.addSeparator()
+        pl_menu.addAction(self.edit_pl_paths_act)
+        self.playlist_menu_btn.setMenu(pl_menu)
 
         bottom_row.addWidget(select_all_btn)
         bottom_row.addWidget(self.add_crate_btn)
         bottom_row.addWidget(self.copy_files_btn)
         bottom_row.addWidget(self.move_files_btn)
-        bottom_row.addWidget(self.trash_files_btn)
-        bottom_row.addWidget(self.create_pl_btn)
-        bottom_row.addWidget(self.update_pl_btn)
-        bottom_row.addWidget(self.edit_pl_paths_btn)
-        main_layout.addLayout(bottom_row)
+        bottom_row.addWidget(self.playlist_menu_btn)
+        bottom_row.addStretch(1)
 
-        # Pre-initialize status bar with Ignored horizontal policy so it never pops in mid-session
+        left_pane = QWidget()
+        left_layout = QVBoxLayout(left_pane)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(6)
+        left_layout.addWidget(self.table, 1)
+        left_layout.addLayout(bottom_row)
+
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(left_pane)
+        self.splitter.addWidget(self.right_sidebar)
+        self.splitter.setCollapsible(0, False)
+        self.splitter.setCollapsible(1, False)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([max(400, 1350 - self._last_sidebar_width), self._last_sidebar_width])
+        self.splitter.splitterMoved.connect(self._on_main_splitter_moved)
+
+        main_layout.addWidget(self.splitter, 1)
+
+        # Bottom status strip: stats on the left, now-playing track info on the right
         sb = self.statusBar()
         sb.setSizeGripEnabled(True)
         sb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         sb.setMinimumWidth(80)
+        self.stats_label = ElidedLabel("No folder scanned yet.")
+        sb.addWidget(self.stats_label, 1)
+        sb.addPermanentWidget(self.player_bar.track_label, 1)
 
         # --- Keyboard Shortcuts ---
         copy_shortcut = QShortcut(QKeySequence.StandardKey.Copy, self.table)
         copy_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         copy_shortcut.activated.connect(self.copy_current_cell)
 
-        del_table_shortcut = QShortcut(QKeySequence.StandardKey.Delete, self.table)
+        del_table_shortcut = QShortcut(QKeySequence("Ctrl+Del"), self.table)
         del_table_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         del_table_shortcut.activated.connect(self.trash_selected_tracks)
 
@@ -4433,6 +4650,7 @@ class MainWindow(QMainWindow):
         hdr_state = self.settings.value("table_header_state_v2")
         if isinstance(hdr_state, QByteArray) and not hdr_state.isEmpty():
             self.table.horizontalHeader().restoreState(hdr_state)
+        self.table.horizontalHeader().setSectionsMovable(True)
 
         saved_t_widths = self._decode_width_map(
             self.settings.value("table_col_widths_v2", "", type=str)
@@ -4485,6 +4703,9 @@ class MainWindow(QMainWindow):
             } - {1}
             for c in range(len(CratePanel.COLUMNS)):
                 self.crate_panel.tree.setColumnHidden(c, c in c_hidden_set)
+            if not self.settings.value("crate_path_col_init_v1", False, type=bool):
+                self.crate_panel.tree.setColumnHidden(7, True)
+                self.settings.setValue("crate_path_col_init_v1", True)
 
         for c in range(len(CratePanel.COLUMNS)):
             if not self.crate_panel.tree.isColumnHidden(c) and c in self._crate_col_widths:
@@ -4515,15 +4736,20 @@ class MainWindow(QMainWindow):
         else:
             self.show()
 
+    def _sync_track_label_alignment(self):
+        return
+
     def _post_show_layout_sync(self):
         if not self.isMaximized() and QApplication.platformName() != "offscreen":
             clamped = self._clamp_size_to_screen(self.size())
             if clamped != self.size():
                 self.resize(clamped)
         self._apply_saved_sidebar_sizes()
+        self._sync_track_label_alignment()
 
     def resizeEvent(self, event: QResizeEvent):
         super().resizeEvent(event)
+        self._sync_track_label_alignment()
         if self._restoring_ui:
             return
         is_max = bool(self.windowState() & Qt.WindowState.WindowMaximized) or self.isMaximized()
@@ -4590,6 +4816,9 @@ class MainWindow(QMainWindow):
         if self.scan_worker and self.scan_worker.isRunning():
             self.scan_worker.cancel()
             self.scan_worker.wait(4000)
+        if self.drop_worker and self.drop_worker.isRunning():
+            self.drop_worker.cancel()
+            self.drop_worker.wait(4000)
         if self.trash_worker and self.trash_worker.isRunning():
             self.trash_worker.cancel()
             self.trash_worker.wait(4000)
@@ -4672,8 +4901,9 @@ class MainWindow(QMainWindow):
         self.folder_edit.setText(resolved_str)
         self.settings.setValue("last_folder", resolved_str)
 
-        self.scan_btn.setEnabled(False)
+        self.scan_btn.setVisible(False)
         self.cancel_scan_btn.setVisible(True)
+        self.clear_scan_btn.setVisible(False)
         self.scan_progress.setRange(0, 0)
         self.scan_progress.setVisible(True)
         self.stats_label.setText("Counting audio files...")
@@ -4694,6 +4924,9 @@ class MainWindow(QMainWindow):
         if self.scan_worker and self.scan_worker.isRunning():
             self.scan_worker.cancel()
             self.stats_label.setText("Cancelling scan...")
+        if self.drop_worker and self.drop_worker.isRunning():
+            self.drop_worker.cancel()
+            self.stats_label.setText("Cancelling drop scan...")
 
     @staticmethod
     def _populate_tag_combo(combo: QComboBox, values: list[str], include_untagged: bool = True):
@@ -4724,9 +4957,10 @@ class MainWindow(QMainWindow):
         self._populate_tag_combo(self.language_combo, languages, include_untagged=True)
 
     def on_scan_finished(self, tracks: list[Track]):
-        self.scan_btn.setEnabled(True)
         self.cancel_scan_btn.setVisible(False)
         self.scan_progress.setVisible(False)
+        self.scan_btn.setVisible(True)
+        self.clear_scan_btn.setVisible(True)
         self.model.set_tracks(tracks)
         self._refresh_filter_combos_from_model()
         self.apply_filters()
@@ -4738,10 +4972,95 @@ class MainWindow(QMainWindow):
 
     def on_scan_error(self, message: str):
         self._open_spotify_after_scan = False
-        self.scan_btn.setEnabled(True)
         self.cancel_scan_btn.setVisible(False)
         self.scan_progress.setVisible(False)
+        self.scan_btn.setVisible(True)
+        self.clear_scan_btn.setVisible(True)
         QMessageBox.critical(self, "Scan Error", message)
+
+    def on_files_dropped_to_table(self, paths: list[Path]):
+        if (self.scan_worker and self.scan_worker.isRunning()) or (
+            self.drop_worker and self.drop_worker.isRunning()
+        ):
+            QMessageBox.information(
+                self, "Scan in Progress", "Wait for the current scan to finish before dropping files."
+            )
+            return
+
+        lib_root = Path(self.library_root) if self.library_root else None
+        pl_paths = [p for p in paths if p.is_file() and p.suffix.lower() in {".m3u", ".m3u8"}]
+        media_paths = [p for p in paths if p not in pl_paths]
+
+        pl_tracks: list[Track] = []
+        for pl_p in pl_paths:
+            try:
+                loaded, _, _ = load_playlist_tracks_standalone(
+                    pl_p, library_tracks=self.model.active_tracks(), library_root=lib_root
+                )
+                # Only append real on-disk audio files into the main table
+                pl_tracks.extend(t for t in loaded if Path(t.abs_path).is_file())
+            except Exception as exc:
+                self.statusBar().showMessage(f"Could not read {pl_p.name}: {exc}", 4000)
+
+        if not media_paths:
+            if pl_tracks:
+                self._finish_drop_append(pl_tracks)
+            return
+
+        self._pending_drop_pl_tracks = pl_tracks
+        self.scan_btn.setVisible(False)
+        self.clear_scan_btn.setVisible(False)
+        self.cancel_scan_btn.setVisible(True)
+        self.scan_progress.setVisible(True)
+        self.scan_progress.setRange(0, 0)
+        self.stats_label.setText("Reading dropped files...")
+
+        self.drop_worker = DropScanWorker(media_paths, library_root=lib_root)
+        self.drop_worker.progress.connect(self._on_scan_progress)
+        self.drop_worker.finished_scan.connect(self._on_drop_scan_finished)
+        self.drop_worker.error.connect(self._on_drop_scan_error)
+        self.drop_worker.start()
+
+    def _finish_drop_append(self, tracks: list[Track]):
+        before = list(self.model.all_tracks())
+        added, skipped = self.model.append_tracks(tracks)
+        if added > 0:
+            self._record_undo(
+                MainListSnapshotAction(
+                    label=f"Drop {added} track(s) into main list",
+                    before=before,
+                    after=list(self.model.all_tracks()),
+                )
+            )
+            self.activateWindow()
+            self.table.setFocus()
+        self._refresh_filter_combos_from_model()
+        self.apply_filters()
+        self._refresh_artwork_panel()
+        if added == 0 and skipped == 0:
+            self.statusBar().showMessage("No supported audio files found in dropped items.", 3500)
+        else:
+            msg = f"Added {added} dropped track(s)"
+            if skipped:
+                msg += f" ({skipped} already in list)"
+            self.statusBar().showMessage(msg, 4000)
+
+    def _on_drop_scan_finished(self, tracks: list[Track]):
+        self.cancel_scan_btn.setVisible(False)
+        self.scan_progress.setVisible(False)
+        self.scan_btn.setVisible(True)
+        self.clear_scan_btn.setVisible(True)
+        extra = getattr(self, "_pending_drop_pl_tracks", [])
+        self._pending_drop_pl_tracks = []
+        self._finish_drop_append(extra + tracks)
+
+    def _on_drop_scan_error(self, message: str):
+        self.cancel_scan_btn.setVisible(False)
+        self.scan_progress.setVisible(False)
+        self.scan_btn.setVisible(True)
+        self.clear_scan_btn.setVisible(True)
+        self._pending_drop_pl_tracks = []
+        QMessageBox.critical(self, "Drop Scan Error", message)
 
     # --- Filtering & Decade Controls ---
 
@@ -4951,6 +5270,7 @@ class MainWindow(QMainWindow):
             )
             return
         self.player_bar.play_track(track)
+        QTimer.singleShot(0, self._sync_track_label_alignment)
 
     def _on_space_pressed(self):
         cur_track = self.current_or_first_selected_track()
@@ -4962,18 +5282,68 @@ class MainWindow(QMainWindow):
         elif cur_track is not None:
             self._play_track_in_preview(cur_track)
 
+    def _mark_active_list(self, which: str):
+        self._last_active_list = which
+
+    def _play_crate_track_in_preview(self, track: Track):
+        self._last_active_list = "crate"
+        self._play_track_in_preview(track)
+
+    def _selected_crate_track(self) -> Optional[Track]:
+        sel = self.crate_panel.tree.selectedItems()
+        item = sel[0] if sel else self.crate_panel.tree.currentItem()
+        if item is None:
+            return None
+        trk = item.data(0, Qt.ItemDataRole.UserRole)
+        return trk if isinstance(trk, Track) else None
+
+    def _play_selected_from_active_list(self):
+        if self._last_active_list == "crate":
+            trk = self._selected_crate_track()
+            if trk is not None:
+                self._play_crate_track_in_preview(trk)
+            return
+        sel = self.selected_tracks()
+        if sel:
+            self._play_track_in_preview(sel[0])
+
     def _step_preview_track(self, delta: int):
+        cur_playing = self.player_bar.current_track
+        if cur_playing is None:
+            return
+
+        if self._last_active_list == "crate":
+            crate_tracks = self.crate_panel.tracks()
+            n = len(crate_tracks)
+            if n == 0:
+                return
+            start_row = 0
+            for idx, trk in enumerate(crate_tracks):
+                if trk.abs_path == cur_playing.abs_path:
+                    start_row = (idx + delta) % n
+                    break
+            step = 1 if delta >= 0 else -1
+            for offset in range(n):
+                cand_row = (start_row + offset * step) % n
+                cand_trk = crate_tracks[cand_row]
+                if not self.model.is_trashed(cand_trk.abs_path):
+                    item = self.crate_panel.tree.topLevelItem(cand_row)
+                    if item is not None:
+                        self.crate_panel.tree.setCurrentItem(item)
+                        self.crate_panel.tree.scrollToItem(item)
+                    self._play_crate_track_in_preview(cand_trk)
+                    return
+            return
+
         row_count = self.proxy.rowCount()
         if row_count == 0:
             return
-        cur_playing = self.player_bar.current_track
         start_row = 0
-        if cur_playing is not None:
-            for r in range(row_count):
-                trk = self._track_from_proxy_index(self.proxy.index(r, 0))
-                if trk and trk.abs_path == cur_playing.abs_path:
-                    start_row = (r + delta) % row_count
-                    break
+        for r in range(row_count):
+            trk = self._track_from_proxy_index(self.proxy.index(r, 0))
+            if trk and trk.abs_path == cur_playing.abs_path:
+                start_row = (r + delta) % row_count
+                break
 
         step = 1 if delta >= 0 else -1
         for offset in range(row_count):
@@ -5173,7 +5543,7 @@ class MainWindow(QMainWindow):
         move_files_act.triggered.connect(lambda: self.open_transfer_dialog("move"))
         menu.addAction(move_files_act)
 
-        trash_files_act = QAction("Move Selected to Trash...\tDel", self)
+        trash_files_act = QAction("Move Selected to Trash...\tCtrl+Del", self)
         trash_files_act.setIcon(ui_icon("user-trash", QStyle.StandardPixmap.SP_TrashIcon))
         trash_files_act.triggered.connect(self.trash_selected_tracks)
         menu.addAction(trash_files_act)
@@ -5566,6 +5936,19 @@ class MainWindow(QMainWindow):
             self._set_loaded_crate_playlist(None)
         self.toggle_crate_btn.setText(f"Crate ({n})")
 
+    def _on_tracks_dropped_to_crate(self, abs_paths: list, insert_at: int):
+        if not abs_paths:
+            return
+        by_path = {t.abs_path: t for t in self.model.active_tracks()}
+        tracks = [by_path[p] for p in abs_paths if p in by_path]
+        if not tracks:
+            return
+        added, _ = self.crate_panel.add_tracks(tracks, insert_at=insert_at)
+        if added:
+            if not self.toggle_crate_btn.isChecked():
+                self.toggle_crate_btn.setChecked(True)
+            self.statusBar().showMessage(f"Added {added} song(s) to The Crate.", 3000)
+
     def add_selected_to_crate(self):
         tracks = self.selected_tracks()
         if not tracks:
@@ -5582,7 +5965,16 @@ class MainWindow(QMainWindow):
     def clear_scan(self):
         if self.scan_worker and self.scan_worker.isRunning():
             self.cancel_scan()
+        before = list(self.model.all_tracks())
         self.model.set_tracks([])
+        if before:
+            self._record_undo(
+                MainListSnapshotAction(
+                    label=f"Clear main list ({len(before)} songs)",
+                    before=before,
+                    after=[],
+                )
+            )
         self.language_combo.blockSignals(True)
         self.genre_combo.blockSignals(True)
         self.format_combo.blockSignals(True)
@@ -5623,14 +6015,20 @@ class MainWindow(QMainWindow):
 
     def _on_undo_shortcut(self):
         fw = QApplication.focusWidget()
-        if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+        if isinstance(fw, QLineEdit) and fw.isUndoAvailable():
+            fw.undo()
+            return
+        if isinstance(fw, QPlainTextEdit) and fw.document().isUndoAvailable():
             fw.undo()
             return
         self.undo_last_action()
 
     def _on_redo_shortcut(self):
         fw = QApplication.focusWidget()
-        if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+        if isinstance(fw, QLineEdit) and fw.isRedoAvailable():
+            fw.redo()
+            return
+        if isinstance(fw, QPlainTextEdit) and fw.document().isRedoAvailable():
             fw.redo()
             return
         self.redo_last_action()
@@ -5640,6 +6038,16 @@ class MainWindow(QMainWindow):
         if isinstance(action, CrateSnapshotAction):
             target = action.before if is_undo else action.after
             self.crate_panel.set_tracks_snapshot(target)
+            self.statusBar().showMessage(f"{verb}: {action.label}", 3500)
+            self._refresh_undo_buttons()
+            return
+
+        if isinstance(action, MainListSnapshotAction):
+            target = action.before if is_undo else action.after
+            self.model.set_tracks(list(target))
+            self._refresh_filter_combos_from_model()
+            self.apply_filters()
+            self._refresh_artwork_panel()
             self.statusBar().showMessage(f"{verb}: {action.label}", 3500)
             self._refresh_undo_buttons()
             return
@@ -5979,7 +6387,6 @@ class MainWindow(QMainWindow):
             return
 
         self._release_player_if_affected(tracks)
-        self.trash_files_btn.setEnabled(False)
 
         self._trash_prog = QProgressDialog(
             "Moving songs to Trash...", "Cancel", 0, len(tracks), self
@@ -6008,7 +6415,6 @@ class MainWindow(QMainWindow):
         errors: list,
         trashed_paths: list,
     ):
-        self.trash_files_btn.setEnabled(True)
         if hasattr(self, "_trash_prog") and self._trash_prog is not None:
             self._trash_prog.canceled.disconnect()
             self._trash_prog.close()

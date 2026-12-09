@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QSlider,
     QStyle,
     QToolButton,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -100,11 +101,13 @@ class PreviewPlayerBar(QFrame):
 
     prev_requested = pyqtSignal()
     next_requested = pyqtSignal()
+    play_requested = pyqtSignal()
     volume_changed = pyqtSignal(int)
 
     def __init__(self, initial_volume: int = 80, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.current_track: Optional[Track] = None
         self._is_scrubbing = False
         self._duration_ms = 0
@@ -115,8 +118,8 @@ class PreviewPlayerBar(QFrame):
         self.player: Optional[QMediaPlayer] = None
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 5, 8, 5)
-        layout.setSpacing(6)
+        layout.setContentsMargins(6, 2, 6, 2)
+        layout.setSpacing(4)
 
         self.prev_btn = QToolButton()
         self.prev_btn.setIcon(
@@ -143,32 +146,40 @@ class PreviewPlayerBar(QFrame):
         self.stop_btn.setIcon(
             _theme_icon("media-playback-stop", QStyle.StandardPixmap.SP_MediaStop)
         )
-        self.stop_btn.setToolTip("Stop & Hide Player")
+        self.stop_btn.setToolTip("Stop Playback")
         self.stop_btn.clicked.connect(self.stop_and_hide)
 
-        self.track_label = ElidedLabel("No track playing")
-        font = self.track_label.font()
-        font.setBold(True)
-        self.track_label.setFont(font)
+        self.track_label = ElidedLabel("")
+        self.track_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.track_label.setVisible(False)
 
         self.seek_slider = SeekSlider(Qt.Orientation.Horizontal)
         self.seek_slider.setRange(0, 0)
-        self.seek_slider.setMinimumWidth(180)
+        self.seek_slider.setMinimumWidth(90)
+        self.seek_slider.setFixedHeight(14)
+        self.seek_slider.setStyleSheet(
+            "QSlider::groove:horizontal { height: 4px; border-radius: 2px; background: rgba(128,128,128,0.35); }"
+            "QSlider::sub-page:horizontal { height: 4px; border-radius: 2px; background: palette(highlight); }"
+            "QSlider::handle:horizontal { width: 10px; height: 10px; margin: -3px 0; border-radius: 5px; background: palette(highlight); }"
+        )
         self.seek_slider.sliderPressed.connect(self._on_slider_pressed)
         self.seek_slider.sliderReleased.connect(self._on_slider_released)
         self.seek_slider.sliderMoved.connect(self._on_slider_moved)
         self.seek_slider.seek_requested.connect(self._seek_to)
 
         self.time_label = QLabel("0:00 / 0:00")
-        self.time_label.setMinimumWidth(88)
+        self.time_label.setMinimumWidth(68)
         self.time_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
 
-        self.auto_next_btn = QPushButton("Auto-Next")
+        self.auto_next_btn = QPushButton("Auto")
         self.auto_next_btn.setCheckable(True)
         self.auto_next_btn.setChecked(False)
-        self.auto_next_btn.setToolTip("Automatically advance to the next track when finished")
+        self.auto_next_btn.setMaximumWidth(48)
+        self.auto_next_btn.setToolTip("Auto-Next: automatically advance to the next track when finished")
 
         self.mute_btn = QToolButton()
         self.mute_btn.setIcon(
@@ -179,7 +190,7 @@ class PreviewPlayerBar(QFrame):
 
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
         self.vol_slider.setRange(0, 100)
-        self.vol_slider.setFixedWidth(85)
+        self.vol_slider.setFixedWidth(56)
         clamped_vol = max(0, min(100, initial_volume))
         self.vol_slider.setValue(clamped_vol)
         self.vol_slider.valueChanged.connect(self._on_volume_changed)
@@ -188,8 +199,7 @@ class PreviewPlayerBar(QFrame):
         layout.addWidget(self.play_btn)
         layout.addWidget(self.next_btn)
         layout.addWidget(self.stop_btn)
-        layout.addWidget(self.track_label, 2)
-        layout.addWidget(self.seek_slider, 3)
+        layout.addWidget(self.seek_slider, 1)
         layout.addWidget(self.time_label)
         layout.addWidget(self.auto_next_btn)
         layout.addWidget(self.mute_btn)
@@ -221,25 +231,23 @@ class PreviewPlayerBar(QFrame):
         if spec_str:
             label_text += f"  [{spec_str}]"
         self.track_label.set_full_text(label_text)
+        self.track_label.setVisible(True)
 
-        self.setVisible(True)
         self.player.stop()
         self.player.setSource(QUrl.fromLocalFile(track.abs_path))
         self.player.play()
 
     def toggle_play_pause(self):
         if self.current_track is None or self.player is None:
+            self.play_requested.emit()
             return
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
         else:
-            if not self.isVisible():
-                self.setVisible(True)
             self.player.play()
 
     def stop_and_hide(self):
         self.shutdown()
-        self.setVisible(False)
 
     def shutdown(self):
         """Stops playback and releases any open file handle cleanly."""
@@ -250,6 +258,8 @@ class PreviewPlayerBar(QFrame):
         self._duration_ms = 0
         self.seek_slider.setRange(0, 0)
         self.time_label.setText("0:00 / 0:00")
+        self.track_label.set_full_text("")
+        self.track_label.setVisible(False)
 
     def toggle_mute(self):
         self._muted = not self._muted

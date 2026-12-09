@@ -14,6 +14,13 @@ class CrateSnapshotAction:
 
 
 @dataclass
+class MainListSnapshotAction:
+    label: str
+    before: list[Track]
+    after: list[Track]
+
+
+@dataclass
 class TagEditAction:
     label: str
     before_tags: dict[str, dict[str, str]]  # abs_path -> {field_name: old_value}
@@ -47,6 +54,7 @@ class PlaylistFileAction:
 
 UndoAction = Union[
     CrateSnapshotAction,
+    MainListSnapshotAction,
     TagEditAction,
     ArtworkEditAction,
     PlaylistFileAction,

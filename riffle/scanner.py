@@ -548,3 +548,111 @@ class ScanWorker(QThread):
             self.finished_scan.emit(tracks)
         except Exception as exc:
             self.error.emit(str(exc))
+
+
+def collect_audio_files_from_paths(
+    paths: list[Path],
+    library_root: Optional[Path] = None,
+    cancel_check=None,
+) -> list[tuple[Path, Path]]:
+    """Collects (filepath, base_root) pairs from dropped audio files and folders."""
+    lib_resolved: Optional[Path] = None
+    if library_root is not None:
+        try:
+            if library_root.is_dir():
+                lib_resolved = library_root.resolve()
+        except OSError:
+            lib_resolved = None
+
+    app_dir = Path(__file__).resolve().parent.parent
+    seen: set[str] = set()
+    collected: list[tuple[Path, Path]] = []
+
+    def _pick_root(fp: Path, fallback_root: Path) -> Path:
+        if lib_resolved is not None:
+            try:
+                fp.relative_to(lib_resolved)
+                return lib_resolved
+            except ValueError:
+                pass
+        return fallback_root
+
+    for raw_p in paths:
+        if cancel_check and cancel_check():
+            break
+        try:
+            p = raw_p.expanduser().resolve()
+        except OSError:
+            continue
+
+        if p.is_file():
+            if p.suffix.lower() in SUPPORTED_EXTENSIONS:
+                key = str(p)
+                if key not in seen:
+                    seen.add(key)
+                    collected.append((p, _pick_root(p, p.parent)))
+        elif p.is_dir():
+            folder_base = p.parent if p.parent != p else p
+            for root, dirs, files in os.walk(p):
+                if cancel_check and cancel_check():
+                    break
+                root_path = Path(root)
+                dirs[:] = sorted(
+                    d
+                    for d in dirs
+                    if not d.startswith(".") and (root_path / d).resolve() != app_dir
+                )
+                for filename in sorted(files):
+                    if filename.startswith("."):
+                        continue
+                    ext = os.path.splitext(filename)[1].lower()
+                    if ext in SUPPORTED_EXTENSIONS:
+                        fp = (root_path / filename).resolve()
+                        key = str(fp)
+                        if key not in seen:
+                            seen.add(key)
+                            collected.append((fp, _pick_root(fp, folder_base)))
+
+    return collected
+
+
+class DropScanWorker(QThread):
+    """Background worker that reads metadata for dropped audio files and folders."""
+
+    progress = pyqtSignal(int, int, str)  # current, total, filename
+    finished_scan = pyqtSignal(list)      # list[Track]
+    error = pyqtSignal(str)
+
+    def __init__(self, paths: list[Path], library_root: Optional[Path] = None):
+        super().__init__()
+        self.paths = list(paths)
+        self.library_root = library_root
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        tracks: list[Track] = []
+        try:
+            items = collect_audio_files_from_paths(
+                self.paths,
+                library_root=self.library_root,
+                cancel_check=lambda: self._cancelled,
+            )
+            total = len(items)
+            if self._cancelled:
+                self.finished_scan.emit([])
+                return
+
+            step = max(1, min(25, total // 100)) if total else 1
+            for idx, (filepath, base_root) in enumerate(items, start=1):
+                if self._cancelled:
+                    break
+                tracks.append(read_track_metadata(filepath, base_root))
+                if idx == 1 or idx == total or idx % step == 0:
+                    self.progress.emit(idx, total, filepath.name)
+
+            self.finished_scan.emit(tracks)
+        except Exception as exc:
+            self.error.emit(str(exc))

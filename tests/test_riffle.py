@@ -60,7 +60,14 @@ from riffle.playlist import (
     rewrite_playlist_entry,
     save_rewritten_playlist,
 )
-from riffle.scanner import ScanWorker, Track, _TagReader, _detect_format_and_quality, read_track_metadata
+from riffle.scanner import (
+    ScanWorker,
+    Track,
+    _TagReader,
+    _detect_format_and_quality,
+    collect_audio_files_from_paths,
+    read_track_metadata,
+)
 from riffle.spotify import (
     SpotifyPlaylistResult,
     SpotifyTrack,
@@ -571,7 +578,7 @@ class TestHeadlessUI4ColGridAndMultiColumnCrate(unittest.TestCase):
             self.assertEqual(win.crate_panel.upd_pl_act.text(), "Update Playlist...")
             self.assertEqual(win.crate_panel.copy_crate_act.text(), "Copy Crate...")
             self.assertEqual(win.crate_panel.move_crate_act.text(), "Move Crate...")
-            self.assertEqual(win.crate_panel.tree.columnCount(), 7)
+            self.assertEqual(win.crate_panel.tree.columnCount(), 8)
 
             t_en_1 = _make_track(
                 abs_path=str(root / "lib/Rock/04 Time.flac"),
@@ -1314,7 +1321,12 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertEqual(win.add_crate_btn.text(), "Crate →")
             self.assertEqual(win.copy_files_btn.text(), "Copy...")
             self.assertEqual(win.move_files_btn.text(), "Move...")
-            self.assertEqual(win.trash_files_btn.text(), "Delete...")
+            self.assertFalse(hasattr(win, "trash_files_btn"))
+            self.assertEqual(win.playlist_menu_btn.text(), "Playlist")
+            self.assertIsNotNone(win.playlist_menu_btn.menu())
+            self.assertEqual(win.create_pl_act.text(), "New Playlist...")
+            self.assertEqual(win.update_pl_act.text(), "Update Playlist...")
+            self.assertEqual(win.edit_pl_paths_act.text(), "Edit Playlist Path...")
             self.assertFalse(make_move_icon().isNull())
             self.assertIsNotNone(win.crate_panel.load_pl_btn.menu())
 
@@ -1932,6 +1944,82 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertEqual(dlg.selected_matched_tracks(), [])
             self.assertEqual(len(dlg.missing_spotify_tracks()), 2)
             dlg.close()
+
+    def test_drag_and_drop_files_and_folders_into_main_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f1 = root / "track_one.wav"
+            _write_silent_wav(f1, seconds=1)
+            sub = root / "AlbumFolder"
+            sub.mkdir()
+            f2 = sub / "track_two.wav"
+            _write_silent_wav(f2, seconds=2)
+            ignored = root / "notes.txt"
+            ignored.write_text("not audio", encoding="utf-8")
+
+            items = collect_audio_files_from_paths([f1, sub, ignored])
+            collected_paths = {p.resolve() for p, _ in items}
+            self.assertEqual(collected_paths, {f1.resolve(), f2.resolve()})
+
+            settings = QSettings(str(root / "dnd.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            self.assertTrue(win.table.acceptDrops())
+
+            win.on_files_dropped_to_table([f1, sub, ignored])
+            self.assertIsNotNone(win.drop_worker)
+            win.drop_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.model.rowCount(), 2)
+
+            # Dropping the same file again deduplicates cleanly
+            win.on_files_dropped_to_table([f1])
+            win.drop_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.model.rowCount(), 2)
+
+            # Dropping into main list is undoable and redoable
+            win.undo_last_action()
+            self.assertEqual(win.model.rowCount(), 0)
+            win.redo_last_action()
+            self.assertEqual(win.model.rowCount(), 2)
+
+            # Main table supports dragging tracks directly into The Crate (append & insert)
+            self.assertTrue(win.table.dragEnabled())
+            first_idx = win.proxy.index(0, 1)
+            self.assertTrue(bool(win.proxy.flags(first_idx) & Qt.ItemFlag.ItemIsDragEnabled))
+            win._on_tracks_dropped_to_crate([str(f1.resolve()), str(f2.resolve())], -1)
+            self.assertEqual(win.crate_panel.count(), 2)
+            win._on_tracks_dropped_to_crate([str(f2.resolve())], 0)
+            self.assertEqual(win.crate_panel.count(), 3)
+            self.assertEqual(
+                Path(win.crate_panel.tracks()[0].abs_path).resolve(), f2.resolve()
+            )
+            # Dropping into Crate is undoable
+            win.undo_last_action()
+            self.assertEqual(win.crate_panel.count(), 2)
+
+            # Crate has toggleable Path column (col 7) showing abs_path
+            self.assertEqual(win.crate_panel.COLUMNS[7], "Path")
+            self.assertTrue(win.crate_panel.tree.isColumnHidden(7))
+            win.crate_panel._toggle_crate_column(7, True)
+            self.assertFalse(win.crate_panel.tree.isColumnHidden(7))
+            self.assertEqual(
+                Path(win.crate_panel.tree.topLevelItem(0).text(7)).resolve(), f1.resolve()
+            )
+
+            # Main table columns are rearrangable and persist across restarts
+            hdr = win.table.horizontalHeader()
+            self.assertTrue(hdr.sectionsMovable())
+            orig_vis = hdr.visualIndex(2)  # Artist column
+            hdr.moveSection(orig_vis, 1)
+            self.assertEqual(hdr.visualIndex(2), 1)
+            win._save_ui_state()
+            win.close()
+
+            win2 = MainWindow(settings=settings)
+            self.assertTrue(win2.table.horizontalHeader().sectionsMovable())
+            self.assertEqual(win2.table.horizontalHeader().visualIndex(2), 1)
+            win2.close()
 
 
 if __name__ == "__main__":

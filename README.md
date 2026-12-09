@@ -5,42 +5,63 @@
 <h1 align="center">Riffle</h1>
 
 <p align="center">
-  <b>Fast desktop music tag browser, atomic tag &amp; cover-art editor, standalone playlist &amp; Spotify-to-M3U8 crate workbench</b><br>
-  Built with Python, PyQt6, and Mutagen · <b>v1.1.0</b>
+  <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, drag-and-drop Crate workbench, and cross-device playlist tool</b><br>
+  Built with Python, PyQt6, and Mutagen · <b>v1.2.0</b>
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.1.0 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.2.0 Main Window" width="960" />
 </p>
+
+---
+
+## What is Riffle?
+
+**Riffle** is a lightweight, keyboard-friendly desktop app for digging through large local music collections (FLAC, DSD, ALAC, WAV, MP3, Opus, and more), fixing metadata and cover art safely, staging tracks into **The Crate**, and building or syncing `.m3u` / `.m3u8` playlists for phones, DAPs, and computers — without ever modifying your audio files unless you explicitly edit them.
 
 ---
 
 ## Features
 
+- **Fast Library Scanning & Drag-and-Drop Loading**
+  - Scan an entire music folder recursively, or **drag and drop** individual audio files, folders, or `.m3u` / `.m3u8` playlists straight into the main table to build an instant working list.
+  - Use **Clear** to reset the main table while keeping **The Crate** intact; during a scan, **Scan** swaps cleanly into **Cancel** and **Clear** swaps into the progress bar so the toolbar never shifts.
+
 - **Crate-Digging Search & 15+ Filters**
   - Instant search across Title, Artist, Album Artist, Album, Composer, Genre, Language, Comment, Year/Release Date, Format, and Folder Path — with `"exact phrase"` and `-exclude` support (e.g. `jazz -live`).
-  - Dedicated dropdowns for **Language**, **Genre**, and **Format** (including `<Untagged>` detection), toggleable **Decade** chips (`≤50s` through `2020s`), and a **Clear** button to reset the scanned list while keeping **The Crate** intact.
+  - Dedicated dropdowns for **Language**, **Genre**, and **Format** (including `<Untagged>` detection) and toggleable **Decade** chips (`≤50s` through `2020s`).
   - Collapsible **More Filters** panel for **Audio Spec** (`Lossless Only`, `Hi-Res / DSD Only`, `Lossy Only`, `DSD`, `24-bit+`, `16-bit`, `88.2+ kHz`, `48 kHz`, `44.1 kHz`), **Bitrate** (`Min–Max kbps`), **Track Length**, **Composer**, **Comment**, **Subfolder**, and **Tag Completeness Audit** (`Missing Year`, `Missing Language`, `Missing Genre`, `Missing Cover Art`, etc.).
+
+- **Always-Visible Built-in Audio Preview**
+  - Compact inline audio player right in the top bar (`PyQt6.QtMultimedia`) with **Play/Pause**, **Previous/Next**, **Stop**, clickable seek slider with timecode, **Auto-Next**, and remembered volume.
+  - Works seamlessly with whichever list you last interacted with (**Main Table** or **The Crate**), and displays the active track title and audio spec in the bottom-right status bar.
+
 - **Atomic Inline Tag Editing (`F2`) & Cover Artwork Editor**
-  - Press `F2` on any editable cell (`Title`, `Artist`, `Album`, `Year`, `Genre`, `Language`, `Composer`, `Comment`, `Track #`) to edit metadata inline — with batch-apply prompting when multiple tracks are selected and live autocomplete across 120+ languages.
-  - **Cover Artwork Panel** with drag-and-drop image replacement, set/remove/export actions, an always-visible 84px header thumbnail (click to toggle the panel), and visual warnings for missing, low-resolution, or non-square cover art.
-  - **Atomic safety**: every tag and cover-art write uses a temp copy → Mutagen write → `fsync` → duration verification → `os.replace` so your audio files are never corrupted on error.
+  - Press `F2` on any editable cell (`Title`, `Artist`, `Album`, `Year`, `Genre`, `Language`, `Composer`, `Comment`, `Track #`) to edit metadata inline — with multi-select batch apply and live autocomplete across 120+ languages.
+  - **Cover Artwork Panel** with drag-and-drop image replacement, set/remove/export actions, a framed album-art thumbnail in the filter bar (click to toggle the panel), and visual warnings for missing, low-resolution, or non-square artwork.
+  - **Atomic safety:** every tag and cover-art write uses a temp copy → Mutagen write → `fsync` → duration verification → `os.replace`, so your audio files are never corrupted if something goes wrong.
+
 - **The Crate (Standalone Playlist Editor & Staging Panel)**
-  - Collect songs across multiple searches (`Ctrl+D`, duplicates supported), drag-and-drop or arrow-button reorder with live track numbering, cumulative duration, and total byte size.
-  - Unified **Crate Actions** menu (`Load .m3u / .m3u8 File...`, `Import Spotify Playlist Link...`, `Save Playlist...`, `Update Playlist...`, `Copy Crate...`, `Move Crate...`) frees up maximum vertical space for your track list.
-  - **Independent Playlist Loading:** Load any `.m3u` / `.m3u8` file directly into The Crate even without scanning a music folder first — reads local audio files directly from disk or preserves `#EXTINF` metadata for external-device paths.
+  - Collect songs across searches with `Ctrl+D` or by **dragging rows directly from the main table into The Crate** (duplicates supported), reorder by drag-and-drop or arrow buttons, and toggle optional columns including `Path` (right-click the Crate header).
+  - Live track numbering, total duration, and total file size at the bottom of the Crate, plus a unified **Crate Actions** menu (`Load .m3u / .m3u8 File...`, `Import Spotify Playlist Link...`, `Save Playlist...`, `Update Playlist...`, `Copy Crate...`, `Move Crate...`).
+  - **Independent Playlist Loading:** open and edit any `.m3u` / `.m3u8` file directly in The Crate even without scanning a music folder first.
+
 - **Spotify Playlist → Local `.m3u` / `.m3u8` Converter**
-  - Paste a public Spotify playlist URL (no API key needed), optionally supply Spotify Web API credentials for >100-track playlists, or load an Exportify `.csv` export.
-  - Smart local library matcher (exact + fuzzy matching with lossless/hi-res tie-breaking) shows an interactive **Exact / Fuzzy / Missing** review table with candidate swapping, **Load Matched into Crate**, **Create Playlist (`.m3u8`)...**, and **Export Missing...** (`.txt` / `.csv`).
+  - Paste a public Spotify playlist URL (no API key needed), optionally supply Spotify Web API credentials for >100-track playlists, or load an Exportify `.csv` file.
+  - Smart local library matcher (exact + fuzzy matching with lossless/hi-res tie-breaking) gives you an interactive **Exact / Fuzzy / Missing** review table with candidate swapping, **Load Matched into Crate**, **Create Playlist (`.m3u8`)...**, and **Export Missing...** (`.txt` / `.csv`).
+
 - **Cross-Device `.m3u` / `.m3u8` Playlist Builder, Sync Updater & Path Editor**
+  - Accessible from the bottom-bar **Playlist** dropdown (`New Playlist...`, `Update Playlist...`, `Edit Playlist Path...`) or **Crate Actions**.
   - Export playlists with custom device path prefixes (e.g. Android `/storage/9C33-6BBD/Music` or Windows/DAP `F:\Music`), `/` or `\` separators, `#EXTINF` headers, CRLF/LF line endings, overwrite confirmation, remembered options, and live preview.
-  - **Dual-Mode Update Playlist:** **Sync Full List** (default from The Crate — saves additions, removals, and reordering while preserving original paths 1-to-1 for existing songs across different drives/folders) and **Append New Songs Only** (default from Main Table).
-  - Standalone **Edit Paths...** tool to rewrite, strip, or prepend base path prefixes, convert `/` vs `\` separators, and toggle CRLF/LF on any `.m3u`/`.m3u8` file without scanning a library — with live Before → After preview and atomic **Save (Overwrite)** / **Save As...**.
+  - **Dual-Mode Update Playlist:** **Sync Full List** (default from The Crate — saves additions, removals, and reordering while preserving original paths 1-to-1 for existing songs) and **Append New Songs Only** (default from the main table).
+  - Standalone **Edit Playlist Path...** tool to rewrite, strip, or prepend base path prefixes, convert `/` vs `\` separators, and toggle CRLF/LF on any `.m3u` / `.m3u8` file with live Before → After preview and atomic save.
+
 - **Multi-Step Undo / Redo (`Ctrl+Z` / `Ctrl+Shift+Z`)**
-  - Up to 50 undoable steps across Crate edits (add, remove, clear, reorder, load), atomic `F2` tag edits, atomic cover artwork edits, and playlist file overwrites/updates — with top-bar Undo/Redo buttons and live tooltips.
-- **Built-in Audio Preview Bar & Safe File Operations**
-  - Double-click or press `Space` to audition tracks inside Riffle (`PyQt6.QtMultimedia`) with click-to-seek scrubbing, `Auto-Next`, and volume memory.
-  - **Copy**, **SHA-256 Verified Move**, and **OS Restorable Trash (`Delete...`)**, plus persistent window/column/sidebar layout and one-click Release Date web lookup (`Ctrl+G`).
+  - Up to 50 undoable steps across main-list drops and clears, Crate edits (add, remove, clear, reorder, load), atomic `F2` tag edits, atomic cover artwork edits, and playlist file overwrites/updates — with top-bar Undo/Redo buttons and descriptive tooltips.
+
+- **Safe File Operations & Customizable Layout**
+  - **Copy**, **SHA-256 Verified Move**, and **OS Restorable Trash (`Ctrl+Del`)**.
+  - Drag column headers to reorder columns, right-click headers to show/hide optional columns (`Composer`, `Sample Rate`, `Comment`, `Path`, etc.), and resize panes freely — window size, splitters, and column layouts are saved automatically.
 
 ---
 
@@ -135,14 +156,15 @@ Riffle/
 | Shortcut | Action |
 | :--- | :--- |
 | `F2` | Edit tag cell inline (supports multi-select batch edit & live language autocomplete) |
-| `Ctrl+Z` / `Ctrl+Shift+Z` | Multi-step Undo / Redo (Crate, tag edits, artwork edits, playlist overwrites) |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Multi-step Undo / Redo (main list, Crate, tag edits, artwork edits, playlist overwrites) |
 | `Double-Click` / `Space` | Play / Pause track in built-in preview bar |
-| `Ctrl+D` | Add selected tracks to **The Crate** |
+| `Ctrl+D` / `Drag → Crate` | Add selected tracks to **The Crate** |
 | `Ctrl+G` | Search Google for `"<Artist> - <Album> full release date"` |
 | `Ctrl+Shift+C` | Copy `"Artist - Album"` to clipboard |
 | `Ctrl+C` | Copy current table cell text |
-| `Del` | Move selected tracks to system Trash (in table) or remove from Crate |
-| `Right-Click Header` | Show or hide optional columns (`Composer`, `Sample Rate`, `Comment`, etc.) |
+| `Ctrl+Del` | Move selected tracks in the main table to system Trash |
+| `Del` | Remove selected tracks from **The Crate** |
+| `Right-Click Header` | Show or hide optional columns (`Composer`, `Sample Rate`, `Comment`, Crate `Path`, etc.) |
 
 ---
 
