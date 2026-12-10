@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, drag-and-drop Crate workbench, and cross-device playlist tool</b><br>
-  Built with Python, PyQt6, and Mutagen · <b>v1.2.1</b>
+  Built with Python, PyQt6, and Mutagen · <b>v1.2.2</b>
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.2.1 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.2.2 Main Window" width="960" />
 </p>
 
 ---
@@ -38,7 +38,7 @@
 
 - **Atomic Inline Tag Editing (`F2`) & Cover Artwork Editor**
   - Press `F2` on any editable cell (`Title`, `Artist`, `Album`, `Year`, `Genre`, `Language`, `Composer`, `Comment`, `Track #`) to edit metadata inline — with multi-select batch apply and live autocomplete across 120+ languages.
-  - **Cover Artwork Panel** with drag-and-drop image replacement, set/remove/export actions, a framed album-art thumbnail in the filter bar (click to toggle the panel), and visual warnings for missing, low-resolution, or non-square artwork.
+  - **Cover Artwork Panel** with drag-and-drop image replacement, clipboard paste (**Paste** / `Ctrl+V` / context menu), set/remove/export actions, a framed album-art thumbnail in the filter bar (click to toggle the panel), and visual warnings for missing, low-resolution, or non-square artwork.
   - **Atomic safety:** every tag and cover-art write uses a temp copy → Mutagen write → `fsync` → duration verification → `os.replace`, so your audio files are never corrupted if something goes wrong.
 
 - **The Crate (Standalone Playlist Editor & Staging Panel)**
@@ -60,7 +60,7 @@
   - Up to 50 undoable steps across main-list drops and clears, Crate edits (add, remove, clear, reorder, load), atomic `F2` tag edits, atomic cover artwork edits, and playlist file overwrites/updates — with top-bar Undo/Redo buttons and descriptive tooltips.
 
 - **Safe File Operations & Customizable Layout**
-  - **Copy**, **SHA-256 Verified Move**, and **OS Restorable Trash (`Ctrl+Del`)**.
+  - **Copy**, **SHA-256 Verified Move**, **Remove from list only (`Del`)**, **OS Restorable Trash (`Ctrl+Del`)**, and **Open Containing Folder** (opens your file manager with the song file highlighted).
   - Drag column headers to reorder columns, right-click headers to show/hide optional columns (`Composer`, `Sample Rate`, `Comment`, `Path`, etc.), and resize panes freely — window size, splitters, and column layouts are saved automatically.
 
 ---
@@ -162,8 +162,9 @@ Riffle/
 | `Ctrl+G` | Search Google for `"<Artist> - <Album> full release date"` |
 | `Ctrl+Shift+C` | Copy `"Artist - Album"` to clipboard |
 | `Ctrl+C` | Copy current table cell text |
+| `Ctrl+V` | Paste cover artwork from clipboard when the Cover Artwork panel is open |
 | `Ctrl+Del` | Move selected tracks in the main table to system Trash |
-| `Del` | Remove selected tracks from **The Crate** |
+| `Del` | Remove selected tracks from the main list (files untouched) or from **The Crate** |
 | `Right-Click Header` | Show or hide optional columns (`Composer`, `Sample Rate`, `Comment`, `Absolute Path`, Crate `Path`, etc.) |
 
 ---

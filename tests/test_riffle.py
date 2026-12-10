@@ -2021,6 +2021,277 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertEqual(win2.table.horizontalHeader().visualIndex(2), 1)
             win2.close()
 
+    def test_year_date_tag_edit_undo_redo_preserves_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f1 = root / "dated_song.wav"
+            _write_silent_wav(f1, seconds=1)
+            trk0 = read_track_metadata(f1, root)
+            self.assertIsNotNone(trk0)
+            trk = atomic_update_track_tags(trk0, {"date": "2021-05-14"}, root)
+            self.assertEqual(trk.raw_date, "2021-05-14")
+            self.assertEqual(trk.year, 2021)
+
+            settings = QSettings(str(root / "undo_date.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.library_root = str(root)
+            win.model.set_tracks([trk])
+            app.processEvents()
+
+            year_idx = win.model.index(0, 6)
+            self.assertEqual(
+                win.model.data(year_idx, Qt.ItemDataRole.DisplayRole), "2021-05-14"
+            )
+
+            # Edit Year/Date cell via the main table tag-edit handler
+            win._on_tag_edit_requested(0, "Year", "date", "2024")
+            self.assertIsNotNone(win.meta_worker)
+            win.meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(
+                win.model.data(win.model.index(0, 6), Qt.ItemDataRole.DisplayRole),
+                "2024",
+            )
+            disk_after_edit = read_track_metadata(f1, root)
+            self.assertEqual(disk_after_edit.raw_date, "2024")
+            self.assertEqual(disk_after_edit.year, 2024)
+
+            # Undo must restore the previous full date instead of emptying the Year cell
+            win.undo_last_action()
+            self.assertIsNotNone(win._undo_meta_worker)
+            win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(
+                win.model.data(win.model.index(0, 6), Qt.ItemDataRole.DisplayRole),
+                "2021-05-14",
+            )
+            disk_after_undo = read_track_metadata(f1, root)
+            self.assertEqual(disk_after_undo.raw_date, "2021-05-14")
+            self.assertEqual(disk_after_undo.year, 2021)
+
+            # Redo must reapply the edited year
+            win.redo_last_action()
+            self.assertIsNotNone(win._undo_meta_worker)
+            win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(
+                win.model.data(win.model.index(0, 6), Qt.ItemDataRole.DisplayRole),
+                "2024",
+            )
+            disk_after_redo = read_track_metadata(f1, root)
+            self.assertEqual(disk_after_redo.raw_date, "2024")
+            self.assertEqual(disk_after_redo.year, 2024)
+            win.close()
+
+    def test_remove_selected_from_main_list_undo_redo_and_files_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = []
+            tracks = []
+            for idx in range(3):
+                p = root / f"song_{idx + 1}.wav"
+                _write_silent_wav(p, seconds=1)
+                files.append(p)
+                t = read_track_metadata(p, root)
+                self.assertIsNotNone(t)
+                tracks.append(t)
+
+            settings = QSettings(str(root / "rem_list.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.model.set_tracks(list(tracks))
+            win.crate_panel.add_tracks(list(tracks))
+            app.processEvents()
+
+            # Verify both Delete (remove from list) and Ctrl+Del (trash) shortcuts exist on table
+            from PyQt6.QtGui import QKeySequence, QShortcut
+
+            table_shortcuts = {
+                sc.key().toString(): sc.context()
+                for sc in win.table.findChildren(QShortcut)
+            }
+            self.assertIn(QKeySequence(Qt.Key.Key_Delete).toString(), table_shortcuts)
+            self.assertEqual(
+                table_shortcuts[QKeySequence(Qt.Key.Key_Delete).toString()],
+                Qt.ShortcutContext.WidgetShortcut,
+            )
+            self.assertIn(QKeySequence("Ctrl+Del").toString(), table_shortcuts)
+            self.assertEqual(
+                table_shortcuts[QKeySequence("Ctrl+Del").toString()],
+                Qt.ShortcutContext.WidgetShortcut,
+            )
+
+            # Select rows 0 and 1 and remove from list only
+            sel_model = win.table.selectionModel()
+            sel_model.clearSelection()
+            for r in (0, 1):
+                sel_model.select(
+                    win.proxy.index(r, 0),
+                    sel_model.SelectionFlag.Select | sel_model.SelectionFlag.Rows,
+                )
+            win.remove_selected_from_list()
+            app.processEvents()
+
+            self.assertEqual(win.model.rowCount(), 1)
+            self.assertEqual(win.proxy.rowCount(), 1)
+            # Files on disk and The Crate remain untouched
+            for p in files:
+                self.assertTrue(p.exists())
+            self.assertEqual(win.crate_panel.count(), 3)
+            # Selection advances cleanly to the remaining row
+            self.assertEqual(len(win.selected_tracks()), 1)
+
+            # Undo restores removed items; Redo removes them again
+            win.undo_last_action()
+            app.processEvents()
+            self.assertEqual(win.model.rowCount(), 3)
+
+            win.redo_last_action()
+            app.processEvents()
+            self.assertEqual(win.model.rowCount(), 1)
+            win.close()
+
+    def test_paste_artwork_from_clipboard_image_and_file_url_with_undo(self):
+        from PyQt6.QtCore import QMimeData, QUrl
+        from PyQt6.QtGui import QColor, QImage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wav_path = root / "paste_art.wav"
+            _write_silent_wav(wav_path, seconds=1)
+            trk = read_track_metadata(wav_path, root)
+            self.assertIsNotNone(trk)
+            self.assertFalse(trk.has_cover)
+
+            settings = QSettings(str(root / "paste_art.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.library_root = str(root)
+            win.show()
+            win.toggle_artwork_btn.setChecked(True)
+            app.processEvents()
+            self.assertFalse(win.artwork_panel.paste_btn.isEnabled())
+
+            win.model.set_tracks([trk])
+            win.table.selectRow(0)
+            win._refresh_artwork_panel()
+            app.processEvents()
+            self.assertTrue(win.artwork_panel.paste_btn.isEnabled())
+
+            # 1. Paste a QImage directly from clipboard
+            img = QImage(32, 32, QImage.Format.Format_RGB32)
+            img.fill(QColor("#2266aa"))
+            clipboard = app.clipboard()
+            clipboard.setImage(img)
+
+            win.paste_artwork_from_clipboard()
+            self.assertIsNotNone(win.meta_worker)
+            win.meta_worker.wait(5000)
+            app.processEvents()
+
+            disk1 = read_track_metadata(wav_path, root)
+            self.assertTrue(disk1.has_cover)
+            self.assertIsNotNone(win.artwork_panel.current_payload)
+            self.assertEqual(win.artwork_panel.current_payload.width, 32)
+
+            # Undo removes pasted artwork; Redo restores it
+            win.undo_last_action()
+            self.assertIsNotNone(win._undo_meta_worker)
+            win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            self.assertFalse(read_track_metadata(wav_path, root).has_cover)
+
+            win.redo_last_action()
+            self.assertIsNotNone(win._undo_meta_worker)
+            win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            self.assertTrue(read_track_metadata(wav_path, root).has_cover)
+
+            # 2. Paste a copied local image file URL from clipboard
+            img_file = root / "cover_copy.png"
+            img2 = QImage(48, 48, QImage.Format.Format_RGB32)
+            img2.fill(QColor("#aa4422"))
+            self.assertTrue(img2.save(str(img_file), "PNG"))
+
+            mime = QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(str(img_file))])
+            clipboard.setMimeData(mime)
+
+            win.paste_artwork_from_clipboard()
+            self.assertIsNotNone(win.meta_worker)
+            win.meta_worker.wait(5000)
+            app.processEvents()
+
+            self.assertIsNotNone(win.artwork_panel.current_payload)
+            self.assertEqual(win.artwork_panel.current_payload.width, 48)
+            self.assertEqual(win.artwork_panel.current_payload.height, 48)
+
+            # 3. Verify Ctrl+V works when ArtworkPanel is open (and still pastes text in QLineEdit)
+            img3 = QImage(64, 64, QImage.Format.Format_RGB32)
+            img3.fill(QColor("#22aa44"))
+            clipboard.setImage(img3)
+            win.artwork_panel.setFocus()
+            app.processEvents()
+            win._on_paste_shortcut()
+            self.assertIsNotNone(win.meta_worker)
+            win.meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.artwork_panel.current_payload.width, 64)
+
+            # Ctrl+V in a search QLineEdit pastes text instead of artwork
+            clipboard.setText("hello-query")
+            win.artist_edit.clear()
+            win.artist_edit.setFocus()
+            app.processEvents()
+            win._on_paste_shortcut()
+            app.processEvents()
+            self.assertEqual(win.artist_edit.text(), "hello-query")
+            win.close()
+
+    def test_reveal_file_in_file_manager_uses_dbus_and_fallbacks(self):
+        from unittest.mock import MagicMock, patch
+        from riffle.file_ops import reveal_file_in_file_manager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio_file = root / "Don't Stop (Live).wav"
+            _write_silent_wav(audio_file, seconds=1)
+
+            # 1. Linux primary path: freedesktop FileManager1.ShowItems via gdbus
+            ok_proc = MagicMock(returncode=0)
+            with (
+                patch("riffle.file_ops.sys.platform", "linux"),
+                patch("riffle.file_ops.shutil.which", side_effect=lambda cmd: "/usr/bin/gdbus" if cmd == "gdbus" else None),
+                patch("riffle.file_ops.subprocess.run", return_value=ok_proc) as mock_run,
+            ):
+                self.assertTrue(reveal_file_in_file_manager(audio_file))
+                args = mock_run.call_args[0][0]
+                self.assertEqual(args[0], "/usr/bin/gdbus")
+                self.assertIn("org.freedesktop.FileManager1.ShowItems", args)
+                uri_arg = args[-2]
+                self.assertTrue(uri_arg.startswith("['file://"))
+                self.assertIn("Don%27t%20Stop%20%28Live%29.wav", uri_arg.replace("(", "%28").replace(")", "%29"))
+
+            # 2. Fallback to dolphin --select when gdbus fails
+            fail_proc = MagicMock(returncode=1)
+            with (
+                patch("riffle.file_ops.sys.platform", "linux"),
+                patch(
+                    "riffle.file_ops.shutil.which",
+                    side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd in {"gdbus", "dolphin"} else None,
+                ),
+                patch("riffle.file_ops.subprocess.run", return_value=fail_proc),
+                patch("riffle.file_ops.subprocess.Popen") as mock_popen,
+            ):
+                self.assertTrue(reveal_file_in_file_manager(audio_file))
+                popen_args = mock_popen.call_args[0][0]
+                self.assertEqual(popen_args, ["/usr/bin/dolphin", "--select", str(audio_file.resolve())])
+
+            # 3. Returns False when neither gdbus nor file manager CLI is available
+            with (
+                patch("riffle.file_ops.sys.platform", "linux"),
+                patch("riffle.file_ops.shutil.which", return_value=None),
+            ):
+                self.assertFalse(reveal_file_in_file_manager(audio_file))
+
 
 if __name__ == "__main__":
     unittest.main()

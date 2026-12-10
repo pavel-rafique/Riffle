@@ -1,6 +1,8 @@
 import hashlib
 import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Callable
 
@@ -368,3 +370,91 @@ class TrashWorker(QThread):
                 errors.append(f"{src.name}: System Trash rejected file (check permissions/mount)")
 
         self.finished_trash.emit(trashed, failed, errors, trashed_paths)
+
+
+def reveal_file_in_file_manager(file_path: str | Path) -> bool:
+    """Opens the OS file manager with file_path highlighted/selected.
+
+    Returns True if a file-selection reveal command succeeded, or False so the
+    caller can fall back to opening the containing folder directly.
+    """
+    p = Path(file_path)
+    if not p.exists():
+        return False
+
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = p
+
+    if sys.platform.startswith("linux"):
+        uri = resolved.as_uri().replace("'", "%27")
+        gdbus = shutil.which("gdbus")
+        if gdbus:
+            try:
+                res = subprocess.run(
+                    [
+                        gdbus,
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.freedesktop.FileManager1",
+                        "--object-path",
+                        "/org/freedesktop/FileManager1",
+                        "--method",
+                        "org.freedesktop.FileManager1.ShowItems",
+                        f"['{uri}']",
+                        "",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        for fm_bin, flag in (("dolphin", "--select"), ("nautilus", "--select")):
+            fm_path = shutil.which(fm_bin)
+            if fm_path:
+                try:
+                    subprocess.Popen(
+                        [fm_path, flag, str(resolved)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    return True
+                except OSError:
+                    continue
+        return False
+
+    if sys.platform == "win32":
+        try:
+            subprocess.Popen(
+                ["explorer", f"/select,{os.path.normpath(str(resolved))}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except OSError:
+            return False
+
+    if sys.platform == "darwin":
+        try:
+            subprocess.Popen(
+                ["open", "-R", str(resolved)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except OSError:
+            return False
+
+    return False

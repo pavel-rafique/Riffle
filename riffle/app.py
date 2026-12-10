@@ -59,6 +59,7 @@ from PyQt6.QtGui import (
     QPolygon,
     QResizeEvent,
     QShortcut,
+    QTransform,
 )
 from PyQt6.QtWidgets import (
     QAbstractItemDelegate,
@@ -99,7 +100,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from riffle.file_ops import TransferWorker, TrashWorker, check_disk_space, is_inside_folder
+from riffle.file_ops import (
+    TransferWorker,
+    TrashWorker,
+    check_disk_space,
+    is_inside_folder,
+    reveal_file_in_file_manager,
+)
 from riffle.player import ElidedLabel, PreviewPlayerBar
 from riffle.playlist import (
     analyze_playlist_sync,
@@ -132,6 +139,8 @@ from riffle.tag_editor import (
     atomic_update_track_tags,
     extract_track_artwork,
     prepare_artwork_payload,
+    prepare_artwork_payload_from_bytes,
+    prepare_artwork_payload_from_image,
 )
 from riffle.undo import (
     ArtworkEditAction,
@@ -690,6 +699,7 @@ class TrackTableModel(QAbstractTableModel):
             return
         self.beginResetModel()
         self._tracks = [t for t in self._tracks if t.abs_path not in abs_paths]
+        self._trashed_paths.difference_update(abs_paths)
         self.endResetModel()
 
     def apply_moved_paths(
@@ -3646,7 +3656,7 @@ class ArtworkThumb(ClickableCoverLabel):
             painter.end()
             return
 
-        # Empty square placeholder: soft rounded background + vinyl disc icon + label
+        # Empty square placeholder: soft rounded background + disc & music note icon + label
         bg_col = QColor(self.palette().color(QPalette.ColorRole.Text))
         bg_col.setAlpha(18)
         painter.setPen(QPen(border_col, 1))
@@ -3655,23 +3665,82 @@ class ArtworkThumb(ClickableCoverLabel):
 
         muted = QColor(self.palette().color(QPalette.ColorRole.Text))
         muted.setAlpha(155)
-        cx = box.center().x()
-        cy = box.top() + 36
-        r_outer = 16
-        painter.setPen(QPen(muted, 1.8))
+        cx = float(box.center().x()) - 1.0
+        cy = float(box.top()) + 34.0
+        r_outer = 18.0
+
+        # Outer disc ring with bottom-right gap for the music note
+        outer_pen = QPen(muted, 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(outer_pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawEllipse(cx - r_outer, cy - r_outer, r_outer * 2, r_outer * 2)
-        painter.setPen(QPen(muted, 1.3))
-        painter.drawEllipse(cx - 5, cy - 5, 10, 10)
+        outer_rect = QRectF(cx - r_outer, cy - r_outer, r_outer * 2.0, r_outer * 2.0)
+        painter.drawArc(outer_rect, int(8 * 16), int(266 * 16))
+
+        # Center hole ring
+        r_hole = 5.4
+        painter.setPen(QPen(muted, 2.5))
+        painter.drawEllipse(
+            QRectF(cx - r_hole, cy - r_hole, r_hole * 2.0, r_hole * 2.0)
+        )
+
+        # Two upper-left reflection/groove arcs
+        groove_pen = QPen(muted, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(groove_pen)
+        r_g1 = 13.0
+        painter.drawArc(
+            QRectF(cx - r_g1, cy - r_g1, r_g1 * 2.0, r_g1 * 2.0),
+            int(112 * 16),
+            int(52 * 16),
+        )
+        r_g2 = 9.5
+        painter.drawArc(
+            QRectF(cx - r_g2, cy - r_g2, r_g2 * 2.0, r_g2 * 2.0),
+            int(116 * 16),
+            int(46 * 16),
+        )
+
+        # Eighth note nestled in the bottom-right gap (united path avoids alpha overlap)
+        nx = cx + 10.5
+        ny = cy + 14.5
+        raw_head = QPainterPath()
+        raw_head.addEllipse(QRectF(-5.2, -3.7, 10.4, 7.4))
+        head_path = QTransform().translate(nx, ny).rotate(-20.0).map(raw_head)
+
+        sx_l = nx + 2.5
+        sx_r = nx + 5.1
+        sy_bot = ny - 0.5
+        sy_top = cy + 0.5
+        stem_path = QPainterPath()
+        stem_path.moveTo(sx_l, sy_bot)
+        stem_path.lineTo(sx_l, sy_top)
+        stem_path.cubicTo(
+            sx_l + 0.5, sy_top - 0.8,
+            sx_r + 1.5, sy_top + 0.5,
+            sx_r + 4.2, sy_top + 2.6,
+        )
+        stem_path.cubicTo(
+            sx_r + 7.2, sy_top + 5.0,
+            sx_r + 7.6, sy_top + 9.0,
+            sx_r + 4.6, sy_top + 11.8,
+        )
+        stem_path.cubicTo(
+            sx_r + 5.6, sy_top + 8.6,
+            sx_r + 4.2, sy_top + 6.2,
+            sx_r, sy_top + 4.6,
+        )
+        stem_path.lineTo(sx_r, sy_bot)
+        stem_path.closeSubpath()
+
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(muted)
-        painter.drawEllipse(cx - 2, cy - 2, 4, 4)
+        painter.drawPath(stem_path.united(head_path))
 
         lbl = self._placeholder.strip() or "No Artwork"
         font = painter.font()
         font.setPointSizeF(max(7.5, font.pointSizeF() - 1.0))
         painter.setFont(font)
         painter.setPen(muted)
-        text_rect = QRect(box.left() + 4, box.bottom() - 28, box.width() - 8, 22)
+        text_rect = QRect(box.left() + 4, box.bottom() - 26, box.width() - 8, 22)
         painter.drawText(
             text_rect,
             int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
@@ -3693,6 +3762,7 @@ class ArtworkPanel(QFrame):
     SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
     set_art_clicked = pyqtSignal()
+    paste_art_clicked = pyqtSignal()
     set_art_from_file = pyqtSignal(object)  # Path
     remove_art_clicked = pyqtSignal()
     export_art_clicked = pyqtSignal()
@@ -3702,6 +3772,7 @@ class ArtworkPanel(QFrame):
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setMinimumWidth(290)
         self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.current_payload: Optional[ArtworkPayload] = None
         self.current_warnings: list[str] = []
         self.current_title: str = ""
@@ -3717,6 +3788,7 @@ class ArtworkPanel(QFrame):
         layout.addLayout(hdr_row)
 
         self.cover_box = ClickableCoverLabel()
+        self.cover_box.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.cover_box.set_cover_pixmap(None, "Select a song to view artwork")
         self.cover_box.clicked.connect(self._open_zoom)
         layout.addWidget(self.cover_box, 1)
@@ -3728,12 +3800,18 @@ class ArtworkPanel(QFrame):
         self.warn_label.setVisible(False)
         layout.addWidget(self.warn_label)
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(5)
+        btn_grid = QGridLayout()
+        btn_grid.setContentsMargins(0, 0, 0, 0)
+        btn_grid.setSpacing(5)
         self.set_btn = QPushButton("Set Art...")
         self.set_btn.setIcon(ui_icon("insert-image", QStyle.StandardPixmap.SP_DialogOpenButton))
         self.set_btn.setToolTip("Embed or replace cover art on selected song(s)")
         self.set_btn.clicked.connect(self.set_art_clicked.emit)
+
+        self.paste_btn = QPushButton("Paste")
+        self.paste_btn.setIcon(ui_icon("edit-paste", QStyle.StandardPixmap.SP_FileDialogContentsView))
+        self.paste_btn.setToolTip("Paste cover art from clipboard (Ctrl+V)")
+        self.paste_btn.clicked.connect(self.paste_art_clicked.emit)
 
         self.remove_btn = QPushButton("Remove")
         self.remove_btn.setIcon(ui_icon("edit-delete", QStyle.StandardPixmap.SP_TrashIcon))
@@ -3745,10 +3823,11 @@ class ArtworkPanel(QFrame):
         self.export_btn.setToolTip("Save embedded cover art to an image file")
         self.export_btn.clicked.connect(self.export_art_clicked.emit)
 
-        btn_row.addWidget(self.set_btn)
-        btn_row.addWidget(self.remove_btn)
-        btn_row.addWidget(self.export_btn)
-        layout.addLayout(btn_row)
+        btn_grid.addWidget(self.set_btn, 0, 0)
+        btn_grid.addWidget(self.paste_btn, 0, 1)
+        btn_grid.addWidget(self.remove_btn, 1, 0)
+        btn_grid.addWidget(self.export_btn, 1, 1)
+        layout.addLayout(btn_grid)
 
         self.update_for_selection([], None)
 
@@ -3774,6 +3853,7 @@ class ArtworkPanel(QFrame):
             self.warn_label.set_full_text("")
             self.warn_label.setVisible(False)
             self.set_btn.setEnabled(False)
+            self.paste_btn.setEnabled(False)
             self.remove_btn.setEnabled(False)
             self.export_btn.setEnabled(False)
             return
@@ -3821,12 +3901,13 @@ class ArtworkPanel(QFrame):
             self.warn_label.setVisible(False)
             self.cover_box.set_cover_pixmap(
                 None,
-                "No Embedded Artwork\n(Drop image or click Set Art...)",
+                "No Embedded Artwork\n(Drop image, Paste, or click Set Art...)",
                 "⚠ Missing cover artwork\nRecommended: 1:1 square JPEG/PNG (500–3000 px, ≤2 MB)",
             )
             self.spec_label.setText("No embedded artwork")
 
         self.set_btn.setEnabled(len(eff_tracks) > 0)
+        self.paste_btn.setEnabled(len(eff_tracks) > 0)
         any_has_cover = (payload is not None) or any(t.has_cover for t in eff_tracks)
         self.remove_btn.setEnabled(any_has_cover)
         self.export_btn.setEnabled(payload is not None)
@@ -4470,6 +4551,7 @@ class MainWindow(QMainWindow):
 
         self.artwork_panel = ArtworkPanel()
         self.artwork_panel.set_art_clicked.connect(self.prompt_and_set_artwork)
+        self.artwork_panel.paste_art_clicked.connect(self.paste_artwork_from_clipboard)
         self.artwork_panel.set_art_from_file.connect(self.set_artwork_from_path)
         self.artwork_panel.remove_art_clicked.connect(self.remove_selected_artwork)
         self.artwork_panel.export_art_clicked.connect(self.export_current_artwork)
@@ -4620,6 +4702,10 @@ class MainWindow(QMainWindow):
         copy_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         copy_shortcut.activated.connect(self.copy_current_cell)
 
+        remove_list_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.table)
+        remove_list_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        remove_list_shortcut.activated.connect(self.remove_selected_from_list)
+
         del_table_shortcut = QShortcut(QKeySequence("Ctrl+Del"), self.table)
         del_table_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         del_table_shortcut.activated.connect(self.trash_selected_tracks)
@@ -4638,6 +4724,9 @@ class MainWindow(QMainWindow):
 
         redo_shortcut_y = QShortcut(QKeySequence("Ctrl+Y"), self)
         redo_shortcut_y.activated.connect(self._on_redo_shortcut)
+
+        paste_shortcut = QShortcut(QKeySequence("Ctrl+V"), self)
+        paste_shortcut.activated.connect(self._on_paste_shortcut)
 
         crate_shortcut = QShortcut(QKeySequence("Ctrl+D"), self)
         crate_shortcut.activated.connect(self.add_selected_to_crate)
@@ -5494,6 +5583,12 @@ class MainWindow(QMainWindow):
     def open_in_external_app(self, track: Track):
         QDesktopServices.openUrl(QUrl.fromLocalFile(track.abs_path))
 
+    def open_containing_folder(self, track: Track):
+        if not reveal_file_in_file_manager(track.abs_path):
+            QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(Path(track.abs_path).parent))
+            )
+
     # --- Web Release Date Lookup & Clipboard Helpers ---
 
     def lookup_track_on_web(self, track: Track, provider: str = "google"):
@@ -5576,11 +5671,7 @@ class MainWindow(QMainWindow):
 
         open_dir_act = QAction("Open Containing Folder", self)
         open_dir_act.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
-        open_dir_act.triggered.connect(
-            lambda: QDesktopServices.openUrl(
-                QUrl.fromLocalFile(str(Path(track.abs_path).parent))
-            )
-        )
+        open_dir_act.triggered.connect(lambda: self.open_containing_folder(track))
         menu.addAction(open_dir_act)
 
         menu.addSeparator()
@@ -5659,6 +5750,11 @@ class MainWindow(QMainWindow):
         set_art_act.triggered.connect(self.prompt_and_set_artwork)
         menu.addAction(set_art_act)
 
+        paste_art_act = QAction("Paste Cover Artwork", self)
+        paste_art_act.setIcon(ui_icon("edit-paste", QStyle.StandardPixmap.SP_FileDialogContentsView))
+        paste_art_act.triggered.connect(self.paste_artwork_from_clipboard)
+        menu.addAction(paste_art_act)
+
         if track.has_cover or any(t.has_cover for t in self.selected_tracks()):
             rem_art_act = QAction("Remove Cover Artwork...", self)
             rem_art_act.triggered.connect(self.remove_selected_artwork)
@@ -5677,6 +5773,13 @@ class MainWindow(QMainWindow):
         move_files_act = QAction("Move Selected Files (Verified)...", self)
         move_files_act.triggered.connect(lambda: self.open_transfer_dialog("move"))
         menu.addAction(move_files_act)
+
+        remove_list_act = QAction("Remove (from list only)\tDel", self)
+        remove_list_act.setIcon(
+            ui_icon("list-remove", QStyle.StandardPixmap.SP_DialogDiscardButton)
+        )
+        remove_list_act.triggered.connect(self.remove_selected_from_list)
+        menu.addAction(remove_list_act)
 
         trash_files_act = QAction("Move Selected to Trash...\tCtrl+Del", self)
         trash_files_act.setIcon(ui_icon("user-trash", QStyle.StandardPixmap.SP_TrashIcon))
@@ -5712,6 +5815,7 @@ class MainWindow(QMainWindow):
         self._sync_right_sidebar_visibility()
         if checked:
             self._refresh_artwork_panel()
+            self.artwork_panel.setFocus(Qt.FocusReason.OtherFocusReason)
         self._schedule_ui_state_save()
 
     def _on_toggle_crate(self, checked: bool):
@@ -5848,6 +5952,34 @@ class MainWindow(QMainWindow):
         self.settings.setValue("last_artwork_dir", str(img_path.parent))
         self.set_artwork_from_path(img_path)
 
+    def _apply_artwork_payload(self, payload: ArtworkPayload, source_label: str):
+        tracks = self.selected_tracks()
+        if not tracks:
+            cur = self.current_or_first_selected_track()
+            if cur and not self.model.is_trashed(cur.abs_path):
+                tracks = [cur]
+        if not tracks:
+            return
+
+        if len(tracks) > 1:
+            ans = QMessageBox.question(
+                self,
+                "Embed Cover Artwork",
+                f"Embed {source_label} ({payload.width}×{payload.height} {payload.format_label}) "
+                f"into all <b>{len(tracks)}</b> selected songs?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
+        self._start_metadata_write(
+            tracks=tracks,
+            label="Embedding Cover Artwork",
+            artwork_mode="set",
+            artwork_payload=payload,
+        )
+
     def set_artwork_from_path(self, img_path: Path):
         tracks = self.selected_tracks()
         if not tracks:
@@ -5863,24 +5995,61 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Invalid Image", str(exc))
             return
 
-        if len(tracks) > 1:
-            ans = QMessageBox.question(
-                self,
-                "Embed Cover Artwork",
-                f"Embed '{img_path.name}' ({payload.width}×{payload.height} {payload.format_label}) "
-                f"into all <b>{len(tracks)}</b> selected songs?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
+        self._apply_artwork_payload(payload, f"'{img_path.name}'")
 
-        self._start_metadata_write(
-            tracks=tracks,
-            label="Embedding Cover Artwork",
-            artwork_mode="set",
-            artwork_payload=payload,
-        )
+    def paste_artwork_from_clipboard(self):
+        tracks = self.selected_tracks()
+        if not tracks:
+            cur = self.current_or_first_selected_track()
+            if cur and not self.model.is_trashed(cur.abs_path):
+                tracks = [cur]
+        if not tracks:
+            QMessageBox.information(self, "No Selection", "Select one or more songs first.")
+            return
+
+        clipboard = QApplication.clipboard()
+        mime_data = clipboard.mimeData() if clipboard is not None else None
+        payload: Optional[ArtworkPayload] = None
+        source_label = "clipboard image"
+
+        try:
+            # 1. Copied local image file URL (e.g. Ctrl+C in Dolphin)
+            if mime_data is not None and mime_data.hasUrls():
+                for url in mime_data.urls():
+                    if url.isLocalFile():
+                        p = Path(url.toLocalFile())
+                        if p.is_file() and p.suffix.lower() in ArtworkPanel.SUPPORTED_IMAGE_EXTS:
+                            payload = prepare_artwork_payload(p)
+                            source_label = f"'{p.name}'"
+                            break
+
+            # 2. Raw JPEG / PNG bytes directly in clipboard MIME data
+            if payload is None and mime_data is not None:
+                for mime_fmt in ("image/jpeg", "image/png"):
+                    if mime_data.hasFormat(mime_fmt):
+                        raw = bytes(mime_data.data(mime_fmt))
+                        if raw:
+                            payload = prepare_artwork_payload_from_bytes(raw, source_name="clipboard")
+                            break
+
+            # 3. Decoded QImage from clipboard (screenshots, browser "Copy Image", etc.)
+            if payload is None and clipboard is not None:
+                img = clipboard.image()
+                if not img.isNull():
+                    payload = prepare_artwork_payload_from_image(img)
+        except Exception as exc:
+            QMessageBox.critical(self, "Invalid Clipboard Image", str(exc))
+            return
+
+        if payload is None:
+            QMessageBox.information(
+                self,
+                "No Image in Clipboard",
+                "The clipboard does not contain an image or image file.",
+            )
+            return
+
+        self._apply_artwork_payload(payload, source_label)
 
     def remove_selected_artwork(self):
         tracks = self.selected_tracks()
@@ -5969,10 +6138,18 @@ class MainWindow(QMainWindow):
             for trk in tracks:
                 prev_map: dict[str, str] = {}
                 for field_name in tag_changes:
-                    if field_name == "year":
-                        prev_map[field_name] = trk.raw_date or (str(trk.year) if trk.year else "")
+                    if field_name in ("date", "year"):
+                        prev_map[field_name] = trk.raw_date or (
+                            str(trk.year) if trk.year is not None else ""
+                        )
                     elif field_name == "track_num":
-                        prev_map[field_name] = str(trk.track_num) if trk.track_num else ""
+                        prev_map[field_name] = (
+                            str(trk.track_num) if trk.track_num is not None else ""
+                        )
+                    elif field_name == "disc_num":
+                        prev_map[field_name] = (
+                            str(trk.disc_num) if trk.disc_num is not None else ""
+                        )
                     else:
                         prev_map[field_name] = str(getattr(trk, field_name, "") or "")
                 before_tags[trk.abs_path] = prev_map
@@ -6127,6 +6304,42 @@ class MainWindow(QMainWindow):
         self._refresh_artwork_panel()
         self.statusBar().showMessage("Cleared scanned track list (The Crate was kept).", 3000)
 
+    def remove_selected_from_list(self):
+        if self.table.state() == QAbstractItemView.State.EditingState:
+            return
+        tracks = self.selected_tracks(include_trashed=True)
+        if not tracks:
+            return
+
+        sel_rows = [idx.row() for idx in self.table.selectionModel().selectedRows()]
+        first_proxy_row = min(sel_rows) if sel_rows else 0
+
+        before = list(self.model.all_tracks())
+        paths_to_remove = {t.abs_path for t in tracks}
+        self.model.remove_by_paths(paths_to_remove)
+        after = list(self.model.all_tracks())
+
+        self._record_undo(
+            MainListSnapshotAction(
+                label=f"Remove {len(tracks)} song(s) from main list",
+                before=before,
+                after=after,
+            )
+        )
+        self._refresh_filter_combos_from_model()
+        self.proxy.invalidate()
+
+        remaining = self.proxy.rowCount()
+        if remaining > 0:
+            next_row = min(first_proxy_row, remaining - 1)
+            self.table.selectRow(next_row)
+
+        self.update_stats()
+        self._refresh_artwork_panel()
+        self.statusBar().showMessage(
+            f"Removed {len(tracks)} song(s) from list (files untouched on disk).", 3000
+        )
+
     def _refresh_undo_buttons(self):
         can_u = self.undo_manager.can_undo()
         can_r = self.undo_manager.can_redo()
@@ -6167,6 +6380,17 @@ class MainWindow(QMainWindow):
             fw.redo()
             return
         self.redo_last_action()
+
+    def _on_paste_shortcut(self):
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit):
+            fw.paste()
+            return
+        if isinstance(fw, QPlainTextEdit):
+            fw.paste()
+            return
+        if self.artwork_panel.isVisible() and self.artwork_panel.paste_btn.isEnabled():
+            self.paste_artwork_from_clipboard()
 
     def _apply_undo_or_redo(self, action: UndoAction, is_undo: bool):
         verb = "Undid" if is_undo else "Redid"

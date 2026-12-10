@@ -82,13 +82,13 @@ def _detect_mime_from_bytes(raw: bytes, fallback: str = "image/jpeg") -> str:
     return fallback or "image/jpeg"
 
 
-def prepare_artwork_payload(image_path: str | Path) -> ArtworkPayload:
-    """Loads an image file and normalizes to lossless JPEG or PNG bytes for embedding."""
-    p = Path(image_path).expanduser()
-    raw = p.read_bytes()
+def prepare_artwork_payload_from_bytes(
+    raw: bytes, source_name: str = "clipboard"
+) -> ArtworkPayload:
+    """Validates image bytes and normalizes to JPEG or PNG bytes for embedding."""
     img = QImage.fromData(raw)
     if img.isNull() or img.width() <= 0 or img.height() <= 0:
-        raise ValueError(f"Unsupported or unreadable image file: {p.name}")
+        raise ValueError(f"Unsupported or unreadable image: {source_name}")
 
     mime = _detect_mime_from_bytes(raw, fallback="")
     depth = 32 if img.hasAlphaChannel() else 24
@@ -101,7 +101,7 @@ def prepare_artwork_payload(image_path: str | Path) -> ArtworkPayload:
         qbuf = QBuffer()
         qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
         if not img.save(qbuf, "PNG"):
-            raise ValueError(f"Could not encode image as PNG: {p.name}")
+            raise ValueError(f"Could not encode image as PNG: {source_name}")
         out_bytes = bytes(qbuf.data())
         out_mime = "image/png"
 
@@ -112,6 +112,45 @@ def prepare_artwork_payload(image_path: str | Path) -> ArtworkPayload:
         height=img.height(),
         depth=depth,
     )
+
+
+def prepare_artwork_payload_from_image(img: QImage) -> ArtworkPayload:
+    """Encodes an in-memory QImage (e.g. from clipboard) to PNG or JPEG bytes."""
+    if img.isNull() or img.width() <= 0 or img.height() <= 0:
+        raise ValueError("Clipboard does not contain a valid image.")
+
+    has_alpha = img.hasAlphaChannel()
+    depth = 32 if has_alpha else 24
+
+    qbuf = QBuffer()
+    qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+    if not img.save(qbuf, "PNG"):
+        raise ValueError("Could not encode clipboard image as PNG.")
+    out_bytes = bytes(qbuf.data())
+    out_mime = "image/png"
+
+    # For large opaque images (e.g. high-res screenshots), fall back to high-quality JPEG
+    if not has_alpha and len(out_bytes) > 1500 * 1024:
+        jbuf = QBuffer()
+        jbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+        if img.save(jbuf, "JPEG", 92):
+            out_bytes = bytes(jbuf.data())
+            out_mime = "image/jpeg"
+
+    return ArtworkPayload(
+        data=out_bytes,
+        mime=out_mime,
+        width=img.width(),
+        height=img.height(),
+        depth=depth,
+    )
+
+
+def prepare_artwork_payload(image_path: str | Path) -> ArtworkPayload:
+    """Loads an image file and normalizes to lossless JPEG or PNG bytes for embedding."""
+    p = Path(image_path).expanduser()
+    raw = p.read_bytes()
+    return prepare_artwork_payload_from_bytes(raw, source_name=p.name)
 
 
 def extract_track_artwork(filepath: str | Path) -> Optional[ArtworkPayload]:
