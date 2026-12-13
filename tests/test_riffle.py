@@ -1,3 +1,4 @@
+import dataclasses
 import os
 import sys
 import tempfile
@@ -776,7 +777,8 @@ class TestThumbnailAndDialogRegressions(unittest.TestCase):
             app.processEvents()
 
             # Hide the Artwork sidebar: thumbnail must STILL update on selection change
-            win.toggle_artwork_btn.setChecked(False)
+            win.set_artwork_panel_visible(False)
+            self.assertFalse(hasattr(win, "toggle_artwork_btn"))
             self.assertFalse(win.artwork_panel.isVisible())
 
             def select_path(p: str):
@@ -812,9 +814,9 @@ class TestThumbnailAndDialogRegressions(unittest.TestCase):
             win._schedule_artwork_refresh()
             self.assertTrue(win._artwork_timer.isActive())
 
-            # Clicking the thumbnail opens the Cover Artwork panel (identical to Artwork button)
+            # Clicking the thumbnail opens the Cover Artwork panel
             left_click_thumb()
-            self.assertTrue(win.toggle_artwork_btn.isChecked())
+            self.assertTrue(win._artwork_visible)
             self.assertTrue(win.artwork_panel.isVisible())
             self.assertIsNotNone(win.artwork_panel.current_payload)
             self.assertEqual(
@@ -824,7 +826,7 @@ class TestThumbnailAndDialogRegressions(unittest.TestCase):
 
             # Clicking again hides the Cover Artwork panel
             left_click_thumb()
-            self.assertFalse(win.toggle_artwork_btn.isChecked())
+            self.assertFalse(win._artwork_visible)
             self.assertFalse(win.artwork_panel.isVisible())
 
             # Track without artwork -> placeholder, AND click STILL opens Cover Artwork panel!
@@ -833,7 +835,7 @@ class TestThumbnailAndDialogRegressions(unittest.TestCase):
             win._refresh_artwork_panel()
             self.assertIsNone(win.artwork_thumb._orig_pixmap)
             left_click_thumb()
-            self.assertTrue(win.toggle_artwork_btn.isChecked())
+            self.assertTrue(win._artwork_visible)
             self.assertTrue(win.artwork_panel.isVisible())
             self.assertIsNone(win.artwork_panel.current_payload)
             win.close()
@@ -945,13 +947,13 @@ class TestEightPolishImprovementsAndHeightBug(unittest.TestCase):
             w1.right_sidebar.setSizes([280, 320])
             w1._on_right_splitter_moved(0, 1)
 
-            # Hide both Artwork & Crate, then click Artwork -> sidebar restores last width (~465)
-            w1.toggle_artwork_btn.setChecked(False)
+            # Hide both Artwork & Crate, then open Artwork -> sidebar restores last width (~465)
+            w1.set_artwork_panel_visible(False)
             w1.toggle_crate_btn.setChecked(False)
             app.processEvents()
             self.assertFalse(w1.right_sidebar.isVisible())
 
-            w1.toggle_artwork_btn.setChecked(True)
+            w1.set_artwork_panel_visible(True)
             app.processEvents()
             self.assertTrue(w1.right_sidebar.isVisible())
             self.assertAlmostEqual(w1.splitter.sizes()[1], 465, delta=15)
@@ -2166,7 +2168,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             win = MainWindow(settings=settings)
             win.library_root = str(root)
             win.show()
-            win.toggle_artwork_btn.setChecked(True)
+            win.set_artwork_panel_visible(True)
             app.processEvents()
             self.assertFalse(win.artwork_panel.paste_btn.isEnabled())
 
@@ -2291,6 +2293,753 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
                 patch("riffle.file_ops.shutil.which", return_value=None),
             ):
                 self.assertFalse(reveal_file_in_file_manager(audio_file))
+
+    def test_organizer_pattern_evaluation_puddletag_compat(self):
+        from riffle.organizer import evaluate_pattern
+
+        trk = Track(
+            abs_path="/tmp/incoming/raw_track.flac",
+            rel_path="raw_track.flac",
+            title="Back In Black",
+            artist="AC/DC",
+            album_artist="AC/DC",
+            album="Back In Black: Remastered",
+            composer="",
+            genre="Hard Rock",
+            language="English",
+            comment="",
+            year=1980,
+            raw_date="1980-07-25",
+            track_num=6,
+            disc_num=1,
+            fmt="FLAC",
+            is_lossless=True,
+            is_hires=False,
+            bitrate=1000,
+            sample_rate=44100,
+            bit_depth=16,
+            duration=255,
+            size=20_000_000,
+            has_cover=True,
+        )
+
+        # 1. Exact Puddletag absolute formula
+        ev_abs = evaluate_pattern(
+            "/home/pavel/Music/Library/%artist%/%album%/$num(%track%,2) - %title% - %artist%",
+            trk,
+            base_dir="/ignored",
+        )
+        self.assertTrue(ev_abs.is_absolute)
+        self.assertEqual(ev_abs.missing_tags, [])
+        self.assertEqual(
+            ev_abs.dst,
+            Path(
+                "/home/pavel/Music/Library/AC_DC/Back In Black_ Remastered/06 - Back In Black - AC_DC.flac"
+            ),
+        )
+
+        # 2. Two-box relative formula + base_dir
+        ev_rel = evaluate_pattern(
+            "$if2(%albumartist%,%artist%)/%year% - %album%/$num(%track%,2) - $lower(%title%)",
+            trk,
+            base_dir="/music/lib",
+        )
+        self.assertFalse(ev_rel.is_absolute)
+        self.assertEqual(ev_rel.missing_tags, [])
+        self.assertEqual(
+            ev_rel.dst,
+            Path("/music/lib/AC_DC/1980 - Back In Black_ Remastered/06 - back in black.flac"),
+        )
+
+        # 3. Optional [...] suppresses missing tag; required tag outside [...] reports missing
+        trk_missing = dataclasses.replace(trk, track_num=None, album="")
+        ev_opt = evaluate_pattern(
+            "%artist%/[$num(%track%,2) - ]%title%",
+            trk_missing,
+            base_dir="/music/lib",
+        )
+        self.assertEqual(ev_opt.missing_tags, [])
+        self.assertEqual(ev_opt.dst, Path("/music/lib/AC_DC/Back In Black.flac"))
+
+        ev_req = evaluate_pattern(
+            "%artist%/%album%/$num(%track%,2) - %title%",
+            trk_missing,
+            base_dir="/music/lib",
+        )
+        self.assertEqual(ev_req.missing_tags, ["album", "track"])
+
+    def test_organizer_plan_conflicts_and_companions(self):
+        from riffle.organizer import build_organize_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "staging" / "alb1"
+            src_dir.mkdir(parents=True)
+            f1 = src_dir / "a.wav"
+            f2 = src_dir / "b.wav"
+            _write_silent_wav(f1, seconds=1)
+            _write_silent_wav(f2, seconds=1)
+            cover = src_dir / "cover.jpg"
+            cover.write_bytes(b"\xff\xd8\xff\xe0jpg")
+            lrc = src_dir / "a.lrc"
+            lrc.write_text("[00:00.00]Hello\n", encoding="utf-8")
+
+            def _mk_trk(path: Path, title: str, track_num: Optional[int], album: str = "Album A") -> Track:
+                return Track(
+                    abs_path=str(path),
+                    rel_path=path.name,
+                    title=title,
+                    artist="Artist X",
+                    album_artist="Artist X",
+                    album=album,
+                    composer="",
+                    genre="Rock",
+                    language="English",
+                    comment="",
+                    year=2022,
+                    raw_date="2022",
+                    track_num=track_num,
+                    disc_num=1,
+                    fmt="WAV",
+                    is_lossless=True,
+                    is_hires=False,
+                    bitrate=1411,
+                    sample_rate=44100,
+                    bit_depth=16,
+                    duration=1,
+                    size=path.stat().st_size,
+                    has_cover=False,
+                )
+
+            lib_dir = root / "library"
+            t1 = _mk_trk(f1, "Same Title", 1)
+            t2 = _mk_trk(f2, "Same Title", 1)  # Duplicate target!
+
+            # Conflict policy = skip
+            plan_skip = build_organize_plan(
+                [t1, t2],
+                base_dir=lib_dir,
+                pattern="%artist%/%album%/$num(%track%,2) - %title%",
+                collision_policy="skip",
+                move_companions=True,
+            )
+            self.assertEqual(plan_skip.items[0].status, "move")
+            self.assertEqual(plan_skip.items[1].status, "conflict")
+            self.assertTrue(plan_skip.has_warnings)
+            # Because t2 is NOT moving, an audio file remains in src_dir -> companions must NOT move
+            self.assertEqual(plan_skip.companions, [])
+
+            # Conflict policy = rename -> both move to same destination -> companions ARE planned
+            plan_ren = build_organize_plan(
+                [t1, t2],
+                base_dir=lib_dir,
+                pattern="%artist%/%album%/$num(%track%,2) - %title%",
+                collision_policy="rename",
+                move_companions=True,
+            )
+            self.assertFalse(plan_ren.has_warnings)
+            self.assertEqual(plan_ren.items[0].status, "move")
+            self.assertEqual(plan_ren.items[1].status, "move")
+            self.assertTrue(str(plan_ren.items[1].dst).endswith("01 - Same Title (1).wav"))
+            self.assertEqual(sorted(c.src.name for c in plan_ren.companions), ["a.lrc", "cover.jpg"])
+
+    def test_organizer_worker_move_companions_and_strict_empty_prune(self):
+        from riffle.organizer import OrganizeWorker, build_organize_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staging = root / "staging"
+            lib_dir = root / "library"
+            lib_dir.mkdir()
+
+            # Folder 1: audio + companion cover.jpg -> after moving, both OldAlbum and OldArtist should be pruned
+            alb1 = staging / "OldArtist" / "OldAlbum"
+            alb1.mkdir(parents=True)
+            f1 = alb1 / "raw1.wav"
+            _write_silent_wav(f1, seconds=1)
+            (alb1 / "cover.jpg").write_bytes(b"cover-bytes")
+
+            # Folder 2: audio + non-companion unknown file keep.bin -> folder is NOT empty so must stay!
+            alb2 = staging / "KeepArtist" / "KeepAlbum"
+            alb2.mkdir(parents=True)
+            f2 = alb2 / "raw2.wav"
+            _write_silent_wav(f2, seconds=1)
+            keep_file = alb2 / "keep.bin"
+            keep_file.write_bytes(b"important")
+
+            def _mk(path: Path, artist: str, album: str, title: str, num: int) -> Track:
+                return Track(
+                    abs_path=str(path),
+                    rel_path=path.name,
+                    title=title,
+                    artist=artist,
+                    album_artist=artist,
+                    album=album,
+                    composer="",
+                    genre="",
+                    language="",
+                    comment="",
+                    year=2021,
+                    raw_date="2021",
+                    track_num=num,
+                    disc_num=1,
+                    fmt="WAV",
+                    is_lossless=True,
+                    is_hires=False,
+                    bitrate=1411,
+                    sample_rate=44100,
+                    bit_depth=16,
+                    duration=1,
+                    size=path.stat().st_size,
+                    has_cover=False,
+                )
+
+            t1 = _mk(f1, "Pink Floyd", "Animals", "Dogs", 2)
+            t2 = _mk(f2, "Miles Davis", "Bitches Brew", "Pharaoh's Dance", 1)
+
+            plan = build_organize_plan(
+                [t1, t2],
+                base_dir=lib_dir,
+                pattern="%artist%/%album%/$num(%track%,2) - %title% - %artist%",
+                mode="move",
+                move_companions=True,
+            )
+            results = []
+            worker = OrganizeWorker(
+                plan=plan,
+                mode="move",
+                prune_empty=True,
+                protected_roots=[staging, lib_dir],
+            )
+            worker.finished_organize.connect(results.append)
+            worker.run()  # synchronous in test thread
+
+            self.assertEqual(len(results), 1)
+            res = results[0]
+            self.assertEqual(res.succeeded, 2)
+            self.assertEqual(res.failed, 0)
+            self.assertTrue(
+                (lib_dir / "Pink Floyd" / "Animals" / "02 - Dogs - Pink Floyd.wav").is_file()
+            )
+            self.assertTrue((lib_dir / "Pink Floyd" / "Animals" / "cover.jpg").is_file())
+            self.assertTrue(
+                (
+                    lib_dir / "Miles Davis" / "Bitches Brew" / "01 - Pharaoh's Dance - Miles Davis.wav"
+                ).is_file()
+            )
+
+            # Empty nested folders pruned, protected staging root preserved
+            self.assertFalse(alb1.exists())
+            self.assertFalse((staging / "OldArtist").exists())
+            self.assertTrue(staging.is_dir())
+
+            # Non-empty folder with keep.bin MUST NOT be deleted
+            self.assertTrue(alb2.is_dir())
+            self.assertTrue(keep_file.is_file())
+
+    def test_tag_to_file_quick_mode_and_undo_redo_headless(self):
+        from unittest.mock import patch
+        from riffle.app import TagToFileDialog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staging = root / "staging"
+            lib_dir = root / "library"
+            alb_dir = staging / "Unsorted"
+            alb_dir.mkdir(parents=True)
+            lib_dir.mkdir()
+
+            f1 = alb_dir / "track01.wav"
+            _write_silent_wav(f1, seconds=1)
+            cover = alb_dir / "cover.jpg"
+            cover.write_bytes(b"art")
+
+            trk = Track(
+                abs_path=str(f1.resolve()),
+                rel_path="Unsorted/track01.wav",
+                title="Time",
+                artist="Pink Floyd",
+                album_artist="Pink Floyd",
+                album="DSOTM",
+                composer="",
+                genre="Rock",
+                language="English",
+                comment="",
+                year=1973,
+                raw_date="1973",
+                track_num=4,
+                disc_num=1,
+                fmt="WAV",
+                is_lossless=True,
+                is_hires=False,
+                bitrate=1411,
+                sample_rate=44100,
+                bit_depth=16,
+                duration=1,
+                size=f1.stat().st_size,
+                has_cover=False,
+            )
+
+            settings = QSettings(str(root / "org.ini"), QSettings.Format.IniFormat)
+            settings.setValue("organize_base_dir", str(lib_dir))
+            settings.setValue(
+                "organize_pattern", "%artist%/%album%/$num(%track%,2) - %title% - %artist%"
+            )
+
+            win = MainWindow(settings=settings)
+            win.library_root = str(staging)
+            win.model.set_tracks([trk])
+            win.crate_panel.add_tracks([trk])
+            win.undo_manager.clear()
+            win._refresh_undo_buttons()
+            win.table.selectRow(0)
+
+            # 1. Quick Tag -> File runs cleanly without opening dialog
+            with patch.object(win, "open_tag_to_file_dialog") as mock_open:
+                win.run_quick_tag_to_file()
+                mock_open.assert_not_called()
+                self.assertIsNotNone(win.organize_worker)
+                win.organize_worker.wait(5000)
+                app.processEvents()
+
+            expected_dst = (
+                lib_dir / "Pink Floyd" / "DSOTM" / "04 - Time - Pink Floyd.wav"
+            ).resolve()
+            self.assertTrue(expected_dst.is_file())
+            self.assertTrue((lib_dir / "Pink Floyd" / "DSOTM" / "cover.jpg").is_file())
+            self.assertFalse(alb_dir.exists())  # empty folder pruned
+
+            # Track stays in main table & Crate with updated path
+            self.assertEqual(len(win.model.active_tracks()), 1)
+            self.assertEqual(win.model.active_tracks()[0].abs_path, str(expected_dst))
+            self.assertEqual(win.crate_panel.tracks()[0].abs_path, str(expected_dst))
+            self.assertTrue(win.undo_btn.isEnabled())
+
+            # 2. Undo moves track & companion back and prunes newly created empty folders
+            win.undo_last_action()
+            if win._undo_organize_worker is not None:
+                win._undo_organize_worker.wait(5000)
+            app.processEvents()
+            self.assertTrue(f1.is_file())
+            self.assertTrue(cover.is_file())
+            self.assertFalse(expected_dst.exists())
+            self.assertFalse((lib_dir / "Pink Floyd").exists())
+            self.assertEqual(win.model.active_tracks()[0].abs_path, str(f1.resolve()))
+
+            # 3. Redo moves track & companion forward again
+            win.redo_last_action()
+            if win._undo_organize_worker is not None:
+                win._undo_organize_worker.wait(5000)
+            app.processEvents()
+            self.assertTrue(expected_dst.is_file())
+            self.assertTrue((lib_dir / "Pink Floyd" / "DSOTM" / "cover.jpg").is_file())
+            self.assertFalse(alb_dir.exists())
+
+            # 4. Quick Tag -> File with missing tag pauses and opens Preview dialog with warning banner
+            missing_trk = dataclasses.replace(win.model.active_tracks()[0], album="")
+            win.model.set_tracks([missing_trk])
+            win.table.selectRow(0)
+            with patch.object(win, "open_tag_to_file_dialog") as mock_open:
+                win.run_quick_tag_to_file()
+                mock_open.assert_called_once()
+                banner = mock_open.call_args.kwargs.get("warning_banner", "")
+                self.assertIn("missing tag", banner.lower())
+
+            # 5. TagToFileDialog preview shows Missing Tag row unchecked
+            dlg = TagToFileDialog(
+                tracks=[missing_trk],
+                settings=settings,
+                library_root=str(staging),
+                warning_banner="Missing tag warning",
+            )
+            self.assertEqual(dlg.preview_table.rowCount(), 1)
+            self.assertEqual(dlg.preview_table.item(0, 1).text(), "Missing Tag")
+            self.assertFalse(dlg.apply_btn.isEnabled())
+            dlg.close()
+            win.close()
+
+    def test_edit_artist_then_tag_to_file_rapid_double_undo_and_redo(self):
+        from riffle.scanner import read_track_metadata
+        from riffle.tag_editor import atomic_update_track_tags
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Library"
+            alb = lib / "OldArtist" / "MyAlbum"
+            alb.mkdir(parents=True)
+            f = alb / "01 - Song - OldArtist.wav"
+            _write_silent_wav(f, seconds=1)
+
+            trk = read_track_metadata(f, lib)
+            trk = atomic_update_track_tags(
+                trk,
+                {"artist": "OldArtist", "album": "MyAlbum", "title": "Song", "track_num": "1"},
+                lib,
+            )
+
+            settings = QSettings(str(root / "rapid_undo.ini"), QSettings.Format.IniFormat)
+            settings.setValue("organize_base_dir", str(lib))
+            settings.setValue(
+                "organize_pattern", "%artist%/%album%/$num(%track%,2) - %title% - %artist%"
+            )
+
+            win = MainWindow(settings=settings)
+            win.library_root = str(lib)
+            win.model.set_tracks([trk])
+            win.table.selectRow(0)
+
+            # 1. Edit Artist -> NewArtist
+            win._start_metadata_write([trk], "Edit Artist", tag_changes={"artist": "NewArtist"})
+            win.meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.model.active_tracks()[0].artist, "NewArtist")
+
+            # 2. Run Quick Tag -> File (moves file to NewArtist/MyAlbum/01 - Song - NewArtist.wav)
+            win.table.selectRow(0)
+            win.run_quick_tag_to_file()
+            win.organize_worker.wait(5000)
+            app.processEvents()
+            moved_path = (lib / "NewArtist" / "MyAlbum" / "01 - Song - NewArtist.wav").resolve()
+            self.assertTrue(moved_path.is_file())
+            self.assertEqual(win.model.active_tracks()[0].abs_path, str(moved_path))
+
+            # 3. Rapid double Undo (without waiting between 1st and 2nd Undo)
+            win.undo_last_action()
+            win.undo_last_action()
+            # Drain both background workers
+            for _ in range(20):
+                if win._undo_organize_worker is not None:
+                    win._undo_organize_worker.wait(5000)
+                if win._undo_meta_worker is not None:
+                    win._undo_meta_worker.wait(5000)
+                app.processEvents()
+                if not win._is_undo_worker_busy() and not win._pending_undo_ops:
+                    break
+
+            self.assertTrue(f.is_file())
+            self.assertFalse(moved_path.exists())
+            self.assertEqual(win.model.active_tracks()[0].abs_path, str(f.resolve()))
+            self.assertEqual(win.model.active_tracks()[0].artist, "OldArtist")
+
+            # 4. Rapid double Redo -> restores NewArtist tag AND moved path
+            win.redo_last_action()
+            win.redo_last_action()
+            for _ in range(20):
+                if win._undo_meta_worker is not None:
+                    win._undo_meta_worker.wait(5000)
+                if win._undo_organize_worker is not None:
+                    win._undo_organize_worker.wait(5000)
+                app.processEvents()
+                if not win._is_undo_worker_busy() and not win._pending_undo_ops:
+                    break
+
+            self.assertTrue(moved_path.is_file())
+            self.assertEqual(win.model.active_tracks()[0].abs_path, str(moved_path))
+            self.assertEqual(win.model.active_tracks()[0].artist, "NewArtist")
+            win.close()
+
+    def test_custom_google_search_query_dialog_and_presets(self):
+        from unittest.mock import patch
+        from PyQt6.QtGui import QDesktopServices
+        from riffle.app import (
+            GoogleSearchDialog,
+            build_custom_google_query,
+            build_web_lookup_url,
+        )
+
+        trk = Track(
+            abs_path="/lib/Pink Floyd/DSOTM/04 - Time.flac",
+            rel_path="Pink Floyd/DSOTM/04 - Time.flac",
+            title="Time",
+            artist="Pink Floyd",
+            album_artist="Pink Floyd",
+            album="The Dark Side of the Moon",
+            composer="Roger Waters",
+            genre="Progressive Rock",
+            language="English",
+            comment="",
+            year=1973,
+            raw_date="1973-03-01",
+            track_num=4,
+            disc_num=1,
+            fmt="FLAC",
+            is_lossless=True,
+            is_hires=False,
+            bitrate=950,
+            sample_rate=44100,
+            bit_depth=16,
+            duration=413,
+            size=40_000_000,
+            has_cover=True,
+        )
+
+        # 1. Custom %tag% + free text evaluation
+        self.assertEqual(
+            build_custom_google_query(trk, "%artist% - %title% lyrics %year%"),
+            "Pink Floyd - Time lyrics 1973",
+        )
+        # Missing tag cleans up dangling '-' separator
+        trk_no_album = dataclasses.replace(trk, album="")
+        self.assertEqual(
+            build_custom_google_query(trk_no_album, "%artist% - %album% full release date"),
+            "Pink Floyd full release date",
+        )
+        url = build_web_lookup_url(trk, "google", custom_template="%artist% - %title% lyrics")
+        self.assertIn("google.com/search", url.toString())
+        self.assertIn("Pink+Floyd+-+Time+lyrics", url.toString())
+
+        # 2. Dialog preview, tag-chip insertion, preset save, and QSettings persistence
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "gsearch.ini"), QSettings.Format.IniFormat)
+            dlg = GoogleSearchDialog(settings=settings, sample_track=trk)
+            self.assertIn("Pink Floyd - The Dark Side of the Moon full release date", dlg.preview_label.text())
+
+            dlg.template_edit.setText("")
+            dlg._insert_token("%artist%")
+            dlg.template_edit.insert(" - ")
+            dlg._insert_token("%title%")
+            dlg.template_edit.insert(" official video")
+            self.assertIn("Pink Floyd - Time official video", dlg.preview_label.text())
+
+            dlg._finish("search_and_save")
+            self.assertEqual(dlg.chosen_action, "search_and_save")
+            self.assertEqual(
+                settings.value("google_search_template", "", type=str),
+                "%artist% - %title% official video",
+            )
+            dlg.close()
+
+            # 3. MainWindow.lookup_track_on_web uses saved active template and preset override
+            win = MainWindow(settings=settings)
+            opened_urls = []
+            with patch.object(QDesktopServices, "openUrl", side_effect=lambda u: opened_urls.append(u.toString()) or True):
+                win.lookup_track_on_web(trk, "google")
+                win.lookup_track_on_web(trk, "google", custom_template="%composer% %title% chords")
+            self.assertEqual(len(opened_urls), 2)
+            self.assertIn("Pink+Floyd+-+Time+official+video", opened_urls[0])
+            self.assertIn("Roger+Waters+Time+chords", opened_urls[1])
+            win.close()
+
+    def test_organizer_safety_long_utf8_leading_dot_and_symlink_conflict(self):
+        from riffle.organizer import (
+            build_organize_plan,
+            evaluate_pattern,
+            safe_copy_file,
+            safe_move_file,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "in.wav"
+            _write_silent_wav(src, seconds=1)
+
+            # 1. Very long multi-byte UTF-8 title + leading-dot artist
+            long_title = "গান_" + ("অ" * 120)  # 360+ UTF-8 bytes
+            trk = Track(
+                abs_path=str(src),
+                rel_path="in.wav",
+                title=long_title,
+                artist="..HiddenArtist..",
+                album_artist="..HiddenArtist..",
+                album=".SecretAlbum",
+                composer="",
+                genre="",
+                language="",
+                comment="",
+                year=2025,
+                raw_date="2025",
+                track_num=1,
+                disc_num=1,
+                fmt="WAV",
+                is_lossless=True,
+                is_hires=False,
+                bitrate=1411,
+                sample_rate=44100,
+                bit_depth=16,
+                duration=1,
+                size=src.stat().st_size,
+                has_cover=False,
+            )
+            ev = evaluate_pattern("%artist%/%album%/%title%", trk, base_dir=root / "lib")
+            self.assertIsNotNone(ev.dst)
+            assert ev.dst is not None
+            # Leading dots stripped (no hidden dirs/files)
+            self.assertEqual(ev.dst.parent.parent.name, "HiddenArtist")
+            self.assertEqual(ev.dst.parent.name, "SecretAlbum")
+            # Filename stays safely under 255-byte filesystem limit
+            self.assertLessEqual(len(ev.dst.name.encode("utf-8")), 240)
+            self.assertTrue(ev.dst.name.endswith(".wav"))
+
+            # 2. Broken symlink at destination must be treated as conflict, never overwritten
+            dst_dir = root / "lib" / "HiddenArtist" / "SecretAlbum"
+            dst_dir.mkdir(parents=True)
+            broken_link = ev.dst
+            broken_link.symlink_to(root / "nonexistent_target.wav")
+            plan = build_organize_plan(
+                [trk],
+                base_dir=root / "lib",
+                pattern="%artist%/%album%/%title%",
+                collision_policy="skip",
+            )
+            self.assertEqual(plan.items[0].status, "conflict")
+            with self.assertRaises(FileExistsError):
+                safe_move_file(src, broken_link)
+            with self.assertRaises(FileExistsError):
+                safe_copy_file(src, broken_link)
+
+    def test_direct_paste_text_into_selected_tag_cell_and_no_artwork_conflict(self):
+        from riffle.scanner import read_track_metadata
+        from riffle.tag_editor import atomic_update_track_tags
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f = root / "song.wav"
+            _write_silent_wav(f, seconds=1)
+            trk = read_track_metadata(f, root)
+            trk = atomic_update_track_tags(
+                trk, {"artist": "Original Artist", "title": "Song"}, root
+            )
+
+            settings = QSettings(str(root / "paste_cell.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.library_root = str(root)
+            win.model.set_tracks([trk])
+            win.show()
+            app.processEvents()
+
+            # 1. Select Artist cell (col 2) without pressing F2, put text in clipboard, press Ctrl+V
+            artist_idx = win.proxy.index(0, 2)
+            win.table.setCurrentIndex(artist_idx)
+            win.table.setFocus()
+            QApplication.clipboard().setText("Pasted Artist\n")
+            win._on_paste_shortcut()
+            self.assertIsNotNone(win.meta_worker)
+            win.meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.model.active_tracks()[0].artist, "Pasted Artist")
+
+            # Undo restores Original Artist
+            win.undo_last_action()
+            if win._undo_meta_worker is not None:
+                win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.model.active_tracks()[0].artist, "Original Artist")
+
+            # 2. Read-only column (Format, col 7) ignores text paste
+            fmt_idx = win.proxy.index(0, 7)
+            win.table.setCurrentIndex(fmt_idx)
+            QApplication.clipboard().setText("SHOULD_NOT_WRITE")
+            self.assertFalse(win.paste_text_into_current_tag_cell())
+
+            # 3. Image in clipboard still pastes Cover Artwork even when Artist cell is selected
+            win.table.setCurrentIndex(artist_idx)
+            img = QImage(32, 32, QImage.Format.Format_RGB32)
+            img.fill(QColor(20, 120, 200))
+            QApplication.clipboard().setImage(img)
+            win._on_paste_shortcut()
+            win.meta_worker.wait(5000)
+            app.processEvents()
+            self.assertTrue(win.model.active_tracks()[0].has_cover)
+            self.assertEqual(win.model.active_tracks()[0].artist, "Original Artist")
+            win.close()
+
+    def test_table_smart_drag_multiselect_and_drag_to_crate(self):
+        from unittest.mock import patch
+        from PyQt6.QtCore import QEvent, QPointF
+        from PyQt6.QtGui import QMouseEvent
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracks = [
+                Track(
+                    abs_path=str(root / f"s{i}.flac"),
+                    rel_path=f"s{i}.flac",
+                    title=f"Song {i}",
+                    artist="Artist",
+                    album_artist="Artist",
+                    album="Album",
+                    composer="",
+                    genre="Rock",
+                    language="English",
+                    comment="",
+                    year=2024,
+                    raw_date="2024",
+                    track_num=i + 1,
+                    disc_num=1,
+                    fmt="FLAC",
+                    is_lossless=True,
+                    is_hires=False,
+                    bitrate=900,
+                    sample_rate=44100,
+                    bit_depth=16,
+                    duration=180,
+                    size=1_000_000,
+                    has_cover=False,
+                )
+                for i in range(5)
+            ]
+            settings = QSettings(str(root / "drag.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.model.set_tracks(tracks)
+            win.resize(1100, 600)
+            win.show()
+            app.processEvents()
+
+            def _row_center(row: int) -> QPointF:
+                rect = win.table.visualRect(win.proxy.index(row, 1))
+                return QPointF(rect.center())
+
+            def _mouse(ev_type, pos: QPointF, buttons):
+                return QMouseEvent(
+                    ev_type,
+                    pos,
+                    pos,
+                    Qt.MouseButton.LeftButton if ev_type != QEvent.Type.MouseMove else Qt.MouseButton.NoButton,
+                    buttons,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+
+            expected_0_to_3 = [
+                win.model.track_at(win.proxy.mapToSource(win.proxy.index(r, 0)).row()).title
+                for r in range(4)
+            ]
+            expected_row2 = win.model.track_at(
+                win.proxy.mapToSource(win.proxy.index(2, 0)).row()
+            ).title
+
+            # 1. Press & drag from unselected row 0 down to row 3 -> sweep-selects rows 0..3, does NOT start Crate drag
+            p0 = _row_center(0)
+            p3 = _row_center(3)
+            with patch.object(win.table, "startDrag") as mock_drag:
+                win.table.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, p0, Qt.MouseButton.LeftButton))
+                win.table.mouseMoveEvent(_mouse(QEvent.Type.MouseMove, p3, Qt.MouseButton.LeftButton))
+                win.table.mouseReleaseEvent(_mouse(QEvent.Type.MouseButtonRelease, p3, Qt.MouseButton.NoButton))
+                mock_drag.assert_not_called()
+            self.assertEqual([t.title for t in win.selected_tracks()], expected_0_to_3)
+
+            # 2. Press & drag on already-selected row 1 past drag distance -> calls startDrag with all 4 selected
+            p1 = _row_center(1)
+            p1_far = QPointF(p1.x() + 60, p1.y())
+            with patch.object(win.table, "startDrag") as mock_drag:
+                win.table.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, p1, Qt.MouseButton.LeftButton))
+                win.table.mouseMoveEvent(_mouse(QEvent.Type.MouseMove, p1_far, Qt.MouseButton.LeftButton))
+                win.table.mouseReleaseEvent(_mouse(QEvent.Type.MouseButtonRelease, p1_far, Qt.MouseButton.NoButton))
+                mock_drag.assert_called_once()
+            self.assertEqual(len(win.selected_tracks()), 4)
+
+            # 3. Plain click & release (no drag) on already-selected row 2 -> collapses selection to row 2
+            p2 = _row_center(2)
+            with patch.object(win.table, "startDrag") as mock_drag:
+                win.table.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, p2, Qt.MouseButton.LeftButton))
+                win.table.mouseReleaseEvent(_mouse(QEvent.Type.MouseButtonRelease, p2, Qt.MouseButton.NoButton))
+                mock_drag.assert_not_called()
+            self.assertEqual([t.title for t in win.selected_tracks()], [expected_row2])
+            win.close()
 
 
 if __name__ == "__main__":

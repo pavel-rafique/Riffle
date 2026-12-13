@@ -18,6 +18,8 @@ from PyQt6.QtCore import (
     QByteArray,
     QDir,
     QEvent,
+    QItemSelection,
+    QItemSelectionModel,
     QMimeData,
     QModelIndex,
     QObject,
@@ -107,6 +109,19 @@ from riffle.file_ops import (
     is_inside_folder,
     reveal_file_in_file_manager,
 )
+from riffle.organizer import (
+    DEFAULT_PATTERNS,
+    TAG_CHIPS,
+    OrganizePlan,
+    OrganizeResult,
+    OrganizeWorker,
+    UndoOrganizeWorker,
+    _plan_companion_moves,
+    build_organize_plan,
+    check_organize_disk_space,
+    get_track_tag,
+    is_absolute_pattern,
+)
 from riffle.player import ElidedLabel, PreviewPlayerBar
 from riffle.playlist import (
     analyze_playlist_sync,
@@ -145,6 +160,7 @@ from riffle.tag_editor import (
 from riffle.undo import (
     ArtworkEditAction,
     CrateSnapshotAction,
+    FileOrganizeAction,
     MainListSnapshotAction,
     PlaylistFileAction,
     TagEditAction,
@@ -505,6 +521,30 @@ def parse_search_query(query: str) -> tuple[list[str], list[str]]:
     return must_include, must_exclude
 
 
+DEFAULT_GOOGLE_SEARCH_TEMPLATE = "%artist% - %album% full release date"
+DEFAULT_GOOGLE_SEARCH_PRESETS: list[str] = [
+    "%artist% - %album% full release date",
+    "%artist% - %title% lyrics",
+    "%artist% - %album% cover art",
+    "%artist% - %title% album",
+    "%artist% - %album% discogs",
+]
+GOOGLE_TAG_CHIPS: list[tuple[str, str]] = [
+    ("%artist%", "Artist"),
+    ("%albumartist%", "Album Artist"),
+    ("%album%", "Album"),
+    ("%title%", "Title"),
+    ("%year%", "Year"),
+    ("%date%", "Full Date"),
+    ("%genre%", "Genre"),
+    ("%composer%", "Composer"),
+    ("%language%", "Language"),
+    ("%_filename%", "Filename"),
+]
+
+_GOOGLE_TAG_TOKEN_RE = re.compile(r"%([A-Za-z0-9_ ]+)%")
+
+
 def build_artist_album_text(track: Track) -> str:
     artist = track.artist.strip() or track.album_artist.strip()
     album_or_title = track.album.strip() or track.title.strip()
@@ -518,7 +558,35 @@ def build_release_date_query(track: Track) -> str:
     return f"{base} full release date".strip()
 
 
-def build_web_lookup_url(track: Track, provider: str = "google") -> QUrl:
+def build_custom_google_query(track: Track, template: Optional[str] = None) -> str:
+    """Evaluates a %tag% + custom text Google search template for a Track."""
+    tpl = (template or "").strip()
+    if not tpl:
+        return build_release_date_query(track)
+
+    def _replace_token(m: re.Match) -> str:
+        raw_key = m.group(1).strip()
+        val = get_track_tag(track, raw_key).strip()
+        if not val and raw_key.lower().replace(" ", "") == "artist":
+            val = (track.album_artist or "").strip()
+        return val if val else "\x00EMPTY\x00"
+
+    evaluated = _GOOGLE_TAG_TOKEN_RE.sub(_replace_token, tpl)
+    # Clean up separators adjacent to empty placeholders
+    evaluated = re.sub(r"\s*[-–—]+\s*\x00EMPTY\x00", " ", evaluated)
+    evaluated = re.sub(r"\x00EMPTY\x00\s*[-–—]+\s*", " ", evaluated)
+    evaluated = evaluated.replace("\x00EMPTY\x00", " ")
+    evaluated = re.sub(r"^\s*[-–—]+\s*", "", evaluated)
+    evaluated = re.sub(r"\s*[-–—]+\s*$", "", evaluated)
+    evaluated = re.sub(r"\s+", " ", evaluated).strip()
+    return evaluated or build_artist_album_text(track)
+
+
+def build_web_lookup_url(
+    track: Track,
+    provider: str = "google",
+    custom_template: Optional[str] = None,
+) -> QUrl:
     if provider == "musicbrainz":
         artist = track.artist.strip() or track.album_artist.strip()
         target = track.album.strip() or track.title.strip()
@@ -529,7 +597,11 @@ def build_web_lookup_url(track: Track, provider: str = "google") -> QUrl:
         target = track.album.strip() or track.title.strip()
         q = f"{artist} {target}".strip()
         return QUrl(f"https://www.discogs.com/search/?{urlencode({'q': q, 'type': 'master'})}")
-    q = build_release_date_query(track)
+    q = (
+        build_custom_google_query(track, custom_template)
+        if custom_template is not None
+        else build_release_date_query(track)
+    )
     return QUrl(f"https://www.google.com/search?{urlencode({'q': q})}")
 
 
@@ -706,11 +778,14 @@ class TrackTableModel(QAbstractTableModel):
         self,
         moved_pairs: list[tuple[str, Path]],
         library_root: Optional[Path],
+        keep_outside_root: bool = False,
+        fallback_root: Optional[Path] = None,
     ):
         if not moved_pairs:
             return
         move_map = {old: new_dst for old, new_dst in moved_pairs}
         lib_resolved = library_root.resolve() if library_root and library_root.exists() else None
+        fb_resolved = fallback_root.resolve() if fallback_root and fallback_root.exists() else None
         updated: list[Track] = []
         self.beginResetModel()
         for t in self._tracks:
@@ -718,10 +793,19 @@ class TrackTableModel(QAbstractTableModel):
             if new_dst is None:
                 updated.append(t)
                 continue
-            if lib_resolved is not None and is_inside_folder(new_dst, lib_resolved):
-                rel = new_dst.resolve().relative_to(lib_resolved).as_posix()
+            resolved_dst = new_dst.resolve() if new_dst.exists() else new_dst
+            if lib_resolved is not None and is_inside_folder(resolved_dst, lib_resolved):
+                rel = resolved_dst.relative_to(lib_resolved).as_posix()
                 updated.append(
-                    dataclasses.replace(t, abs_path=str(new_dst.resolve()), rel_path=rel)
+                    dataclasses.replace(t, abs_path=str(resolved_dst), rel_path=rel)
+                )
+            elif keep_outside_root:
+                if fb_resolved is not None and is_inside_folder(resolved_dst, fb_resolved):
+                    rel = resolved_dst.relative_to(fb_resolved).as_posix()
+                else:
+                    rel = resolved_dst.name
+                updated.append(
+                    dataclasses.replace(t, abs_path=str(resolved_dst), rel_path=rel)
                 )
             # Else moved outside current library folder: omit from table
         self._tracks = updated
@@ -1376,9 +1460,766 @@ class TransferDialog(QDialog):
 CopyDialog = TransferDialog
 
 
+class TagToFileDialog(QDialog):
+    """Puddletag-style Tag -> File organizer dialog with live before/after preview."""
+
+    def __init__(
+        self,
+        tracks: list[Track],
+        settings: QSettings,
+        library_root: str = "",
+        warning_banner: str = "",
+        before_start_cb: Optional[Callable[[list[Track]], None]] = None,
+        on_organized_cb: Optional[
+            Callable[[OrganizeResult, str, str, bool, list[str]], None]
+        ] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.tracks = list(tracks)
+        self.settings = settings
+        self.library_root = library_root
+        self.before_start_cb = before_start_cb
+        self.on_organized_cb = on_organized_cb
+        self.worker: Optional[OrganizeWorker] = None
+        self.current_plan: Optional[OrganizePlan] = None
+        self._updating_table = False
+
+        self.setWindowTitle(f"Tag → File — Organize {len(self.tracks)} Track(s)")
+        self.resize(940, 610)
+        self.setMinimumSize(720, 460)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        # Optional warning banner (when Quick mode paused due to missing tags / conflicts)
+        self.banner_frame = QFrame()
+        self.banner_frame.setStyleSheet(
+            "QFrame { background-color: rgba(217, 119, 6, 0.14); "
+            "border: 1px solid rgba(217, 119, 6, 0.48); border-radius: 6px; }"
+        )
+        banner_lay = QHBoxLayout(self.banner_frame)
+        banner_lay.setContentsMargins(10, 6, 10, 6)
+        self.banner_label = QLabel(warning_banner)
+        self.banner_label.setWordWrap(True)
+        banner_lay.addWidget(self.banner_label)
+        self.banner_frame.setVisible(bool(warning_banner))
+        layout.addWidget(self.banner_frame)
+
+        # --- Row 1: Destination Library Folder ---
+        form_grid = QGridLayout()
+        form_grid.setHorizontalSpacing(8)
+        form_grid.setVerticalSpacing(6)
+
+        dest_lbl = QLabel("Library Folder:")
+        dest_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.dest_edit = QLineEdit()
+        self.dest_edit.setPlaceholderText("e.g. /home/pavel/Music/Library")
+        saved_base = self.settings.value("organize_base_dir", "", type=str)
+        if saved_base:
+            self.dest_edit.setText(saved_base)
+        elif library_root:
+            self.dest_edit.setText(library_root)
+        self.dest_browse_btn = QPushButton("Browse...")
+        self.dest_browse_btn.setIcon(
+            ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon)
+        )
+        self.dest_browse_btn.clicked.connect(self._browse_dest)
+
+        form_grid.addWidget(dest_lbl, 0, 0)
+        form_grid.addWidget(self.dest_edit, 0, 1)
+        form_grid.addWidget(self.dest_browse_btn, 0, 2)
+
+        # --- Row 2: Naming Pattern + Presets ---
+        pat_lbl = QLabel("Naming Pattern:")
+        pat_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.pattern_combo = QComboBox()
+        self.pattern_combo.setEditable(True)
+        self.pattern_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.pattern_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        if self.pattern_combo.lineEdit() is not None:
+            self.pattern_combo.lineEdit().setPlaceholderText(
+                "%artist%/%album%/$num(%track%,2) - %title% - %artist%"
+            )
+
+        self._load_presets()
+
+        preset_btn_row = QHBoxLayout()
+        preset_btn_row.setContentsMargins(0, 0, 0, 0)
+        preset_btn_row.setSpacing(4)
+        self.save_preset_btn = QPushButton("Save Preset")
+        self.save_preset_btn.setToolTip("Save the current pattern into your presets list")
+        self.save_preset_btn.clicked.connect(self._save_current_preset)
+        self.del_preset_btn = QPushButton("Remove")
+        self.del_preset_btn.setToolTip("Remove the current pattern from saved presets")
+        self.del_preset_btn.clicked.connect(self._remove_current_preset)
+        preset_btn_row.addWidget(self.save_preset_btn)
+        preset_btn_row.addWidget(self.del_preset_btn)
+
+        form_grid.addWidget(pat_lbl, 1, 0)
+        form_grid.addWidget(self.pattern_combo, 1, 1)
+        form_grid.addLayout(preset_btn_row, 1, 2)
+
+        # Absolute pattern note (hidden unless pattern starts with / or ~/)
+        self.abs_note_label = QLabel(
+            "Pattern starts with an absolute path — Library Folder box is overridden."
+        )
+        self.abs_note_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        self.abs_note_label.setVisible(False)
+        form_grid.addWidget(self.abs_note_label, 2, 1, 1, 2)
+
+        layout.addLayout(form_grid)
+
+        # --- Row 3: Clickable Tag Chips ---
+        chips_row = QHBoxLayout()
+        chips_row.setSpacing(4)
+        chips_lbl = QLabel("Insert:")
+        chips_lbl.setStyleSheet("color: #6b7280; font-size: 11px;")
+        chips_row.addWidget(chips_lbl)
+        for token, tooltip_name in TAG_CHIPS:
+            chip = QPushButton(token)
+            chip.setFlat(False)
+            chip.setToolTip(f"Insert {tooltip_name} ({token})")
+            chip.setStyleSheet(
+                "QPushButton { padding: 2px 6px; font-size: 11px; border-radius: 4px; }"
+            )
+            chip.clicked.connect(lambda _chk=False, t=token: self._insert_token(t))
+            chips_row.addWidget(chip)
+        chips_row.addStretch(1)
+        layout.addLayout(chips_row)
+
+        # --- Row 4: Options ---
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(12)
+
+        opts_row.addWidget(QLabel("Mode:"))
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Move (Tag → File)", "move")
+        self.mode_combo.addItem("Copy (Keep Originals)", "copy")
+        saved_mode = self.settings.value("organize_mode", "move", type=str)
+        self.mode_combo.setCurrentIndex(1 if saved_mode == "copy" else 0)
+        opts_row.addWidget(self.mode_combo)
+
+        self.companions_chk = QCheckBox("Move companion files (cover.jpg, .lrc, .cue, .log)")
+        self.companions_chk.setToolTip(
+            "When moving the last song out of a folder, also move album art / lyrics / cue / log files if all songs share the same destination"
+        )
+        self.companions_chk.setChecked(
+            self.settings.value("organize_move_companions", True, type=bool)
+        )
+        opts_row.addWidget(self.companions_chk)
+
+        self.prune_chk = QCheckBox("Delete empty folders")
+        self.prune_chk.setToolTip(
+            "Remove old parent folders only when they are 100% completely empty"
+        )
+        self.prune_chk.setChecked(
+            self.settings.value("organize_prune_empty", True, type=bool)
+        )
+        opts_row.addWidget(self.prune_chk)
+
+        opts_row.addWidget(QLabel("Collisions:"))
+        self.collision_combo = QComboBox()
+        self.collision_combo.addItem("Skip & Warn", "skip")
+        self.collision_combo.addItem("Auto-number (1)", "rename")
+        saved_col = self.settings.value("organize_collision_policy", "skip", type=str)
+        self.collision_combo.setCurrentIndex(1 if saved_col == "rename" else 0)
+        opts_row.addWidget(self.collision_combo)
+        opts_row.addStretch(1)
+        layout.addLayout(opts_row)
+
+        # --- Preview Table ---
+        self.preview_table = QTableWidget(0, 5)
+        self.preview_table.setHorizontalHeaderLabels(
+            ["", "Status", "Current Path", "→ New Path", "Note"]
+        )
+        self.preview_table.setAlternatingRowColors(True)
+        self.preview_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.preview_table.verticalHeader().setVisible(False)
+        hdr = self.preview_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.preview_table.setColumnWidth(0, 28)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.preview_table.itemChanged.connect(self._on_preview_item_changed)
+        layout.addWidget(self.preview_table, 1)
+
+        # --- Summary + Progress ---
+        self.summary_label = QLabel("")
+        layout.addWidget(self.summary_label)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(False)
+        layout.addWidget(self.progress_bar)
+
+        self.status_label = QLabel("")
+        self.status_label.setVisible(False)
+        layout.addWidget(self.status_label)
+
+        # --- Action Buttons ---
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.apply_btn = QPushButton("Apply Tag → File")
+        self.apply_btn.setDefault(True)
+        self.apply_btn.clicked.connect(self._start_organize)
+        self.close_btn = QPushButton("Close")
+        self.close_btn.clicked.connect(self._cancel_or_close)
+        btn_row.addWidget(self.apply_btn)
+        btn_row.addWidget(self.close_btn)
+        layout.addLayout(btn_row)
+
+        # Debounced live preview timer
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(120)
+        self._preview_timer.timeout.connect(self.refresh_preview)
+
+        self.dest_edit.textChanged.connect(self._schedule_preview)
+        self.pattern_combo.editTextChanged.connect(self._schedule_preview)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        self.companions_chk.toggled.connect(self._schedule_preview)
+        self.collision_combo.currentIndexChanged.connect(self._schedule_preview)
+
+        self._on_mode_changed()
+        self.refresh_preview()
+
+    def _load_presets(self):
+        raw_presets = self.settings.value("organize_presets", None)
+        presets: list[str] = []
+        if isinstance(raw_presets, list):
+            presets = [str(p).strip() for p in raw_presets if str(p).strip()]
+        elif isinstance(raw_presets, str) and raw_presets.strip():
+            presets = [raw_presets.strip()]
+
+        for dp in DEFAULT_PATTERNS:
+            if dp not in presets:
+                presets.append(dp)
+
+        saved_pattern = self.settings.value("organize_pattern", "", type=str).strip()
+        if saved_pattern and saved_pattern not in presets:
+            presets.insert(0, saved_pattern)
+
+        self.pattern_combo.blockSignals(True)
+        self.pattern_combo.clear()
+        for p in presets:
+            self.pattern_combo.addItem(p)
+        if saved_pattern:
+            self.pattern_combo.setCurrentText(saved_pattern)
+        elif presets:
+            self.pattern_combo.setCurrentIndex(0)
+        self.pattern_combo.blockSignals(False)
+
+    def _save_current_preset(self):
+        pat = self.pattern_combo.currentText().strip()
+        if not pat:
+            return
+        items = [self.pattern_combo.itemText(i) for i in range(self.pattern_combo.count())]
+        if pat not in items:
+            self.pattern_combo.insertItem(0, pat)
+            self.pattern_combo.setCurrentIndex(0)
+        else:
+            self.pattern_combo.setCurrentIndex(items.index(pat))
+        self._persist_presets()
+        self.status_label.setText("Saved pattern preset.")
+        self.status_label.setVisible(True)
+
+    def _remove_current_preset(self):
+        pat = self.pattern_combo.currentText().strip()
+        idx = self.pattern_combo.findText(pat)
+        if idx >= 0 and self.pattern_combo.count() > 1:
+            self.pattern_combo.removeItem(idx)
+            self._persist_presets()
+
+    def _persist_presets(self):
+        items = [self.pattern_combo.itemText(i) for i in range(self.pattern_combo.count())]
+        self.settings.setValue("organize_presets", items)
+
+    def _persist_settings(self):
+        self.settings.setValue("organize_base_dir", self.dest_edit.text().strip())
+        self.settings.setValue("organize_pattern", self.pattern_combo.currentText().strip())
+        self.settings.setValue("organize_mode", str(self.mode_combo.currentData()))
+        self.settings.setValue("organize_move_companions", self.companions_chk.isChecked())
+        self.settings.setValue("organize_prune_empty", self.prune_chk.isChecked())
+        self.settings.setValue(
+            "organize_collision_policy", str(self.collision_combo.currentData())
+        )
+        self._persist_presets()
+
+    def _browse_dest(self):
+        start = self.dest_edit.text().strip() or self.library_root or str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "Choose Library Destination Folder", start)
+        if chosen:
+            self.dest_edit.setText(chosen)
+
+    def _insert_token(self, token: str):
+        le = self.pattern_combo.lineEdit()
+        if le is not None:
+            le.insert(token)
+            le.setFocus()
+
+    def _on_mode_changed(self):
+        is_move = str(self.mode_combo.currentData()) == "move"
+        self.companions_chk.setEnabled(is_move)
+        self.prune_chk.setEnabled(is_move)
+        self.apply_btn.setText("Apply Tag → File" if is_move else "Copy with Pattern")
+        self._schedule_preview()
+
+    def _schedule_preview(self):
+        self._preview_timer.start()
+
+    def refresh_preview(self):
+        pattern = self.pattern_combo.currentText().strip()
+        base_dir = self.dest_edit.text().strip()
+        mode = str(self.mode_combo.currentData())
+        collision = str(self.collision_combo.currentData())
+        move_comp = self.companions_chk.isChecked() and mode == "move"
+
+        abs_pat = is_absolute_pattern(pattern)
+        self.abs_note_label.setVisible(abs_pat)
+        self.dest_edit.setEnabled(not abs_pat)
+        self.dest_browse_btn.setEnabled(not abs_pat)
+
+        plan = build_organize_plan(
+            tracks=self.tracks,
+            base_dir=base_dir,
+            pattern=pattern,
+            mode=mode,
+            collision_policy=collision,
+            move_companions=move_comp,
+        )
+        self.current_plan = plan
+
+        self._updating_table = True
+        self.preview_table.setRowCount(len(plan.items))
+
+        status_styles = {
+            "move": ("Move", QColor(37, 99, 235)),
+            "rename": ("Rename", QColor(22, 163, 74)),
+            "copy": ("Copy", QColor(13, 148, 136)),
+            "unchanged": ("Unchanged", QColor(107, 114, 128)),
+            "missing_tag": ("Missing Tag", QColor(217, 119, 6)),
+            "conflict": ("Conflict", QColor(220, 38, 38)),
+            "error": ("Error", QColor(220, 38, 38)),
+        }
+
+        for row, item in enumerate(plan.items):
+            chk_item = QTableWidgetItem()
+            can_check = item.status in {"move", "rename", "copy"}
+            flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            if can_check:
+                flags |= Qt.ItemFlag.ItemIsUserCheckable
+                chk_item.setCheckState(
+                    Qt.CheckState.Checked if item.enabled else Qt.CheckState.Unchecked
+                )
+            else:
+                chk_item.setCheckState(Qt.CheckState.Unchecked)
+            chk_item.setFlags(flags)
+            self.preview_table.setItem(row, 0, chk_item)
+
+            st_label, st_color = status_styles.get(
+                item.status, (item.status.title(), QColor(107, 114, 128))
+            )
+            st_item = QTableWidgetItem(st_label)
+            st_item.setForeground(QBrush(st_color))
+            if item.status in {"missing_tag", "conflict", "error"}:
+                f = st_item.font()
+                f.setBold(True)
+                st_item.setFont(f)
+            self.preview_table.setItem(row, 1, st_item)
+
+            src_item = QTableWidgetItem(str(item.src))
+            src_item.setToolTip(str(item.src))
+            self.preview_table.setItem(row, 2, src_item)
+
+            dst_text = str(item.dst) if item.dst is not None else "—"
+            dst_item = QTableWidgetItem(dst_text)
+            dst_item.setToolTip(dst_text)
+            self.preview_table.setItem(row, 3, dst_item)
+
+            note_item = QTableWidgetItem(item.detail)
+            note_item.setToolTip(item.detail)
+            self.preview_table.setItem(row, 4, note_item)
+
+        self._updating_table = False
+        self._update_summary()
+
+    def _on_preview_item_changed(self, item: QTableWidgetItem):
+        if self._updating_table or item.column() != 0 or self.current_plan is None:
+            return
+        row = item.row()
+        if 0 <= row < len(self.current_plan.items):
+            plan_item = self.current_plan.items[row]
+            if plan_item.status in {"move", "rename", "copy"}:
+                plan_item.enabled = item.checkState() == Qt.CheckState.Checked
+                mode = str(self.mode_combo.currentData())
+                if mode == "move" and self.companions_chk.isChecked():
+                    self.current_plan.companions = _plan_companion_moves(
+                        self.current_plan.items
+                    )
+                else:
+                    self.current_plan.companions = []
+                self._update_summary()
+
+    def _update_summary(self):
+        if self.current_plan is None:
+            self.summary_label.setText("")
+            self.apply_btn.setEnabled(False)
+            return
+        items = self.current_plan.items
+        n_action = sum(
+            1 for it in items if it.enabled and it.status in {"move", "rename", "copy"}
+        )
+        n_unchanged = sum(1 for it in items if it.status == "unchanged")
+        n_missing = sum(1 for it in items if it.status == "missing_tag")
+        n_conflict = sum(1 for it in items if it.status == "conflict")
+        n_error = sum(1 for it in items if it.status == "error")
+        n_comp = len(self.current_plan.companions)
+
+        parts: list[str] = [f"{n_action} ready"]
+        if n_unchanged:
+            parts.append(f"{n_unchanged} unchanged")
+        if n_missing:
+            parts.append(f"⚠ {n_missing} missing tag")
+        if n_conflict:
+            parts.append(f"⚠ {n_conflict} conflict")
+        if n_error:
+            parts.append(f"⚠ {n_error} error")
+        if n_comp:
+            parts.append(f"+{n_comp} companion file(s)")
+        self.summary_label.setText("  •  ".join(parts))
+        self.apply_btn.setEnabled(n_action > 0 and self.worker is None)
+
+    def _start_organize(self):
+        if self.current_plan is None or self.current_plan.actionable_count == 0:
+            return
+        self._persist_settings()
+
+        active_tracks = [
+            it.track
+            for it in self.current_plan.items
+            if it.enabled and it.status in {"move", "rename", "copy"}
+        ]
+        if self.before_start_cb is not None and active_tracks:
+            self.before_start_cb(active_tracks)
+
+        mode = str(self.mode_combo.currentData())
+        has_space, req_b, free_b = check_organize_disk_space(self.current_plan, mode)
+        if not has_space:
+            QMessageBox.warning(
+                self,
+                "Insufficient Disk Space",
+                f"Not enough free disk space at destination.\n\n"
+                f"Required: {format_size(req_b)}\nAvailable: {format_size(free_b)}",
+            )
+            return
+
+        prune_empty = self.prune_chk.isChecked() and mode == "move"
+        base_dir = self.dest_edit.text().strip()
+        protected: list[Path] = []
+        if self.library_root:
+            protected.append(Path(self.library_root))
+        if base_dir:
+            protected.append(Path(base_dir))
+
+        self.apply_btn.setEnabled(False)
+        self.dest_edit.setEnabled(False)
+        self.dest_browse_btn.setEnabled(False)
+        self.pattern_combo.setEnabled(False)
+        self.mode_combo.setEnabled(False)
+        self.companions_chk.setEnabled(False)
+        self.prune_chk.setEnabled(False)
+        self.collision_combo.setEnabled(False)
+        self.close_btn.setText("Cancel")
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+        self.status_label.setVisible(True)
+        self.status_label.setText("Starting...")
+
+        self._run_mode = mode
+        self._run_base_dir = base_dir
+        self._run_prune = prune_empty
+        self._run_protected = [str(p) for p in protected]
+
+        self.worker = OrganizeWorker(
+            plan=self.current_plan,
+            mode=mode,
+            prune_empty=prune_empty,
+            protected_roots=protected,
+        )
+        self.worker.progress.connect(self._on_progress)
+        self.worker.finished_organize.connect(self._on_finished)
+        self.worker.start()
+
+    def _on_progress(self, current: int, total: int, stage: str, filename: str):
+        pct = int(round((current / max(1, total)) * 100))
+        self.progress_bar.setValue(pct)
+        self.status_label.setText(f"[{current}/{total}] {stage}: {filename}")
+
+    def _on_finished(self, result: OrganizeResult):
+        worker = self.worker
+        self.worker = None
+        if worker is not None:
+            worker.wait(3000)
+            worker.deleteLater()
+        self.progress_bar.setValue(100)
+        self.close_btn.setText("Close")
+
+        if self.on_organized_cb is not None:
+            self.on_organized_cb(
+                result,
+                self._run_mode,
+                self._run_base_dir,
+                self._run_prune,
+                self._run_protected,
+            )
+
+        msg = f"Done: {result.succeeded} organized"
+        if result.companion_moves:
+            msg += f", {len(result.companion_moves)} companion(s) moved"
+        if result.pruned_dirs:
+            msg += f", {len(result.pruned_dirs)} empty folder(s) removed"
+        if result.failed:
+            msg += f", {result.failed} failed"
+        self.status_label.setText(msg)
+
+        if result.errors:
+            QMessageBox.warning(
+                self,
+                "Tag → File Completed with Warnings",
+                msg + "\n\n" + "\n".join(result.errors[:10]),
+            )
+        elif not result.cancelled:
+            self.accept()
+
+    def _stop_worker_safely(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.worker.wait(5000)
+
+    def _cancel_or_close(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.status_label.setText("Cancelling...")
+        else:
+            self.reject()
+
+    def reject(self):
+        self._stop_worker_safely()
+        super().reject()
+
+    def closeEvent(self, event: QCloseEvent):
+        self._stop_worker_safely()
+        super().closeEvent(event)
+
+
+class GoogleSearchDialog(QDialog):
+    """Customize Google Search query template with %tag% chips, live preview, and saved presets."""
+
+    def __init__(
+        self,
+        settings: QSettings,
+        sample_track: Optional[Track] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.settings = settings
+        self.sample_track = sample_track
+        self.chosen_action: str = ""  # "search_and_save", "search_once", "save_only"
+        self.chosen_template: str = ""
+
+        self.setWindowTitle("Customize Google Search")
+        self.resize(620, 290)
+        self.setMinimumWidth(520)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        hint = QLabel(
+            "Combine any song tag (%artist%, %album%, %title%, %year%, etc.) with any text you want to search on Google."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        # Preset selector row
+        preset_row = QHBoxLayout()
+        preset_row.addWidget(QLabel("Saved Presets:"))
+        self.preset_combo = QComboBox()
+        self.preset_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.save_preset_btn = QPushButton("Save Preset")
+        self.save_preset_btn.clicked.connect(self._save_preset)
+        self.remove_preset_btn = QPushButton("Remove")
+        self.remove_preset_btn.clicked.connect(self._remove_preset)
+        preset_row.addWidget(self.preset_combo, 1)
+        preset_row.addWidget(self.save_preset_btn)
+        preset_row.addWidget(self.remove_preset_btn)
+        layout.addLayout(preset_row)
+
+        # Template edit row
+        tpl_row = QHBoxLayout()
+        tpl_row.addWidget(QLabel("Search Template:"))
+        self.template_edit = QLineEdit()
+        self.template_edit.setClearButtonEnabled(True)
+        self.template_edit.setPlaceholderText(DEFAULT_GOOGLE_SEARCH_TEMPLATE)
+        tpl_row.addWidget(self.template_edit, 1)
+        layout.addLayout(tpl_row)
+
+        # Clickable tag chips (2 rows or wrapping horizontal strip)
+        chips_grid = QGridLayout()
+        chips_grid.setHorizontalSpacing(4)
+        chips_grid.setVerticalSpacing(4)
+        for i, (token, label_name) in enumerate(GOOGLE_TAG_CHIPS):
+            chip = QPushButton(token)
+            chip.setToolTip(f"Insert {label_name} ({token})")
+            chip.setStyleSheet(
+                "QPushButton { padding: 2px 6px; font-size: 11px; border-radius: 4px; }"
+            )
+            chip.clicked.connect(lambda _chk=False, t=token: self._insert_token(t))
+            chips_grid.addWidget(chip, i // 5, i % 5)
+        layout.addLayout(chips_grid)
+
+        # Live preview
+        self.preview_label = QLabel("")
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setStyleSheet(
+            "QLabel { padding: 6px 8px; border-radius: 6px; "
+            "background-color: rgba(128, 128, 128, 0.12); }"
+        )
+        layout.addWidget(self.preview_label)
+
+        # Action buttons
+        btn_row = QHBoxLayout()
+        reset_btn = QPushButton("Reset Default")
+        reset_btn.clicked.connect(self._reset_default)
+        btn_row.addWidget(reset_btn)
+        btn_row.addStretch(1)
+
+        self.save_only_btn = QPushButton("Save Default")
+        self.save_only_btn.clicked.connect(lambda: self._finish("save_only"))
+
+        self.search_once_btn = QPushButton("Search Once")
+        self.search_once_btn.setEnabled(sample_track is not None)
+        self.search_once_btn.clicked.connect(lambda: self._finish("search_once"))
+
+        self.search_save_btn = QPushButton("Search && Set Default")
+        self.search_save_btn.setDefault(True)
+        self.search_save_btn.setEnabled(sample_track is not None)
+        self.search_save_btn.clicked.connect(lambda: self._finish("search_and_save"))
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+
+        btn_row.addWidget(self.save_only_btn)
+        btn_row.addWidget(self.search_once_btn)
+        btn_row.addWidget(self.search_save_btn)
+        btn_row.addWidget(cancel_btn)
+        layout.addLayout(btn_row)
+
+        self._load_presets()
+        self.preset_combo.activated.connect(self._on_preset_selected)
+        self.template_edit.textChanged.connect(self._update_preview)
+        self._update_preview()
+
+    def _load_presets(self):
+        raw = self.settings.value("google_search_presets", None)
+        presets: list[str] = []
+        if isinstance(raw, list):
+            presets = [str(p).strip() for p in raw if str(p).strip()]
+        elif isinstance(raw, str) and raw.strip():
+            presets = [raw.strip()]
+        if not presets:
+            presets = list(DEFAULT_GOOGLE_SEARCH_PRESETS)
+
+        active = self.settings.value(
+            "google_search_template", DEFAULT_GOOGLE_SEARCH_TEMPLATE, type=str
+        ).strip()
+        if not active:
+            active = DEFAULT_GOOGLE_SEARCH_TEMPLATE
+        if active not in presets:
+            presets.insert(0, active)
+
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        for p in presets:
+            self.preset_combo.addItem(p)
+        idx = self.preset_combo.findText(active)
+        if idx >= 0:
+            self.preset_combo.setCurrentIndex(idx)
+        self.preset_combo.blockSignals(False)
+        self.template_edit.setText(active)
+
+    def _persist_presets(self):
+        items = [self.preset_combo.itemText(i) for i in range(self.preset_combo.count())]
+        self.settings.setValue("google_search_presets", items)
+
+    def _on_preset_selected(self, idx: int):
+        if idx >= 0:
+            self.template_edit.setText(self.preset_combo.itemText(idx))
+
+    def _save_preset(self):
+        tpl = self.template_edit.text().strip()
+        if not tpl:
+            return
+        idx = self.preset_combo.findText(tpl)
+        if idx < 0:
+            self.preset_combo.insertItem(0, tpl)
+            self.preset_combo.setCurrentIndex(0)
+        else:
+            self.preset_combo.setCurrentIndex(idx)
+        self._persist_presets()
+
+    def _remove_preset(self):
+        idx = self.preset_combo.currentIndex()
+        if idx >= 0 and self.preset_combo.count() > 1:
+            self.preset_combo.removeItem(idx)
+            self._persist_presets()
+
+    def _reset_default(self):
+        self.template_edit.setText(DEFAULT_GOOGLE_SEARCH_TEMPLATE)
+
+    def _insert_token(self, token: str):
+        self.template_edit.insert(token)
+        self.template_edit.setFocus()
+
+    def _update_preview(self):
+        tpl = self.template_edit.text().strip()
+        if self.sample_track is not None:
+            q = build_custom_google_query(self.sample_track, tpl)
+            self.preview_label.setText(f'<b>Google Preview:</b> "{html.escape(q)}"')
+        else:
+            self.preview_label.setText(
+                f"<b>Template:</b> {html.escape(tpl or DEFAULT_GOOGLE_SEARCH_TEMPLATE)}"
+            )
+        has_tpl = bool(tpl)
+        self.save_only_btn.setEnabled(has_tpl)
+        if self.sample_track is not None:
+            self.search_once_btn.setEnabled(has_tpl)
+            self.search_save_btn.setEnabled(has_tpl)
+
+    def _finish(self, action: str):
+        tpl = self.template_edit.text().strip() or DEFAULT_GOOGLE_SEARCH_TEMPLATE
+        self.chosen_template = tpl
+        self.chosen_action = action
+        if action in {"search_and_save", "save_only"}:
+            self.settings.setValue("google_search_template", tpl)
+            if self.preset_combo.findText(tpl) < 0:
+                self.preset_combo.insertItem(0, tpl)
+            self._persist_presets()
+        self.accept()
+
+
 class PlaylistDialog(QDialog):
     """Handles both creating a new playlist and updating an existing .m3u/.m3u8."""
 
+    EMPTY_PREFIX_LABEL = "Leave EMPTY for relative path"
     file_overwritten = pyqtSignal(object, bytes, bytes)  # (Path, before_bytes, after_bytes)
 
     def __init__(
@@ -1476,18 +2317,33 @@ class PlaylistDialog(QDialog):
         pg_layout = QGridLayout(path_group)
 
         pg_layout.addWidget(QLabel("Custom Path Prefix:"), 0, 0)
+        prefix_row = QHBoxLayout()
+        prefix_row.setContentsMargins(0, 0, 0, 0)
+        prefix_row.setSpacing(4)
         self.prefix_combo = QComboBox()
         self.prefix_combo.setEditable(True)
+        self.prefix_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.prefix_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         self.prefix_combo.lineEdit().setPlaceholderText(
             "Leave EMPTY for relative path — or e.g. /storage/9C33-6BBD/Music  or  A:\\Music"
         )
-        recent_prefixes = self.settings.value("recent_prefixes", [], type=list)
-        self.prefix_combo.addItem("")
-        for p in recent_prefixes:
-            if p:
-                self.prefix_combo.addItem(str(p))
+        self._reload_prefix_combo()
+        self.prefix_combo.activated.connect(self._on_prefix_activated)
         self.prefix_combo.currentTextChanged.connect(self._refresh_preview)
-        pg_layout.addWidget(self.prefix_combo, 0, 1)
+
+        self.save_prefix_btn = QPushButton("Save")
+        self.save_prefix_btn.setToolTip("Save this custom path prefix to the dropdown list")
+        self.save_prefix_btn.clicked.connect(self._save_current_prefix)
+        self.del_prefix_btn = QPushButton("Remove")
+        self.del_prefix_btn.setToolTip("Remove this prefix from the saved dropdown list")
+        self.del_prefix_btn.clicked.connect(self._remove_current_prefix)
+
+        prefix_row.addWidget(self.prefix_combo, 1)
+        prefix_row.addWidget(self.save_prefix_btn)
+        prefix_row.addWidget(self.del_prefix_btn)
+        pg_layout.addLayout(prefix_row, 0, 1)
 
         pg_layout.addWidget(QLabel("Path Separator:"), 1, 0)
         sep_box = QWidget()
@@ -1644,7 +2500,7 @@ class PlaylistDialog(QDialog):
                 w.blockSignals(False)
 
     def _save_dialog_preferences(self, target_path: Path):
-        prefix = self.prefix_combo.currentText()
+        prefix = self._current_prefix()
         self._remember_prefix(prefix)
         self.settings.setValue("pl_last_prefix", prefix)
         self.settings.setValue("pl_last_sep_mode", self._separator_mode())
@@ -1695,15 +2551,71 @@ class PlaylistDialog(QDialog):
             return "\\"
         return "auto"
 
+    def _load_saved_prefixes(self) -> list[str]:
+        raw = self.settings.value("recent_prefixes", None)
+        items: list[str] = []
+        if isinstance(raw, list):
+            items = [str(x).strip() for x in raw if str(x).strip()]
+        elif isinstance(raw, str) and raw.strip():
+            items = [raw.strip()]
+        # Deduplicate while preserving order
+        seen: set[str] = set()
+        uniq: list[str] = []
+        for p in items:
+            if p not in seen:
+                seen.add(p)
+                uniq.append(p)
+        return uniq
+
+    def _current_prefix(self) -> str:
+        txt = self.prefix_combo.currentText()
+        if txt.strip() == self.EMPTY_PREFIX_LABEL:
+            return ""
+        return txt
+
+    def _on_prefix_activated(self, idx: int):
+        if idx == 0:
+            self.prefix_combo.setCurrentText("")
+
+    def _reload_prefix_combo(self, keep_text: Optional[str] = None):
+        cur = keep_text if keep_text is not None else self._current_prefix()
+        self.prefix_combo.blockSignals(True)
+        self.prefix_combo.clear()
+        self.prefix_combo.addItem(self.EMPTY_PREFIX_LABEL, "")
+        for p in self._load_saved_prefixes():
+            self.prefix_combo.addItem(p, p)
+        self.prefix_combo.setCurrentText(cur)
+        self.prefix_combo.blockSignals(False)
+
+    def _save_current_prefix(self):
+        prefix = self._current_prefix().strip()
+        if not prefix:
+            return
+        self._remember_prefix(prefix)
+
+    def _remove_current_prefix(self):
+        prefix = self._current_prefix().strip()
+        if not prefix:
+            return
+        recent = self._load_saved_prefixes()
+        if prefix in recent:
+            recent.remove(prefix)
+            self.settings.setValue("recent_prefixes", recent)
+            self.settings.sync()
+            self._reload_prefix_combo(keep_text="")
+            self._refresh_preview()
+
     def _remember_prefix(self, prefix: str):
         prefix = prefix.strip()
         if not prefix:
             return
-        recent = [str(x) for x in self.settings.value("recent_prefixes", [], type=list) if x]
+        recent = self._load_saved_prefixes()
         if prefix in recent:
             recent.remove(prefix)
         recent.insert(0, prefix)
-        self.settings.setValue("recent_prefixes", recent[:12])
+        self.settings.setValue("recent_prefixes", recent[:100])
+        self.settings.sync()
+        self._reload_prefix_combo(keep_text=prefix)
 
     def _pick_playlist_file(self):
         last_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)
@@ -1774,7 +2686,7 @@ class PlaylistDialog(QDialog):
         return None
 
     def _refresh_preview(self):
-        prefix = self.prefix_combo.currentText()
+        prefix = self._current_prefix()
         sep_mode = self._separator_mode()
         rel_dir = self._effective_rel_dir()
 
@@ -1863,7 +2775,7 @@ class PlaylistDialog(QDialog):
                 self.action_btn.setEnabled(False)
 
     def _execute(self):
-        prefix = self.prefix_combo.currentText()
+        prefix = self._current_prefix()
         sep_mode = self._separator_mode()
         use_extinf = self.extinf_cb.isChecked()
         use_crlf = self.crlf_cb.isChecked()
@@ -2169,8 +3081,9 @@ class PlaylistPathEditorDialog(QDialog):
         if prefix in recent:
             recent.remove(prefix)
         recent.insert(0, prefix)
-        recent = recent[:12]
+        recent = recent[:100]
         self.settings.setValue("recent_prefixes", recent)
+        self.settings.sync()
         current_txt = self.new_prefix_combo.currentText()
         self.new_prefix_combo.blockSignals(True)
         self.new_prefix_combo.clear()
@@ -3942,7 +4855,7 @@ class ArtworkPanel(QFrame):
 
 
 class TrackTableView(QTableView):
-    """Main track table supporting external file drops and dragging rows to The Crate."""
+    """Main track table supporting external file drops, sweep multi-select, and dragging selected rows to The Crate."""
 
     files_dropped = pyqtSignal(list)  # list[Path]
 
@@ -3953,9 +4866,155 @@ class TrackTableView(QTableView):
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self.setDefaultDropAction(Qt.DropAction.CopyAction)
         self._selected_paths_provider: Optional[Callable[[], list[str]]] = None
+        self._press_pos: Optional[QPoint] = None
+        self._press_index: QModelIndex = QModelIndex()
+        self._drag_mode: str = ""  # "", "select", or "crate"
+        self._pending_collapse_on_release: bool = False
+        self._last_drag_pos: Optional[QPoint] = None
+
+        self._autoscroll_timer = QTimer(self)
+        self._autoscroll_timer.setInterval(35)
+        self._autoscroll_timer.timeout.connect(self._on_autoscroll_tick)
 
     def set_selected_paths_provider(self, provider: Callable[[], list[str]]):
         self._selected_paths_provider = provider
+
+    def _select_range_to_pos(self, pos: QPoint):
+        model = self.model()
+        sel_model = self.selectionModel()
+        if model is None or sel_model is None or not self._press_index.isValid():
+            return
+        vp = self.viewport()
+        clamped_x = max(0, min(pos.x(), max(0, vp.width() - 1)))
+        clamped_y = max(0, min(pos.y(), max(0, vp.height() - 1)))
+        cur_idx = self.indexAt(QPoint(clamped_x, clamped_y))
+        if not cur_idx.isValid():
+            row_count = model.rowCount()
+            if row_count <= 0:
+                return
+            target_row = 0 if pos.y() < 0 else row_count - 1
+            cur_idx = model.index(target_row, max(0, self._press_index.column()))
+        r1 = min(self._press_index.row(), cur_idx.row())
+        r2 = max(self._press_index.row(), cur_idx.row())
+        top_left = model.index(r1, 0)
+        bot_right = model.index(r2, max(0, model.columnCount() - 1))
+        sel_model.select(
+            QItemSelection(top_left, bot_right),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        sel_model.setCurrentIndex(cur_idx, QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    def _on_autoscroll_tick(self):
+        if self._drag_mode != "select" or self._last_drag_pos is None:
+            self._autoscroll_timer.stop()
+            return
+        vp_h = self.viewport().height()
+        y = self._last_drag_pos.y()
+        sb = self.verticalScrollBar()
+        if y < 20:
+            sb.setValue(sb.value() - 1)
+            self._select_range_to_pos(self._last_drag_pos)
+        elif y > vp_h - 20:
+            sb.setValue(sb.value() + 1)
+            self._select_range_to_pos(self._last_drag_pos)
+        else:
+            self._autoscroll_timer.stop()
+
+    def mousePressEvent(self, event: QMouseEvent):
+        self._autoscroll_timer.stop()
+        self._drag_mode = ""
+        self._press_pos = None
+        self._press_index = QModelIndex()
+        self._pending_collapse_on_release = False
+        self._last_drag_pos = None
+
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+
+        pos = event.position().toPoint()
+        idx = self.indexAt(pos)
+        mods = event.modifiers()
+
+        if not idx.isValid() or (
+            mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+        ):
+            super().mousePressEvent(event)
+            return
+
+        sel_model = self.selectionModel()
+        if sel_model is None:
+            super().mousePressEvent(event)
+            return
+
+        self.setFocus()
+        self._press_pos = pos
+        self._press_index = idx
+
+        if sel_model.isRowSelected(idx.row(), idx.parent()):
+            # Already-selected row -> preserve multi-selection so dragging sends all selected rows to The Crate
+            self._drag_mode = "crate"
+            self._pending_collapse_on_release = True
+            sel_model.setCurrentIndex(idx, QItemSelectionModel.SelectionFlag.NoUpdate)
+        else:
+            # Unselected row -> sweep-select multiple rows as mouse drags
+            self._drag_mode = "select"
+            self._last_drag_pos = pos
+            sel_model.setCurrentIndex(
+                idx,
+                QItemSelectionModel.SelectionFlag.ClearAndSelect
+                | QItemSelectionModel.SelectionFlag.Rows,
+            )
+        event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent):
+        if not (event.buttons() & Qt.MouseButton.LeftButton):
+            super().mouseMoveEvent(event)
+            return
+
+        pos = event.position().toPoint()
+        if self._drag_mode == "crate" and self._press_pos is not None:
+            if (pos - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
+                self._pending_collapse_on_release = False
+                self._drag_mode = ""
+                self._press_pos = None
+                self.startDrag(Qt.DropAction.CopyAction)
+            event.accept()
+            return
+
+        if self._drag_mode == "select" and self._press_index.isValid():
+            self._last_drag_pos = pos
+            self._select_range_to_pos(pos)
+            vp_h = self.viewport().height()
+            if pos.y() < 20 or pos.y() > vp_h - 20:
+                if not self._autoscroll_timer.isActive():
+                    self._autoscroll_timer.start()
+            else:
+                self._autoscroll_timer.stop()
+            event.accept()
+            return
+
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent):
+        self._autoscroll_timer.stop()
+        if event.button() == Qt.MouseButton.LeftButton:
+            if (
+                self._pending_collapse_on_release
+                and self._press_index.isValid()
+                and self.selectionModel() is not None
+            ):
+                self.selectionModel().setCurrentIndex(
+                    self._press_index,
+                    QItemSelectionModel.SelectionFlag.ClearAndSelect
+                    | QItemSelectionModel.SelectionFlag.Rows,
+                )
+            self._drag_mode = ""
+            self._press_pos = None
+            self._pending_collapse_on_release = False
+            self._last_drag_pos = None
+        super().mouseReleaseEvent(event)
 
     def startDrag(self, supportedActions):
         if self._selected_paths_provider is None:
@@ -4025,7 +5084,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, settings: Optional[QSettings] = None):
         super().__init__()
-        self.setWindowTitle("Riffle")
+        self.setWindowTitle("Riffle 1.3.0")
         self._restoring_ui = True
         self.resize(1380, 800)
 
@@ -4034,11 +5093,15 @@ class MainWindow(QMainWindow):
         self.scan_worker: Optional[ScanWorker] = None
         self.drop_worker: Optional[DropScanWorker] = None
         self.trash_worker: Optional[TrashWorker] = None
+        self.organize_worker: Optional[OrganizeWorker] = None
+        self._undo_organize_worker: Optional[UndoOrganizeWorker] = None
+        self._organize_prog: Optional[QProgressDialog] = None
         self.meta_worker: Optional[MetadataWriteWorker] = None
         self._undo_meta_worker: Optional[UndoMetadataWorker] = None
         self._meta_prog: Optional[QProgressDialog] = None
         self.undo_manager = UndoManager(max_steps=50)
         self._pending_undo_action: Optional[UndoAction] = None
+        self._pending_undo_ops: list[bool] = []  # queued True=undo, False=redo while async worker runs
         self._loaded_crate_playlist_path: Optional[Path] = None
         self._open_spotify_after_scan: bool = False
         self._last_active_list: str = "table"  # "table" or "crate"
@@ -4139,15 +5202,7 @@ class MainWindow(QMainWindow):
         self.cancel_scan_btn.setVisible(False)
         self.cancel_scan_btn.clicked.connect(self.cancel_scan)
 
-        self.toggle_artwork_btn = QPushButton("Artwork")
-        self.toggle_artwork_btn.setCheckable(True)
-        self.toggle_artwork_btn.setChecked(True)
-        self.toggle_artwork_btn.setIcon(
-            ui_icon("image-x-generic", QStyle.StandardPixmap.SP_FileDialogDetailedView)
-        )
-        self.toggle_artwork_btn.setToolTip("Show or hide the Cover Artwork viewer & editor")
-        self.toggle_artwork_btn.toggled.connect(self._on_toggle_artwork)
-
+        self._artwork_visible: bool = True
         self.toggle_crate_btn = QPushButton("Crate (0)")
         self.toggle_crate_btn.setCheckable(True)
         self.toggle_crate_btn.setChecked(True)
@@ -4183,6 +5238,11 @@ class MainWindow(QMainWindow):
         self._transport_sep_left = _vsep()
         self._transport_sep_right = _vsep()
 
+        top_row.addWidget(self.undo_btn)
+        top_row.addWidget(self.redo_btn)
+        top_row.addSpacing(4)
+        top_row.addWidget(_vsep())
+        top_row.addSpacing(4)
         top_row.addWidget(browse_btn)
         top_row.addWidget(self.folder_edit, 1)
         top_row.addWidget(self.scan_btn)
@@ -4194,12 +5254,6 @@ class MainWindow(QMainWindow):
         top_row.addWidget(self._transport_slot, 2)
         top_row.addWidget(self._transport_sep_right)
         top_row.addSpacing(4)
-        top_row.addWidget(self.undo_btn)
-        top_row.addWidget(self.redo_btn)
-        top_row.addSpacing(4)
-        top_row.addWidget(_vsep())
-        top_row.addSpacing(4)
-        top_row.addWidget(self.toggle_artwork_btn)
         top_row.addWidget(self.toggle_crate_btn)
         main_layout.addLayout(top_row)
 
@@ -4242,7 +5296,7 @@ class MainWindow(QMainWindow):
 
         # Always-visible mini cover thumbnail (right edge inside filter box); click toggles Artwork panel
         self.artwork_thumb = ArtworkThumb()
-        self.artwork_thumb.clicked.connect(self.toggle_artwork_btn.toggle)
+        self.artwork_thumb.clicked.connect(self.toggle_artwork_panel)
         f_grid.addWidget(
             self.artwork_thumb,
             0,
@@ -4612,8 +5666,13 @@ class MainWindow(QMainWindow):
         bottom_row.setContentsMargins(0, 0, 0, 0)
         bottom_row.setSpacing(6)
 
-        select_all_btn = QPushButton("Select All")
-        select_all_btn.clicked.connect(self.table.selectAll)
+        self.select_all_btn = QPushButton("Select All")
+        self.select_all_btn.setToolTip("Select all songs (Alt+Click or Ctrl+Shift+A to deselect all)")
+        self.select_all_btn.clicked.connect(self._on_select_all_clicked)
+        # Keep width steady so holding Alt doesn't shift the bottom bar
+        self.select_all_btn.setText("Deselect All")
+        self.select_all_btn.setMinimumWidth(self.select_all_btn.sizeHint().width())
+        self.select_all_btn.setText("Select All")
 
         self.add_crate_btn = QPushButton("Crate →")
         self.add_crate_btn.setToolTip("Add selected songs to The Crate (Ctrl+D)")
@@ -4628,6 +5687,38 @@ class MainWindow(QMainWindow):
         self.move_files_btn.setIcon(make_move_icon())
         self.move_files_btn.setToolTip("Move selected songs (SHA-256 verified)")
         self.move_files_btn.clicked.connect(lambda: self.open_transfer_dialog("move"))
+
+        self.tag_to_file_btn = QToolButton()
+        self.tag_to_file_btn.setText("Tag → File")
+        self.tag_to_file_btn.setIcon(
+            ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        )
+        self.tag_to_file_btn.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.tag_to_file_btn.setPopupMode(
+            QToolButton.ToolButtonPopupMode.MenuButtonPopup
+        )
+        self.tag_to_file_btn.setToolTip(
+            "Quick Tag → File using your saved folder & pattern (Ctrl+Shift+R)\n"
+            "Click the arrow for Preview & Pattern editor (Ctrl+R)"
+        )
+        self.tag_to_file_btn.clicked.connect(self.run_quick_tag_to_file)
+
+        ttf_menu = QMenu(self.tag_to_file_btn)
+        self.ttf_preview_act = QAction("Tag → File (Preview & Pattern)...\tCtrl+R", ttf_menu)
+        self.ttf_preview_act.setIcon(
+            ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        )
+        self.ttf_preview_act.triggered.connect(lambda: self.open_tag_to_file_dialog())
+        self.ttf_quick_act = QAction(
+            "Quick Tag → File (Use Saved Pattern)\tCtrl+Shift+R", ttf_menu
+        )
+        self.ttf_quick_act.setIcon(make_move_icon())
+        self.ttf_quick_act.triggered.connect(self.run_quick_tag_to_file)
+        ttf_menu.addAction(self.ttf_preview_act)
+        ttf_menu.addAction(self.ttf_quick_act)
+        self.tag_to_file_btn.setMenu(ttf_menu)
 
         self.playlist_menu_btn = QPushButton("Playlist")
         self.playlist_menu_btn.setIcon(
@@ -4662,10 +5753,11 @@ class MainWindow(QMainWindow):
         pl_menu.addAction(self.edit_pl_paths_act)
         self.playlist_menu_btn.setMenu(pl_menu)
 
-        bottom_row.addWidget(select_all_btn)
+        bottom_row.addWidget(self.select_all_btn)
         bottom_row.addWidget(self.add_crate_btn)
         bottom_row.addWidget(self.copy_files_btn)
         bottom_row.addWidget(self.move_files_btn)
+        bottom_row.addWidget(self.tag_to_file_btn)
         bottom_row.addWidget(self.playlist_menu_btn)
         bottom_row.addStretch(1)
 
@@ -4716,6 +5808,9 @@ class MainWindow(QMainWindow):
         google_shortcut = QShortcut(QKeySequence("Ctrl+G"), self)
         google_shortcut.activated.connect(lambda: self.lookup_current_on_web("google"))
 
+        google_custom_shortcut = QShortcut(QKeySequence("Ctrl+Shift+G"), self)
+        google_custom_shortcut.activated.connect(self.open_google_search_customizer)
+
         undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
         undo_shortcut.activated.connect(self._on_undo_shortcut)
 
@@ -4730,6 +5825,15 @@ class MainWindow(QMainWindow):
 
         crate_shortcut = QShortcut(QKeySequence("Ctrl+D"), self)
         crate_shortcut.activated.connect(self.add_selected_to_crate)
+
+        deselect_shortcut = QShortcut(QKeySequence("Ctrl+Shift+A"), self)
+        deselect_shortcut.activated.connect(self.deselect_all_tracks)
+
+        ttf_preview_shortcut = QShortcut(QKeySequence("Ctrl+R"), self)
+        ttf_preview_shortcut.activated.connect(lambda: self.open_tag_to_file_dialog())
+
+        ttf_quick_shortcut = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
+        ttf_quick_shortcut.activated.connect(self.run_quick_tag_to_file)
 
         space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self.table)
         space_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
@@ -4798,7 +5902,7 @@ class MainWindow(QMainWindow):
                     self._last_crate_height = max(120, v_sizes[1])
 
     def _apply_saved_sidebar_sizes(self):
-        any_open = self.toggle_artwork_btn.isChecked() or self.toggle_crate_btn.isChecked()
+        any_open = self._artwork_visible or self.toggle_crate_btn.isChecked()
         if not any_open:
             return
         min_table_w = max(260, self.table.minimumWidth())
@@ -4814,7 +5918,7 @@ class MainWindow(QMainWindow):
         self._restoring_ui = True
         try:
             self.splitter.setSizes([max(min_table_w, total_w - target_side_w), target_side_w])
-            if self.toggle_artwork_btn.isChecked() and self.toggle_crate_btn.isChecked():
+            if self._artwork_visible and self.toggle_crate_btn.isChecked():
                 self.right_sidebar.setSizes(
                     [max(120, self._last_artwork_height), max(120, self._last_crate_height)]
                 )
@@ -4937,11 +6041,9 @@ class MainWindow(QMainWindow):
 
         art_vis = self.settings.value("artwork_visible", True, type=bool)
         crate_vis = self.settings.value("crate_visible", True, type=bool)
-        self.toggle_artwork_btn.blockSignals(True)
+        self._artwork_visible = art_vis
         self.toggle_crate_btn.blockSignals(True)
-        self.toggle_artwork_btn.setChecked(art_vis)
         self.toggle_crate_btn.setChecked(crate_vis)
-        self.toggle_artwork_btn.blockSignals(False)
         self.toggle_crate_btn.blockSignals(False)
         self.artwork_panel.setVisible(art_vis)
         self.crate_panel.setVisible(crate_vis)
@@ -5030,7 +6132,7 @@ class MainWindow(QMainWindow):
         )
         self.settings.setValue("crate_col_widths_v2", self._encode_width_map(self._crate_col_widths))
         self.settings.setValue("crate_hidden_cols_v2", c_hidden)
-        self.settings.setValue("artwork_visible", self.toggle_artwork_btn.isChecked())
+        self.settings.setValue("artwork_visible", self._artwork_visible)
         self.settings.setValue("crate_visible", self.toggle_crate_btn.isChecked())
         self.settings.sync()
 
@@ -5049,6 +6151,13 @@ class MainWindow(QMainWindow):
         if self.meta_worker and self.meta_worker.isRunning():
             self.meta_worker.cancel()
             self.meta_worker.wait(4000)
+        if self.organize_worker and self.organize_worker.isRunning():
+            self.organize_worker.cancel()
+            self.organize_worker.wait(4000)
+        if self._undo_organize_worker and self._undo_organize_worker.isRunning():
+            self._undo_organize_worker.wait(4000)
+        if self._undo_meta_worker and self._undo_meta_worker.isRunning():
+            self._undo_meta_worker.wait(4000)
         super().closeEvent(event)
 
     # --- Header Column Visibility Menu ---
@@ -5591,21 +6700,76 @@ class MainWindow(QMainWindow):
 
     # --- Web Release Date Lookup & Clipboard Helpers ---
 
-    def lookup_track_on_web(self, track: Track, provider: str = "google"):
-        url = build_web_lookup_url(track, provider)
-        QDesktopServices.openUrl(url)
-        self.statusBar().showMessage(
-            f"Opened {provider.title()} search for: {build_artist_album_text(track)}", 3000
-        )
+    def _active_google_template(self) -> str:
+        tpl = self.settings.value(
+            "google_search_template", DEFAULT_GOOGLE_SEARCH_TEMPLATE, type=str
+        ).strip()
+        return tpl or DEFAULT_GOOGLE_SEARCH_TEMPLATE
 
-    def lookup_current_on_web(self, provider: str = "google"):
+    def _saved_google_presets(self) -> list[str]:
+        raw = self.settings.value("google_search_presets", None)
+        presets: list[str] = []
+        if isinstance(raw, list):
+            presets = [str(p).strip() for p in raw if str(p).strip()]
+        elif isinstance(raw, str) and raw.strip():
+            presets = [raw.strip()]
+        if not presets:
+            presets = list(DEFAULT_GOOGLE_SEARCH_PRESETS)
+        active = self._active_google_template()
+        if active not in presets:
+            presets.insert(0, active)
+        return presets
+
+    def lookup_track_on_web(
+        self,
+        track: Track,
+        provider: str = "google",
+        custom_template: Optional[str] = None,
+    ):
+        tpl = (
+            custom_template
+            if custom_template is not None
+            else (self._active_google_template() if provider == "google" else None)
+        )
+        url = build_web_lookup_url(track, provider, custom_template=tpl)
+        QDesktopServices.openUrl(url)
+        if provider == "google":
+            q = build_custom_google_query(track, tpl)
+            self.statusBar().showMessage(f'Opened Google search: "{q}"', 3500)
+        else:
+            self.statusBar().showMessage(
+                f"Opened {provider.title()} search for: {build_artist_album_text(track)}", 3000
+            )
+
+    def lookup_current_on_web(
+        self,
+        provider: str = "google",
+        custom_template: Optional[str] = None,
+    ):
         track = self.current_or_first_selected_track()
         if track is None:
             QMessageBox.information(
                 self, "No Song Selected", "Select a song first to search on the web."
             )
             return
-        self.lookup_track_on_web(track, provider)
+        self.lookup_track_on_web(track, provider, custom_template=custom_template)
+
+    def open_google_search_customizer(self, track: Optional[Track] = None):
+        target = track if track is not None else self.current_or_first_selected_track()
+        dlg = GoogleSearchDialog(
+            settings=self.settings,
+            sample_track=target,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            if dlg.chosen_action in {"search_and_save", "search_once"} and target is not None:
+                self.lookup_track_on_web(
+                    target, "google", custom_template=dlg.chosen_template
+                )
+            elif dlg.chosen_action == "save_only":
+                self.statusBar().showMessage(
+                    f"Saved Google Search template: {dlg.chosen_template}", 3500
+                )
 
     def copy_current_cell(self):
         idx = self.table.currentIndex()
@@ -5644,7 +6808,8 @@ class MainWindow(QMainWindow):
         col_name = TrackTableModel.COLUMNS[idx.column()]
         cell_text = str(self.proxy.data(idx, Qt.ItemDataRole.DisplayRole) or "")
         artist_album = build_artist_album_text(track)
-        release_query = build_release_date_query(track)
+        active_google_tpl = self._active_google_template()
+        google_query = build_custom_google_query(track, active_google_tpl)
 
         menu = QMenu(self)
 
@@ -5658,6 +6823,20 @@ class MainWindow(QMainWindow):
             )
             edit_cell_act.triggered.connect(lambda: self.table.edit(idx))
             menu.addAction(edit_cell_act)
+
+            clipboard = QApplication.clipboard()
+            clip_txt = (clipboard.text() if clipboard is not None else "").strip()
+            if clip_txt and not self._clipboard_has_image():
+                short_clip = re.sub(r"[\r\n]+", " ", clip_txt)
+                short_clip = short_clip if len(short_clip) <= 28 else short_clip[:25] + "..."
+                paste_cell_act = QAction(f'Paste "{short_clip}" into {col_name}\tCtrl+V', self)
+                paste_cell_act.setIcon(
+                    ui_icon("edit-paste", QStyle.StandardPixmap.SP_FileDialogContentsView)
+                )
+                paste_cell_act.triggered.connect(
+                    lambda _chk=False, pidx=idx: self.paste_text_into_current_tag_cell(pidx)
+                )
+                menu.addAction(paste_cell_act)
             menu.addSeparator()
 
         preview_act = QAction("Preview in Riffle (Double-Click / Space)", self)
@@ -5676,14 +6855,36 @@ class MainWindow(QMainWindow):
 
         menu.addSeparator()
 
-        google_act = QAction(
-            f'Search Google: Release Date ("{artist_album[:36]}")\tCtrl+G', self
-        )
+        short_q = google_query if len(google_query) <= 44 else google_query[:41] + "..."
+        google_act = QAction(f'Search Google: "{short_q}"\tCtrl+G', self)
         google_act.setIcon(ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView))
         google_act.triggered.connect(lambda: self.lookup_track_on_web(track, "google"))
         menu.addAction(google_act)
 
         web_menu = menu.addMenu("More Web Lookups")
+        customize_g_act = QAction("Customize Google Search...\tCtrl+Shift+G", self)
+        customize_g_act.setIcon(
+            ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        )
+        customize_g_act.triggered.connect(lambda: self.open_google_search_customizer(track))
+        web_menu.addAction(customize_g_act)
+
+        presets = self._saved_google_presets()
+        if presets:
+            web_menu.addSeparator()
+            for preset in presets[:10]:
+                pq = build_custom_google_query(track, preset)
+                pq_short = pq if len(pq) <= 46 else pq[:43] + "..."
+                p_act = QAction(f'Google: "{pq_short}"', self)
+                p_act.setToolTip(preset)
+                p_act.triggered.connect(
+                    lambda _chk=False, t=track, tpl=preset: self.lookup_track_on_web(
+                        t, "google", custom_template=tpl
+                    )
+                )
+                web_menu.addAction(p_act)
+
+        web_menu.addSeparator()
         mb_act = QAction("Lookup Release on MusicBrainz", self)
         mb_act.triggered.connect(lambda: self.lookup_track_on_web(track, "musicbrainz"))
         web_menu.addAction(mb_act)
@@ -5698,8 +6899,8 @@ class MainWindow(QMainWindow):
         copy_aa_act.triggered.connect(lambda: self._copy_text(artist_album))
         menu.addAction(copy_aa_act)
 
-        copy_rq_act = QAction("Copy Release Date Search Query", self)
-        copy_rq_act.triggered.connect(lambda: self._copy_text(release_query))
+        copy_rq_act = QAction("Copy Google Search Query", self)
+        copy_rq_act.triggered.connect(lambda: self._copy_text(google_query))
         menu.addAction(copy_rq_act)
 
         artist_title = f"{track.artist} - {track.title}" if track.artist else track.title
@@ -5774,6 +6975,18 @@ class MainWindow(QMainWindow):
         move_files_act.triggered.connect(lambda: self.open_transfer_dialog("move"))
         menu.addAction(move_files_act)
 
+        ttf_quick_ctx = QAction("Tag → File (Quick)\tCtrl+Shift+R", self)
+        ttf_quick_ctx.setIcon(make_move_icon())
+        ttf_quick_ctx.triggered.connect(self.run_quick_tag_to_file)
+        menu.addAction(ttf_quick_ctx)
+
+        ttf_prev_ctx = QAction("Tag → File (Preview & Pattern)...\tCtrl+R", self)
+        ttf_prev_ctx.setIcon(
+            ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        )
+        ttf_prev_ctx.triggered.connect(lambda: self.open_tag_to_file_dialog())
+        menu.addAction(ttf_prev_ctx)
+
         remove_list_act = QAction("Remove (from list only)\tDel", self)
         remove_list_act.setIcon(
             ui_icon("list-remove", QStyle.StandardPixmap.SP_DialogDiscardButton)
@@ -5803,12 +7016,23 @@ class MainWindow(QMainWindow):
     # --- Sidebar Visibility, F2 Tag Editing & Cover Artwork Operations ---
 
     def _sync_right_sidebar_visibility(self):
-        any_open = self.toggle_artwork_btn.isChecked() or self.toggle_crate_btn.isChecked()
+        any_open = self._artwork_visible or self.toggle_crate_btn.isChecked()
         self.right_sidebar.setVisible(any_open)
         if any_open:
             self._apply_saved_sidebar_sizes()
 
+    def set_artwork_panel_visible(self, visible: bool):
+        visible = bool(visible)
+        if self._artwork_visible == visible and self.artwork_panel.isVisible() == visible:
+            return
+        self._artwork_visible = visible
+        self._on_toggle_artwork(visible)
+
+    def toggle_artwork_panel(self):
+        self.set_artwork_panel_visible(not self._artwork_visible)
+
     def _on_toggle_artwork(self, checked: bool):
+        self._artwork_visible = bool(checked)
         if not checked:
             self._capture_live_sidebar_sizes()
         self.artwork_panel.setVisible(checked)
@@ -5851,7 +7075,7 @@ class MainWindow(QMainWindow):
         else:
             self.artwork_thumb.set_cover_pixmap(None, "No Artwork")
 
-        if self.toggle_artwork_btn.isChecked():
+        if self._artwork_visible:
             self.artwork_panel.update_for_selection(
                 sel, cur, payload=payload, payload_prefetched=True
             )
@@ -6381,6 +7605,52 @@ class MainWindow(QMainWindow):
             return
         self.redo_last_action()
 
+    def _clipboard_has_image(self) -> bool:
+        clipboard = QApplication.clipboard()
+        if clipboard is None:
+            return False
+        mime_data = clipboard.mimeData()
+        if mime_data is not None:
+            if mime_data.hasUrls():
+                for url in mime_data.urls():
+                    if url.isLocalFile():
+                        p = Path(url.toLocalFile())
+                        if p.is_file() and p.suffix.lower() in ArtworkPanel.SUPPORTED_IMAGE_EXTS:
+                            return True
+            if mime_data.hasFormat("image/jpeg") or mime_data.hasFormat("image/png"):
+                return True
+        img = clipboard.image()
+        return not img.isNull()
+
+    def paste_text_into_current_tag_cell(self, proxy_idx: Optional[QModelIndex] = None) -> bool:
+        idx = proxy_idx if (proxy_idx is not None and proxy_idx.isValid()) else self.table.currentIndex()
+        if not idx.isValid():
+            return False
+        src_idx = self.proxy.mapToSource(idx)
+        col = src_idx.column()
+        field_name = TrackTableModel.COLUMN_TO_TAG_FIELD.get(col)
+        if not field_name:
+            col_name = (
+                TrackTableModel.COLUMNS[col]
+                if 0 <= col < len(TrackTableModel.COLUMNS)
+                else "column"
+            )
+            self.statusBar().showMessage(f"Cannot paste text: '{col_name}' is read-only.", 2500)
+            return False
+
+        clipboard = QApplication.clipboard()
+        raw_text = clipboard.text() if clipboard is not None else ""
+        if field_name == "comment":
+            cleaned = raw_text.strip()
+        else:
+            cleaned = re.sub(r"[\r\n]+", " ", raw_text).strip()
+        if not cleaned:
+            return False
+
+        col_label = TrackTableModel.COLUMNS[col]
+        self._on_tag_edit_requested(src_idx.row(), col_label, field_name, cleaned)
+        return True
+
     def _on_paste_shortcut(self):
         fw = QApplication.focusWidget()
         if isinstance(fw, QLineEdit):
@@ -6389,6 +7659,20 @@ class MainWindow(QMainWindow):
         if isinstance(fw, QPlainTextEdit):
             fw.paste()
             return
+
+        # 1. Image in clipboard -> paste Cover Artwork when Artwork panel is open
+        if self._clipboard_has_image():
+            if self.artwork_panel.isVisible() and self.artwork_panel.paste_btn.isEnabled():
+                self.paste_artwork_from_clipboard()
+            return
+
+        # 2. Plain text in clipboard + song table cell selected -> paste directly into tag cell
+        clipboard = QApplication.clipboard()
+        clip_text = (clipboard.text() if clipboard is not None else "").strip()
+        if clip_text and self.table.currentIndex().isValid():
+            self.paste_text_into_current_tag_cell()
+            return
+
         if self.artwork_panel.isVisible() and self.artwork_panel.paste_btn.isEnabled():
             self.paste_artwork_from_clipboard()
 
@@ -6426,15 +7710,59 @@ class MainWindow(QMainWindow):
             self._refresh_undo_buttons()
             return
 
+        if isinstance(action, FileOrganizeAction):
+            if self._undo_organize_worker and self._undo_organize_worker.isRunning():
+                QMessageBox.information(
+                    self, "Busy", "Wait for the current file organize operation to finish."
+                )
+                return
+            if is_undo:
+                track_moves = [(new_p, old_p) for old_p, new_p in reversed(action.track_moves)]
+                comp_moves = [(new_p, old_p) for old_p, new_p in reversed(action.companion_moves)]
+            else:
+                track_moves = list(action.track_moves)
+                comp_moves = list(action.companion_moves)
+
+            tracks_by_path_org: dict[str, Track] = {
+                t.abs_path: t for t in self.model.active_tracks()
+            }
+            for t in self.crate_panel.tracks():
+                tracks_by_path_org.setdefault(t.abs_path, t)
+            affected_org = [
+                tracks_by_path_org[src] for src, _dst in track_moves if src in tracks_by_path_org
+            ]
+            self._release_player_if_affected(affected_org)
+            self._undo_organize_label = f"{verb}: {action.label}"
+            self._undo_organize_worker = UndoOrganizeWorker(
+                track_moves=track_moves,
+                companion_moves=comp_moves,
+                protected_roots=action.protected_roots,
+                prune_empty=action.prune_empty,
+            )
+            self._undo_organize_worker.finished_undo.connect(self._on_undo_organize_finished)
+            self._undo_organize_worker.start()
+            self._refresh_undo_buttons()
+            return
+
         if (self.meta_worker and self.meta_worker.isRunning()) or (
             self._undo_meta_worker and self._undo_meta_worker.isRunning()
         ):
             QMessageBox.information(self, "Busy", "Wait for the current tag operation to finish.")
             return
 
-        tracks_by_path: dict[str, Track] = {t.abs_path: t for t in self.model.active_tracks()}
+        tracks_by_path: dict[str, Track] = {}
+        for t in self.model.active_tracks():
+            tracks_by_path[t.abs_path] = t
+            try:
+                tracks_by_path.setdefault(str(Path(t.abs_path).resolve()), t)
+            except OSError:
+                pass
         for t in self.crate_panel.tracks():
             tracks_by_path.setdefault(t.abs_path, t)
+            try:
+                tracks_by_path.setdefault(str(Path(t.abs_path).resolve()), t)
+            except OSError:
+                pass
 
         lib_path = Path(self.library_root) if self.library_root else None
         if isinstance(action, TagEditAction):
@@ -6465,6 +7793,11 @@ class MainWindow(QMainWindow):
         self._refresh_undo_buttons()
 
     def _on_undo_meta_finished(self, updated_pairs: list, errors: list):
+        worker = self._undo_meta_worker
+        self._undo_meta_worker = None
+        if worker is not None:
+            worker.wait(3000)
+            worker.deleteLater()
         if updated_pairs:
             self.model.apply_updated_tracks(updated_pairs)
             self.crate_panel.apply_updated_tracks(updated_pairs)
@@ -6478,14 +7811,39 @@ class MainWindow(QMainWindow):
             )
         else:
             self.statusBar().showMessage(getattr(self, "_undo_meta_label", "Done"), 3500)
+        self._refresh_undo_buttons()
+        self._drain_pending_undo_ops()
+
+    def _is_undo_worker_busy(self) -> bool:
+        return (
+            self._undo_meta_worker is not None
+            or self._undo_organize_worker is not None
+            or (self.meta_worker is not None and self.meta_worker.isRunning())
+            or (self.organize_worker is not None and self.organize_worker.isRunning())
+        )
+
+    def _drain_pending_undo_ops(self):
+        if not self._pending_undo_ops or self._is_undo_worker_busy():
+            return
+        is_undo = self._pending_undo_ops.pop(0)
+        if is_undo:
+            self.undo_last_action()
+        else:
+            self.redo_last_action()
 
     def undo_last_action(self):
+        if self._is_undo_worker_busy():
+            self._pending_undo_ops.append(True)
+            return
         action = self.undo_manager.pop_undo()
         if action is None:
             return
         self._apply_undo_or_redo(action, is_undo=True)
 
     def redo_last_action(self):
+        if self._is_undo_worker_busy():
+            self._pending_undo_ops.append(False)
+            return
         action = self.undo_manager.pop_redo()
         if action is None:
             return
@@ -6623,12 +7981,270 @@ class MainWindow(QMainWindow):
 
     # --- Copy, Verified Move, Move to Trash & Playlist Triggers ---
 
-    def _on_tracks_moved(self, moved_pairs: list[tuple[str, Path]]):
+    def _on_tracks_moved(
+        self,
+        moved_pairs: list[tuple[str, Path]],
+        keep_outside_root: bool = False,
+        fallback_root: Optional[Path] = None,
+    ):
         lib_path = Path(self.library_root) if self.library_root else None
-        self.model.apply_moved_paths(moved_pairs, lib_path)
+        self.model.apply_moved_paths(
+            moved_pairs,
+            lib_path,
+            keep_outside_root=keep_outside_root,
+            fallback_root=fallback_root,
+        )
         self.crate_panel.apply_moved_paths(moved_pairs, lib_path)
         self._refresh_filter_combos_from_model()
         self.apply_filters()
+        self._refresh_artwork_panel()
+
+    def _on_undo_organize_finished(
+        self,
+        moved_pairs: list,
+        companion_ok: list,
+        pruned_dirs: list,
+        errors: list,
+    ):
+        worker = self._undo_organize_worker
+        self._undo_organize_worker = None
+        if worker is not None:
+            worker.wait(3000)
+            worker.deleteLater()
+        if moved_pairs:
+            saved_base = self.settings.value("organize_base_dir", "", type=str).strip()
+            fb = Path(saved_base) if saved_base else None
+            self._on_tracks_moved(moved_pairs, keep_outside_root=True, fallback_root=fb)
+        label = getattr(self, "_undo_organize_label", "Tag → File")
+        if errors:
+            QMessageBox.warning(
+                self,
+                "Undo/Redo Completed with Warnings",
+                f"{label}\n\n" + "\n".join(errors[:10]),
+            )
+        else:
+            self.statusBar().showMessage(label, 4000)
+        self._refresh_undo_buttons()
+        self._drain_pending_undo_ops()
+
+    def _on_organize_finished(
+        self,
+        result: OrganizeResult,
+        mode: str,
+        base_dir: str,
+        prune_empty: bool,
+        protected_roots: list[str],
+    ):
+        if result.moved_pairs:
+            fb = Path(base_dir) if base_dir else None
+            self._on_tracks_moved(result.moved_pairs, keep_outside_root=True, fallback_root=fb)
+        if mode == "move" and (result.moved_pairs or result.companion_moves):
+            track_moves = [(old_abs, str(new_dst.resolve())) for old_abs, new_dst in result.moved_pairs]
+            action = FileOrganizeAction(
+                label=f"Tag → File ({len(track_moves)} track(s))",
+                track_moves=track_moves,
+                companion_moves=list(result.companion_moves),
+                protected_roots=list(protected_roots),
+                prune_empty=prune_empty,
+            )
+            self.undo_manager.push(action)
+            self._refresh_undo_buttons()
+
+        msg = f"Tag → File: {result.succeeded} organized"
+        if result.companion_moves:
+            msg += f", {len(result.companion_moves)} companion(s)"
+        if result.pruned_dirs:
+            msg += f", {len(result.pruned_dirs)} empty folder(s) removed"
+        if result.failed:
+            msg += f", {result.failed} failed"
+        self.statusBar().showMessage(msg, 5000)
+
+    def open_tag_to_file_dialog(self, warning_banner: str = ""):
+        if self._is_undo_worker_busy():
+            QMessageBox.information(
+                self, "Busy", "Wait for the current tag or file operation to finish."
+            )
+            return
+        tracks = self.selected_tracks()
+        if not tracks:
+            QMessageBox.information(self, "No Selection", "Select one or more songs first.")
+            return
+        dlg = TagToFileDialog(
+            tracks=tracks,
+            settings=self.settings,
+            library_root=self.library_root,
+            warning_banner=warning_banner,
+            before_start_cb=self._release_player_if_affected,
+            on_organized_cb=self._on_organize_finished,
+            parent=self,
+        )
+        dlg.exec()
+
+    def run_quick_tag_to_file(self):
+        tracks = self.selected_tracks()
+        if not tracks:
+            QMessageBox.information(self, "No Selection", "Select one or more songs first.")
+            return
+        if self._is_undo_worker_busy():
+            QMessageBox.information(
+                self, "Busy", "Wait for the current tag or file operation to finish."
+            )
+            return
+
+        pattern = self.settings.value("organize_pattern", "", type=str).strip()
+        base_dir = self.settings.value("organize_base_dir", "", type=str).strip() or self.library_root
+        if not pattern or (not is_absolute_pattern(pattern) and not base_dir):
+            self.open_tag_to_file_dialog(
+                warning_banner="Set your Library Folder and Naming Pattern first, then click Apply."
+            )
+            return
+
+        collision = self.settings.value("organize_collision_policy", "skip", type=str)
+        move_comp = self.settings.value("organize_move_companions", True, type=bool)
+        prune_empty = self.settings.value("organize_prune_empty", True, type=bool)
+
+        plan = build_organize_plan(
+            tracks=tracks,
+            base_dir=base_dir,
+            pattern=pattern,
+            mode="move",
+            collision_policy=collision,
+            move_companions=move_comp,
+        )
+
+        if plan.has_warnings:
+            n_missing = sum(1 for it in plan.items if it.status == "missing_tag")
+            n_conflict = sum(1 for it in plan.items if it.status == "conflict")
+            n_err = sum(1 for it in plan.items if it.status == "error")
+            reasons: list[str] = []
+            if n_missing:
+                reasons.append(f"{n_missing} track(s) with missing tags")
+            if n_conflict:
+                reasons.append(f"{n_conflict} filename conflict(s)")
+            if n_err:
+                reasons.append(f"{n_err} error(s)")
+            self.open_tag_to_file_dialog(
+                warning_banner="Quick Tag → File paused for review: "
+                + ", ".join(reasons)
+                + ". Fix tags or review unchecked rows before applying."
+            )
+            return
+
+        if plan.actionable_count == 0:
+            self.statusBar().showMessage(
+                "All selected tracks already match your Tag → File pattern.", 4000
+            )
+            return
+
+        has_space, req_b, free_b = check_organize_disk_space(plan, "move")
+        if not has_space:
+            QMessageBox.warning(
+                self,
+                "Insufficient Disk Space",
+                f"Not enough free disk space at destination.\n\n"
+                f"Required: {format_size(req_b)}\nAvailable: {format_size(free_b)}",
+            )
+            return
+
+        active_tracks = [
+            it.track
+            for it in plan.items
+            if it.enabled and it.status in {"move", "rename"}
+        ]
+        self._release_player_if_affected(active_tracks)
+
+        protected: list[Path] = []
+        if self.library_root:
+            protected.append(Path(self.library_root))
+        if base_dir:
+            protected.append(Path(base_dir))
+
+        self._quick_org_base_dir = base_dir
+        self._quick_org_prune = prune_empty
+        self._quick_org_protected = [str(p) for p in protected]
+
+        self._organize_prog = QProgressDialog(
+            "Organizing files from tags...", "Cancel", 0, max(1, len(active_tracks)), self
+        )
+        self._organize_prog.setWindowTitle("Tag → File")
+        self._organize_prog.setWindowModality(Qt.WindowModality.WindowModal)
+        self._organize_prog.setMinimumDuration(250)
+
+        self.organize_worker = OrganizeWorker(
+            plan=plan,
+            mode="move",
+            prune_empty=prune_empty,
+            protected_roots=protected,
+        )
+        self.organize_worker.progress.connect(self._on_quick_organize_progress)
+        self._organize_prog.canceled.connect(self.organize_worker.cancel)
+        self.organize_worker.finished_organize.connect(self._on_quick_organize_finished)
+        self.organize_worker.start()
+
+    def _on_quick_organize_progress(self, current: int, _total: int, stage: str, filename: str):
+        if self._organize_prog is not None:
+            self._organize_prog.setValue(current)
+            self._organize_prog.setLabelText(f"{stage}: {filename}")
+
+    def _on_quick_organize_finished(self, result: OrganizeResult):
+        worker = self.organize_worker
+        self.organize_worker = None
+        if worker is not None:
+            worker.wait(3000)
+            worker.deleteLater()
+        if self._organize_prog is not None:
+            try:
+                self._organize_prog.canceled.disconnect()
+            except TypeError:
+                pass
+            self._organize_prog.close()
+            self._organize_prog.deleteLater()
+            self._organize_prog = None
+
+        self._on_organize_finished(
+            result=result,
+            mode="move",
+            base_dir=getattr(self, "_quick_org_base_dir", ""),
+            prune_empty=getattr(self, "_quick_org_prune", True),
+            protected_roots=getattr(self, "_quick_org_protected", []),
+        )
+        if result.errors:
+            QMessageBox.warning(
+                self,
+                "Tag → File Completed with Warnings",
+                "\n".join(result.errors[:10]),
+            )
+
+    def _update_select_all_label(self, alt_held: bool):
+        want = "Deselect All" if alt_held else "Select All"
+        if self.select_all_btn.text() != want:
+            self.select_all_btn.setText(want)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Alt:
+            self._update_select_all_label(True)
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Alt:
+            self._update_select_all_label(False)
+        super().keyReleaseEvent(event)
+
+    def changeEvent(self, event: QEvent):
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+            self._update_select_all_label(False)
+        super().changeEvent(event)
+
+    def _on_select_all_clicked(self):
+        if QApplication.keyboardModifiers() & Qt.KeyboardModifier.AltModifier:
+            self.deselect_all_tracks()
+        else:
+            self.table.selectAll()
+
+    def deselect_all_tracks(self):
+        self.table.clearSelection()
+        self.table.setCurrentIndex(QModelIndex())
+        self.update_stats()
         self._refresh_artwork_panel()
 
     def _on_tracks_trashed(self, trashed_paths: list[str]):

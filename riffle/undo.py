@@ -52,12 +52,22 @@ class PlaylistFileAction:
     after_bytes: bytes
 
 
+@dataclass
+class FileOrganizeAction:
+    label: str
+    track_moves: list[tuple[str, str]]  # [(old_abs, new_abs), ...]
+    companion_moves: list[tuple[str, str]]  # [(old_abs, new_abs), ...]
+    protected_roots: list[str]
+    prune_empty: bool = True
+
+
 UndoAction = Union[
     CrateSnapshotAction,
     MainListSnapshotAction,
     TagEditAction,
     ArtworkEditAction,
     PlaylistFileAction,
+    FileOrganizeAction,
 ]
 
 
