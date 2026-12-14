@@ -5,12 +5,12 @@
 <h1 align="center">Riffle</h1>
 
 <p align="center">
-  <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, drag-and-drop Crate workbench, and cross-device playlist tool</b><br>
-  Built with Python, PyQt6, and Mutagen · <b>v1.2.2</b>
+  <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, Puddletag-style Tag → File organizer, drag-and-drop Crate workbench, and cross-device playlist tool</b><br>
+  Built with Python, PyQt6, and Mutagen · <b>v1.3.2</b>
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.2.2 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.3.2 Main Window" width="960" />
 </p>
 
 ---
@@ -30,16 +30,22 @@
 - **Crate-Digging Search & 15+ Filters**
   - Instant search across Title, Artist, Album Artist, Album, Composer, Genre, Language, Comment, Year/Release Date, Format, and Folder Path — with `"exact phrase"` and `-exclude` support (e.g. `jazz -live`).
   - Dedicated dropdowns for **Language**, **Genre**, and **Format** (including `<Untagged>` detection) and toggleable **Decade** chips (`≤50s` through `2020s`).
-  - Collapsible **More Filters** panel for **Title**, **Folder**, **Composer**, **Length**, **Quality** (`Lossless Only`, `Hi-Res / DSD Only`, `Lossy Only`, `DSD`, `24-bit+`, `16-bit`, `88.2+ kHz`, `48 kHz`, `44.1 kHz`), **Bitrate** (`Min–Max kbps`), **Comment**, and **Audit** (`Missing Year`, `Missing Language`, `Missing Genre`, `Missing Cover Art`, etc.).
+  - Collapsible **More Filters** panel for **Title**, **Folder**, **Composer**, **Length**, **Quality** (`Lossless Only`, `Hi-Res / DSD Only`, `Lossy Only`, `DSD`, `24-bit+`, `16-bit`, `88.2+ kHz`, `48 kHz`, `44.1 kHz`), **Bitrate** (`Min–Max kbps`), **Comment**, and **Audit** (`Edited This Session` with amber cell highlights & `Was / Now` hover tooltips, `Missing Year`, `Missing Language`, `Missing Genre`, `Missing Cover Art`, etc.).
 
 - **Always-Visible Built-in Audio Preview**
   - Compact inline audio player right in the top bar (`PyQt6.QtMultimedia`) with **Play/Pause**, **Previous/Next**, **Stop**, clickable seek slider with timecode, **Auto-Next**, and remembered volume.
   - Works seamlessly with whichever list you last interacted with (**Main Table** or **The Crate**), and displays the active track title and audio spec in the bottom-right status bar.
 
-- **Atomic Inline Tag Editing (`F2`) & Cover Artwork Editor**
-  - Press `F2` on any editable cell (`Title`, `Artist`, `Album`, `Year`, `Genre`, `Language`, `Composer`, `Comment`, `Track #`) to edit metadata inline — with multi-select batch apply and live autocomplete across 120+ languages.
+- **Atomic Tag Editing (`F2` / Double-Click / `Ctrl+E`) & Cover Artwork Editor**
+  - Press `F2`, **double-click**, or paste directly with **`Ctrl+V`** on any editable cell (`Title`, `Artist`, `Album`, `Year`, `Genre`, `Language`, `Composer`, `Comment`, `Track #`) to edit metadata inline — with multi-select batch apply and live autocomplete across 120+ languages.
+  - **View / Edit All Tags (`Ctrl+E`):** format-aware extended tag inspector & editor for FLAC/Vorbis, Opus, ID3, MP4/M4A, APEv2, and WMA with validated **Add Tag...**, delete/restore, **Prev / Next** song navigation (`Alt+Left` / `Alt+Right`), and strict read-only protection for binary/artwork frames.
   - **Cover Artwork Panel** with drag-and-drop image replacement, clipboard paste (**Paste** / `Ctrl+V` / context menu), set/remove/export actions, a framed album-art thumbnail in the filter bar (click to toggle the panel), and visual warnings for missing, low-resolution, or non-square artwork.
   - **Atomic safety:** every tag and cover-art write uses a temp copy → Mutagen write → `fsync` → duration verification → `os.replace`, so your audio files are never corrupted if something goes wrong.
+
+- **Puddletag-Compatible Tag → File Organizer (`Ctrl+R` / `Ctrl+Shift+R`)**
+  - Organize and rename files & folder structures from tags using Puddletag/Mp3tag formulas (e.g. `%artist%/%album%/$num(%track%,2) - %title% - %artist%`, `$if2()`, `$lower()`, optional `[...]` blocks) with separate **Library Folder** + **Naming Pattern** presets, clickable tag chips, and live Before → After preview.
+  - **1-click Quick Tag → File** (`Tag → File` button / `Ctrl+Shift+R`, with optional **Always show preview first** toggle) automatically pauses for review if any track has missing tags or filename conflicts.
+  - Moves companion album files (`cover.jpg`, `.lrc`, `.cue`, `.log`, etc.) when a folder empties, strictly prunes only 100% empty folders (respecting protected roots & mount points), uses instant same-drive rename or SHA-256 verified cross-drive move, and supports full **`Ctrl+Z` / `Ctrl+Y` Undo/Redo**.
 
 - **The Crate (Standalone Playlist Editor & Staging Panel)**
   - Collect songs across searches with `Ctrl+D` or by **dragging rows directly from the main table into The Crate** (duplicates supported), reorder by drag-and-drop or arrow buttons, and toggle optional columns including `Path` (right-click the Crate header).
@@ -56,8 +62,13 @@
   - **Dual-Mode Update Playlist:** **Sync Full List** (default from The Crate — saves additions, removals, and reordering while preserving original paths 1-to-1 for existing songs) and **Append New Songs Only** (default from the main table).
   - Standalone **Edit Playlist Path...** tool to rewrite, strip, or prepend base path prefixes, convert `/` vs `\` separators, and toggle CRLF/LF on any `.m3u` / `.m3u8` file with live Before → After preview and atomic save.
 
+- **Smart Drag Selection, Customizable Google Search & Shortcuts Cheatsheet (`F1`)**
+  - **Smart Drag:** click-and-drag on unselected rows to sweep-select multiple songs; drag any already-selected row to drop all selected songs into **The Crate**. Use **`Alt+Click` on Select All** or **`Ctrl+Shift+A`** to deselect all.
+  - **Customizable Google Search (`Ctrl+G` / `Ctrl+Shift+G`):** build custom `%tag%` + free-text search formulas with live preview and 1-click saved presets.
+  - **Searchable Shortcuts Cheatsheet (`F1` or `?` button):** instant searchable reference for every keyboard shortcut and mouse gesture.
+
 - **Multi-Step Undo / Redo (`Ctrl+Z` / `Ctrl+Shift+Z`)**
-  - Up to 50 undoable steps across main-list drops and clears, Crate edits (add, remove, clear, reorder, load), atomic `F2` tag edits, atomic cover artwork edits, and playlist file overwrites/updates — with top-bar Undo/Redo buttons and descriptive tooltips.
+  - Up to 50 undoable steps across main-list drops and clears, Crate edits, inline & All-Tags edits, cover artwork edits, **Tag → File** file/companion moves, and playlist overwrites — with top-left Undo/Redo buttons and descriptive tooltips.
 
 - **Safe File Operations & Customizable Layout**
   - **Copy**, **SHA-256 Verified Move**, **Remove from list only (`Del`)**, **OS Restorable Trash (`Ctrl+Del`)**, and **Open Containing Folder** (opens your file manager with the song file highlighted).
@@ -76,7 +87,7 @@
 
 ## Supported Audio Formats
 
-`FLAC` · `DSF / DFF (DSD)` · `ALAC (.m4a)` · `WAV` · `AIFF` · `WavPack (.wv)` · `Monkey's Audio (.ape)` · `MP3` · `Opus` · `OGG / OGA` · `AAC (.m4a / .m4b)` · `Musepack (.mpc)` · `WMA`
+`FLAC` · `DSF / DFF (DSD)` · `ALAC (.m4a)` · `WAV` · `AIFF` · `WavPack (.wv)` · `Monkey's Audio (.ape)` · `MP3` · `Opus` · `OGG / OGA` · `AAC (.m4a / .m4b / .aac)` · `Musepack (.mpc)` · `WMA`
 
 ---
 
