@@ -18,6 +18,7 @@ SUPPORTED_EXTENSIONS = {
     ".oga",
     ".m4a",
     ".m4b",
+    ".aac",
     ".wv",
     ".ape",
     ".mpc",

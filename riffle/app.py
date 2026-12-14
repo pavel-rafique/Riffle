@@ -148,14 +148,19 @@ from riffle.spotify import (
     parse_spotify_csv,
 )
 from riffle.tag_editor import (
+    COMMON_TAG_SUGGESTIONS,
     ArtworkPayload,
     MetadataWriteWorker,
+    RawTagEntry,
+    atomic_apply_raw_tag_changes,
     atomic_set_track_artwork,
     atomic_update_track_tags,
     extract_track_artwork,
     prepare_artwork_payload,
     prepare_artwork_payload_from_bytes,
     prepare_artwork_payload_from_image,
+    read_all_track_tags,
+    validate_new_tag_key,
 )
 from riffle.undo import (
     ArtworkEditAction,
@@ -163,6 +168,7 @@ from riffle.undo import (
     FileOrganizeAction,
     MainListSnapshotAction,
     PlaylistFileAction,
+    RawTagEditAction,
     TagEditAction,
     UndoAction,
     UndoManager,
@@ -2290,6 +2296,648 @@ class GoogleSearchDialog(QDialog):
         self.accept()
 
 
+class _AddTagDialog(QDialog):
+    """Small validated dialog to add a new tag key + value to an audio file."""
+
+    def __init__(
+        self,
+        container_kind: str,
+        existing_keys: set[str],
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.container_kind = container_kind
+        self.existing_keys = {k.lower() for k in existing_keys}
+        self.canonical_key: str = ""
+        self.tag_value: str = ""
+
+        self.setWindowTitle("Add Tag")
+        self.resize(460, 200)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        form = QGridLayout()
+        form.addWidget(QLabel("Tag Name:"), 0, 0)
+        self.key_combo = QComboBox()
+        self.key_combo.setEditable(True)
+        self.key_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        for sug in COMMON_TAG_SUGGESTIONS:
+            ok, canon, _err = validate_new_tag_key(sug, container_kind)
+            if ok and canon.lower() not in self.existing_keys:
+                self.key_combo.addItem(sug)
+        self.key_combo.setCurrentText("")
+        if self.key_combo.lineEdit() is not None:
+            self.key_combo.lineEdit().setPlaceholderText(
+                "Pick a standard tag or type a custom tag name (e.g. PUBLISHER, ISRC, MOOD)..."
+            )
+        form.addWidget(self.key_combo, 0, 1)
+
+        form.addWidget(QLabel("Value:"), 1, 0)
+        self.val_edit = QLineEdit()
+        self.val_edit.setPlaceholderText("Enter tag value...")
+        form.addWidget(self.val_edit, 1, 1)
+        layout.addLayout(form)
+
+        self.validation_label = QLabel("")
+        self.validation_label.setWordWrap(True)
+        layout.addWidget(self.validation_label)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.add_btn = QPushButton("Add Tag")
+        self.add_btn.setDefault(True)
+        self.add_btn.setEnabled(False)
+        self.add_btn.clicked.connect(self._on_add)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.add_btn)
+        btn_row.addWidget(cancel_btn)
+        layout.addLayout(btn_row)
+
+        self.key_combo.editTextChanged.connect(self._validate)
+        self.val_edit.textChanged.connect(self._validate)
+        self._validate()
+
+    def _validate(self):
+        raw_k = self.key_combo.currentText().strip()
+        val = self.val_edit.text().strip()
+        if not raw_k:
+            self.validation_label.setText("")
+            self.add_btn.setEnabled(False)
+            return
+        ok, canon, err = validate_new_tag_key(raw_k, self.container_kind)
+        if not ok:
+            self.validation_label.setStyleSheet("color: #dc2626; font-size: 11px;")
+            self.validation_label.setText(err)
+            self.add_btn.setEnabled(False)
+            return
+        if canon.lower() in self.existing_keys:
+            self.validation_label.setStyleSheet("color: #d97706; font-size: 11px;")
+            self.validation_label.setText(
+                f"Tag '{canon}' already exists in this song — edit it directly in the table."
+            )
+            self.add_btn.setEnabled(False)
+            return
+        self.validation_label.setStyleSheet("color: #16a34a; font-size: 11px;")
+        if canon != raw_k:
+            self.validation_label.setText(f"Valid tag — will be saved as: {canon}")
+        else:
+            self.validation_label.setText(f"Valid tag: {canon}")
+        self.canonical_key = canon
+        self.add_btn.setEnabled(bool(val))
+
+    def _on_add(self):
+        self._validate()
+        if not self.add_btn.isEnabled():
+            return
+        self.tag_value = self.val_edit.text().strip()
+        self.accept()
+
+
+class AllTagsDialog(QDialog):
+    """Inspect and safely edit, add, or delete all tags stored inside an audio file, with Prev/Next navigation."""
+
+    def __init__(
+        self,
+        track: Track,
+        library_root: Optional[Path] = None,
+        before_start_cb: Optional[Callable[[list[Track]], None]] = None,
+        on_saved_cb: Optional[Callable[[Track, Track, RawTagEditAction], None]] = None,
+        track_list: Optional[list[Track]] = None,
+        current_index: int = 0,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.track_list: list[Track] = list(track_list) if track_list else [track]
+        self.current_index: int = max(0, min(current_index, len(self.track_list) - 1))
+        self.track: Track = self.track_list[self.current_index]
+        self.library_root = library_root
+        self.before_start_cb = before_start_cb
+        self.on_saved_cb = on_saved_cb
+        self._updating_table = False
+        self.container_label: str = ""
+        self.container_kind: str = "unknown"
+        self._orig_entries: list[RawTagEntry] = []
+        self._orig_by_key: dict[str, RawTagEntry] = {}
+        self._rows: list[dict] = []
+
+        self.resize(780, 540)
+        self.setMinimumSize(600, 400)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+
+        # --- Zone 1: Compact Track Header Card (Track Info on left, Counter + Prev/Next on right) ---
+        hdr_card = QFrame()
+        hdr_card.setObjectName("all_tags_hdr")
+        hdr_card.setStyleSheet(
+            "QFrame#all_tags_hdr {"
+            "  border: 1px solid rgba(128, 128, 128, 0.35);"
+            "  border-radius: 7px;"
+            "}"
+        )
+        hdr_row = QHBoxLayout(hdr_card)
+        hdr_row.setContentsMargins(10, 8, 10, 8)
+        hdr_row.setSpacing(10)
+
+        info_col = QVBoxLayout()
+        info_col.setContentsMargins(0, 0, 0, 0)
+        info_col.setSpacing(2)
+        self.hdr_lbl = QLabel("")
+        self.hdr_lbl.setWordWrap(False)
+        self.path_lbl = ElidedLabel("")
+        self.path_lbl.setStyleSheet("color: #6b7280; font-size: 11px;")
+        info_col.addWidget(self.hdr_lbl)
+        info_col.addWidget(self.path_lbl)
+        hdr_row.addLayout(info_col, 1)
+
+        nav_row = QHBoxLayout()
+        nav_row.setContentsMargins(0, 0, 0, 0)
+        nav_row.setSpacing(4)
+        self.pos_lbl = QLabel("")
+        self.pos_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.pos_lbl.setStyleSheet("color: #6b7280; font-size: 11px;")
+
+        self.prev_btn = QPushButton("Prev")
+        self.prev_btn.setIcon(ui_icon("go-previous", QStyle.StandardPixmap.SP_ArrowBack))
+        self.prev_btn.setToolTip("Previous song (Alt+Left)")
+        self.prev_btn.clicked.connect(lambda: self.step_track(-1))
+
+        self.next_btn = QPushButton("Next")
+        self.next_btn.setIcon(ui_icon("go-next", QStyle.StandardPixmap.SP_ArrowForward))
+        self.next_btn.setToolTip("Next song (Alt+Right)")
+        self.next_btn.clicked.connect(lambda: self.step_track(1))
+
+        nav_row.addWidget(self.pos_lbl)
+        nav_row.addSpacing(4)
+        nav_row.addWidget(self.prev_btn)
+        nav_row.addWidget(self.next_btn)
+        hdr_row.addLayout(nav_row)
+        layout.addWidget(hdr_card)
+
+        # --- Zone 2: Unified Table Toolbar (Filter + Add / Delete / Revert) ---
+        toolbar_row = QHBoxLayout()
+        toolbar_row.setSpacing(6)
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.setPlaceholderText("Filter tags by name or value...")
+        self.filter_edit.textChanged.connect(self._apply_row_filter)
+        toolbar_row.addWidget(self.filter_edit, 1)
+
+        self.add_tag_btn = QPushButton("Add Tag...")
+        self.add_tag_btn.setIcon(
+            ui_icon("list-add", QStyle.StandardPixmap.SP_FileDialogNewFolder)
+        )
+        self.add_tag_btn.clicked.connect(self._add_tag)
+
+        self.del_tag_btn = QPushButton("Delete")
+        self.del_tag_btn.setIcon(
+            ui_icon("list-remove", QStyle.StandardPixmap.SP_DialogDiscardButton)
+        )
+        self.del_tag_btn.setEnabled(False)
+        self.del_tag_btn.clicked.connect(self._toggle_delete_selected)
+
+        self.revert_btn = QPushButton("Revert")
+        self.revert_btn.setToolTip("Discard all unsaved edits for this song")
+        self.revert_btn.setEnabled(False)
+        self.revert_btn.clicked.connect(self._reset_from_original)
+
+        toolbar_row.addWidget(self.add_tag_btn)
+        toolbar_row.addWidget(self.del_tag_btn)
+        toolbar_row.addWidget(self.revert_btn)
+        layout.addLayout(toolbar_row)
+
+        # --- Zone 3: Tags Table ---
+        self.tags_table = QTableWidget(0, 3)
+        self.tags_table.setHorizontalHeaderLabels(["Tag", "Value", "Status"])
+        self.tags_table.setAlternatingRowColors(True)
+        self.tags_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tags_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tags_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked
+            | QAbstractItemView.EditTrigger.EditKeyPressed
+        )
+        self.tags_table.verticalHeader().setVisible(False)
+        hdr = self.tags_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.tags_table.itemChanged.connect(self._on_cell_edited)
+        self.tags_table.itemSelectionChanged.connect(self._update_row_buttons)
+        layout.addWidget(self.tags_table, 1)
+
+        # --- Zone 4: Footer (Summary on left, Save / Close on right) ---
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(6)
+        self.summary_label = QLabel("")
+        self.summary_label.setStyleSheet("color: #6b7280; font-size: 12px;")
+        bottom_row.addWidget(self.summary_label, 1)
+
+        self.save_btn = QPushButton("Save Changes")
+        self.save_btn.setDefault(True)
+        self.save_btn.setEnabled(False)
+        self.save_btn.clicked.connect(self._save_changes)
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.reject)
+
+        bottom_row.addWidget(self.save_btn)
+        bottom_row.addWidget(close_btn)
+        layout.addLayout(bottom_row)
+
+        QShortcut(QKeySequence("Alt+Left"), self).activated.connect(lambda: self.step_track(-1))
+        QShortcut(QKeySequence("Alt+Right"), self).activated.connect(lambda: self.step_track(1))
+
+        self._load_track_at(self.current_index)
+
+    def _has_unsaved_changes(self) -> bool:
+        after_set, after_delete, _, _ = self._compute_diff()
+        return bool(after_set or after_delete)
+
+    def _load_track_at(self, idx: int):
+        self.current_index = max(0, min(idx, len(self.track_list) - 1))
+        self.track = self.track_list[self.current_index]
+        self.container_label, self.container_kind, self._orig_entries = read_all_track_tags(
+            self.track.abs_path
+        )
+        self._orig_by_key = {e.key: e for e in self._orig_entries}
+        fname = Path(self.track.abs_path).name
+        self.setWindowTitle(f"All Tags — {fname}")
+        self.hdr_lbl.setText(
+            f"<b>{html.escape(fname)}</b>  •  {html.escape(self.container_label)}"
+        )
+        self.path_lbl.setText(self.track.abs_path)
+        self.path_lbl.setToolTip(self.track.abs_path)
+        can_add = self.container_kind != "unknown"
+        self.add_tag_btn.setEnabled(can_add)
+        self.add_tag_btn.setToolTip(
+            "Add a new tag to this song"
+            if can_add
+            else "This audio format is read-only and cannot store embedded tags"
+        )
+
+        total = len(self.track_list)
+        has_multi = total > 1
+        self.prev_btn.setVisible(has_multi)
+        self.next_btn.setVisible(has_multi)
+        self.pos_lbl.setVisible(has_multi)
+        self.prev_btn.setEnabled(self.current_index > 0)
+        self.next_btn.setEnabled(self.current_index < total - 1)
+        self.pos_lbl.setText(f"{self.current_index + 1} / {total}")
+        self._reset_from_original()
+
+    def step_track(self, delta: int) -> bool:
+        target_idx = self.current_index + delta
+        if not (0 <= target_idx < len(self.track_list)):
+            return False
+        if self._has_unsaved_changes():
+            fname = Path(self.track.abs_path).name
+            ans = QMessageBox.question(
+                self,
+                "Unsaved Tag Changes",
+                f"You have unsaved changes for:\n{fname}\n\nSave changes before switching songs?",
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if ans == QMessageBox.StandardButton.Cancel:
+                return False
+            if ans == QMessageBox.StandardButton.Save:
+                if not self._save_changes():
+                    return False
+        try:
+            self._load_track_at(target_idx)
+            return True
+        except Exception as exc:
+            QMessageBox.critical(self, "Could Not Read Tags", str(exc))
+            return False
+
+    def _reset_from_original(self):
+        self._rows = [
+            {
+                "key": e.key,
+                "label": e.label,
+                "value": e.value,
+                "orig_value": e.value,
+                "editable": e.editable,
+                "is_new": False,
+                "deleted": False,
+            }
+            for e in self._orig_entries
+        ]
+        self._rebuild_table()
+
+    def _rebuild_table(self):
+        self._updating_table = True
+        self.tags_table.setRowCount(len(self._rows))
+        dark = QApplication.palette().color(QPalette.ColorRole.Base).lightness() < 128
+
+        for r, row_data in enumerate(self._rows):
+            tag_item = QTableWidgetItem(row_data["label"])
+            tag_item.setToolTip(f"Key: {row_data['key']}")
+            tag_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+
+            val_item = QTableWidgetItem(row_data["value"])
+            val_item.setToolTip(row_data["value"])
+            if row_data["editable"] and not row_data["deleted"]:
+                val_item.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                    | Qt.ItemFlag.ItemIsEditable
+                )
+            else:
+                val_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+
+            status_txt = "Read-Only" if not row_data["editable"] else ""
+            bg: Optional[QColor] = None
+            fg: Optional[QColor] = None
+            strike = False
+
+            if not row_data["editable"]:
+                fg = QColor(148, 163, 184) if dark else QColor(107, 114, 128)
+            elif row_data["deleted"]:
+                status_txt = "Delete"
+                bg = QColor(127, 29, 29, 75) if dark else QColor(254, 202, 202, 160)
+                fg = QColor(248, 113, 113) if dark else QColor(185, 28, 28)
+                strike = True
+            elif row_data["is_new"]:
+                status_txt = "Added"
+                bg = QColor(20, 83, 45, 75) if dark else QColor(187, 247, 208, 160)
+            elif row_data["value"] != row_data["orig_value"]:
+                status_txt = "Edited"
+                bg = QColor(217, 119, 6, 55) if dark else QColor(254, 240, 138, 140)
+
+            st_item = QTableWidgetItem(status_txt)
+            st_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+
+            for cell in (tag_item, val_item, st_item):
+                if bg is not None:
+                    cell.setBackground(QBrush(bg))
+                if fg is not None:
+                    cell.setForeground(QBrush(fg))
+                if strike:
+                    f = cell.font()
+                    f.setStrikeOut(True)
+                    cell.setFont(f)
+
+            self.tags_table.setItem(r, 0, tag_item)
+            self.tags_table.setItem(r, 1, val_item)
+            self.tags_table.setItem(r, 2, st_item)
+
+        self._updating_table = False
+        self._apply_row_filter()
+        self._update_summary()
+        self._update_row_buttons()
+
+    def _apply_row_filter(self):
+        q = self.filter_edit.text().strip().lower()
+        for r, row_data in enumerate(self._rows):
+            if not q:
+                self.tags_table.setRowHidden(r, False)
+            else:
+                match = (
+                    q in row_data["label"].lower()
+                    or q in row_data["key"].lower()
+                    or q in row_data["value"].lower()
+                )
+                self.tags_table.setRowHidden(r, not match)
+
+    def _on_cell_edited(self, item: QTableWidgetItem):
+        if self._updating_table or item.column() != 1:
+            return
+        r = item.row()
+        if 0 <= r < len(self._rows) and self._rows[r]["editable"]:
+            self._rows[r]["value"] = item.text()
+            self._rebuild_table()
+
+    def _selected_row_idx(self) -> int:
+        rows = self.tags_table.selectionModel().selectedRows()
+        if not rows:
+            return -1
+        return rows[0].row()
+
+    def _update_row_buttons(self):
+        r = self._selected_row_idx()
+        if 0 <= r < len(self._rows) and self._rows[r]["editable"]:
+            self.del_tag_btn.setEnabled(True)
+            self.del_tag_btn.setText("Restore" if self._rows[r]["deleted"] else "Delete")
+        else:
+            self.del_tag_btn.setEnabled(False)
+            self.del_tag_btn.setText("Delete")
+
+    def _add_tag(self):
+        existing = {r["key"] for r in self._rows if not r["deleted"]}
+        dlg = _AddTagDialog(self.container_kind, existing, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.canonical_key:
+            self.add_tag_entry(dlg.canonical_key, dlg.tag_value)
+
+    def add_tag_entry(self, key: str, value: str):
+        """Programmatically adds a validated tag entry (used by Add Tag dialog and tests)."""
+        self._rows.append(
+            {
+                "key": key,
+                "label": key,
+                "value": value,
+                "orig_value": "",
+                "editable": True,
+                "is_new": True,
+                "deleted": False,
+            }
+        )
+        self._rebuild_table()
+        self.tags_table.selectRow(len(self._rows) - 1)
+
+    def _toggle_delete_selected(self):
+        r = self._selected_row_idx()
+        if not (0 <= r < len(self._rows)) or not self._rows[r]["editable"]:
+            return
+        if self._rows[r]["is_new"]:
+            del self._rows[r]
+        else:
+            self._rows[r]["deleted"] = not self._rows[r]["deleted"]
+        self._rebuild_table()
+
+    def _compute_diff(self) -> tuple[dict[str, str], list[str], dict[str, str], list[str]]:
+        """Returns (after_set, after_delete, before_set, before_delete)."""
+        after_set: dict[str, str] = {}
+        after_delete: list[str] = []
+        before_set: dict[str, str] = {}
+        before_delete: list[str] = []
+
+        for row in self._rows:
+            if not row["editable"]:
+                continue
+            k = row["key"]
+            if row["is_new"]:
+                if not row["deleted"] and row["value"] != "":
+                    after_set[k] = row["value"]
+                    before_delete.append(k)
+            elif row["deleted"]:
+                after_delete.append(k)
+                before_set[k] = row["orig_value"]
+            elif row["value"] != row["orig_value"]:
+                after_set[k] = row["value"]
+                before_set[k] = row["orig_value"]
+
+        return after_set, after_delete, before_set, before_delete
+
+    def _update_summary(self):
+        n_edit = sum(
+            1
+            for r in self._rows
+            if r["editable"]
+            and not r["is_new"]
+            and not r["deleted"]
+            and r["value"] != r["orig_value"]
+        )
+        n_add = sum(1 for r in self._rows if r["editable"] and r["is_new"] and not r["deleted"])
+        n_del = sum(1 for r in self._rows if r["editable"] and not r["is_new"] and r["deleted"])
+        has_changes = bool(n_edit or n_add or n_del)
+
+        parts: list[str] = [f"{len(self._rows)} tag(s)"]
+        if n_edit:
+            parts.append(f"{n_edit} edited")
+        if n_add:
+            parts.append(f"{n_add} added")
+        if n_del:
+            parts.append(f"{n_del} to delete")
+        if not has_changes:
+            parts.append("No unsaved changes")
+        self.summary_label.setText("  •  ".join(parts))
+        self.save_btn.setEnabled(has_changes)
+        self.revert_btn.setEnabled(has_changes)
+
+    def _save_changes(self) -> bool:
+        after_set, after_delete, before_set, before_delete = self._compute_diff()
+        if not after_set and not after_delete:
+            return True
+        if self.before_start_cb is not None:
+            self.before_start_cb([self.track])
+
+        try:
+            updated_track = atomic_apply_raw_tag_changes(
+                self.track,
+                set_tags=after_set,
+                delete_keys=after_delete,
+                library_root=self.library_root,
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Tag Save Error", f"Could not save tags:\n{exc}")
+            return False
+
+        action = RawTagEditAction(
+            label=f"Edit All Tags ({Path(self.track.abs_path).name})",
+            abs_path=self.track.abs_path,
+            before_set=before_set,
+            before_delete=before_delete,
+            after_set=after_set,
+            after_delete=after_delete,
+        )
+        old_track = self.track
+        self.track = updated_track
+        self.track_list[self.current_index] = updated_track
+        if self.on_saved_cb is not None:
+            self.on_saved_cb(old_track, updated_track, action)
+
+        # Reload from disk so dialog stays open & clean for Prev/Next stepping
+        self._load_track_at(self.current_index)
+        self.summary_label.setText(f"{len(self._rows)} tag(s)  •  Saved!")
+        return True
+
+
+class ShortcutCheatsheetDialog(QDialog):
+    """Searchable keyboard shortcuts & mouse-gesture cheatsheet for Riffle."""
+
+    SHORTCUTS: list[tuple[str, str, str]] = [
+        ("Tagging & Editing", "F2 / Double-Click", "Edit selected tag cell inline"),
+        ("Tagging & Editing", "Ctrl+E", "View / Edit All Tags (extended tag inspector)"),
+        ("Tagging & Editing", "Ctrl+V", "Paste text into focused tag cell, or paste Cover Artwork"),
+        ("Tagging & Editing", "Ctrl+C", "Copy selected cell value"),
+        ("Tagging & Editing", "Ctrl+Shift+C", "Copy Artist - Album"),
+        ("Tagging & Editing", "Ctrl+Z", "Undo last action (tags, artwork, Tag → File, Crate, list)"),
+        ("Tagging & Editing", "Ctrl+Y / Ctrl+Shift+Z", "Redo last undone action"),
+        ("Organizing & Files", "Ctrl+R", "Tag → File (Preview & Pattern editor)"),
+        ("Organizing & Files", "Ctrl+Shift+R", "Quick Tag → File (runs saved pattern; pauses on warnings)"),
+        ("Organizing & Files", "Delete", "Remove selected song(s) from main list (keeps files on disk)"),
+        ("Organizing & Files", "Ctrl+Delete", "Move selected song(s) to System Trash"),
+        ("Selection & Crate", "Drag unselected row", "Sweep-select multiple songs in the main list"),
+        ("Selection & Crate", "Drag selected row", "Drag all selected song(s) into The Crate"),
+        ("Selection & Crate", "Ctrl+D", "Add selected song(s) to The Crate"),
+        ("Selection & Crate", "Ctrl+Shift+A", "Deselect all songs"),
+        ("Selection & Crate", "Alt + Click Select All", "Deselect all songs (label changes while Alt is held)"),
+        ("Playback & Search", "Space", "Play / Pause selected song in the inline player"),
+        ("Playback & Search", "Ctrl+G", "Search Google using your active custom template"),
+        ("Playback & Search", "Ctrl+Shift+G", "Customize Google Search template & saved presets"),
+        ("All Tags Window", "Alt+Left / Alt+Right", "Step to Previous / Next song"),
+        ("All Tags Window", "F2 / Double-Click", "Edit selected tag value"),
+        ("General", "F1", "Open this Keyboard Shortcuts cheatsheet"),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Riffle — Keyboard Shortcuts")
+        self.resize(680, 500)
+        self.setMinimumSize(520, 360)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setPlaceholderText("Search shortcuts, keys, or actions (e.g. undo, tag, drag, google)...")
+        self.search_edit.textChanged.connect(self._apply_filter)
+        layout.addWidget(self.search_edit)
+
+        self.table = QTableWidget(len(self.SHORTCUTS), 3)
+        self.table.setHorizontalHeaderLabels(["Category", "Shortcut", "Action"])
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+
+        key_font = QFont()
+        key_font.setBold(True)
+        for r, (cat, keys, desc) in enumerate(self.SHORTCUTS):
+            cat_item = QTableWidgetItem(cat)
+            key_item = QTableWidgetItem(keys)
+            key_item.setFont(key_font)
+            desc_item = QTableWidgetItem(desc)
+            self.table.setItem(r, 0, cat_item)
+            self.table.setItem(r, 1, key_item)
+            self.table.setItem(r, 2, desc_item)
+        layout.addWidget(self.table, 1)
+
+        footer = QHBoxLayout()
+        self.count_label = QLabel(f"{len(self.SHORTCUTS)} shortcuts")
+        self.count_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        footer.addWidget(self.count_label, 1)
+        close_btn = QPushButton("Close")
+        close_btn.setDefault(True)
+        close_btn.clicked.connect(self.accept)
+        footer.addWidget(close_btn)
+        layout.addLayout(footer)
+
+        self.search_edit.setFocus()
+
+    def _apply_filter(self, text: str):
+        q = text.strip().lower()
+        visible = 0
+        for r, (cat, keys, desc) in enumerate(self.SHORTCUTS):
+            match = (not q) or (q in cat.lower() or q in keys.lower() or q in desc.lower())
+            self.table.setRowHidden(r, not match)
+            if match:
+                visible += 1
+        self.count_label.setText(f"{visible} of {len(self.SHORTCUTS)} shortcuts")
+
+
 class PlaylistDialog(QDialog):
     """Handles both creating a new playlist and updating an existing .m3u/.m3u8."""
 
@@ -3691,7 +4339,7 @@ class SpotifyImportDialog(QDialog):
 
 
 class UndoMetadataWorker(QThread):
-    """Atomically applies per-track tag or artwork snapshots for Undo / Redo."""
+    """Atomically applies per-track tag, raw-tag, or artwork snapshots for Undo / Redo."""
 
     finished_apply = pyqtSignal(list, list)  # (updated_pairs, errors)
 
@@ -3701,17 +4349,30 @@ class UndoMetadataWorker(QThread):
         library_root: Optional[Path],
         tag_map: Optional[dict[str, dict[str, str]]] = None,
         art_map: Optional[dict[str, Optional[ArtworkPayload]]] = None,
+        raw_ops: Optional[tuple[str, dict[str, str], list[str]]] = None,
     ):
         super().__init__()
         self.tracks_by_path = tracks_by_path
         self.library_root = library_root
         self.tag_map = tag_map
         self.art_map = art_map
+        self.raw_ops = raw_ops
 
     def run(self):
         updated: list[tuple[str, Track]] = []
         errors: list[str] = []
-        if self.tag_map:
+        if self.raw_ops:
+            abs_p, set_tags, del_keys = self.raw_ops
+            trk = self.tracks_by_path.get(abs_p)
+            if trk is not None:
+                try:
+                    new_trk = atomic_apply_raw_tag_changes(
+                        trk, set_tags, del_keys, self.library_root
+                    )
+                    updated.append((abs_p, new_trk))
+                except Exception as exc:
+                    errors.append(f"{Path(abs_p).name}: {exc}")
+        elif self.tag_map:
             for abs_p, changes in self.tag_map.items():
                 trk = self.tracks_by_path.get(abs_p)
                 if trk is None:
@@ -5173,7 +5834,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, settings: Optional[QSettings] = None):
         super().__init__()
-        self.setWindowTitle("Riffle 1.3.1")
+        self.setWindowTitle("Riffle 1.3.2")
         self._restoring_ui = True
         self.resize(1380, 800)
 
@@ -5302,6 +5963,13 @@ class MainWindow(QMainWindow):
         self.toggle_crate_btn.setToolTip("Show or hide The Crate staging panel")
         self.toggle_crate_btn.toggled.connect(self._on_toggle_crate)
 
+        self.shortcuts_btn = QToolButton()
+        self.shortcuts_btn.setIcon(
+            ui_icon("help-about", QStyle.StandardPixmap.SP_DialogHelpButton)
+        )
+        self.shortcuts_btn.setToolTip("Keyboard Shortcuts & Tips (F1)")
+        self.shortcuts_btn.clicked.connect(self.open_shortcuts_cheatsheet)
+
         # --- Built-in Audio Preview Transport (Always Visible in Top Bar) ---
         saved_vol = self.settings.value("player_volume", 80, type=int)
         self.player_bar = PreviewPlayerBar(initial_volume=saved_vol, parent=self)
@@ -5345,6 +6013,7 @@ class MainWindow(QMainWindow):
         top_row.addWidget(self._transport_sep_right)
         top_row.addSpacing(4)
         top_row.addWidget(self.toggle_crate_btn)
+        top_row.addWidget(self.shortcuts_btn)
         main_layout.addLayout(top_row)
 
         # --- Symmetrical 4-Column Filter Grid ---
@@ -5847,6 +6516,14 @@ class MainWindow(QMainWindow):
         self.clear_edit_marks_act.setIcon(make_clear_list_icon())
         self.clear_edit_marks_act.triggered.connect(self.clear_session_edit_markings)
 
+        self.all_tags_act = QAction("View / Edit All Tags...\tCtrl+E", actions_menu)
+        self.all_tags_act.setIcon(
+            ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        )
+        self.all_tags_act.triggered.connect(self.open_all_tags_dialog)
+
+        actions_menu.addAction(self.all_tags_act)
+        actions_menu.addSeparator()
         actions_menu.addAction(self.copy_files_act)
         actions_menu.addAction(self.move_files_act)
         actions_menu.addSeparator()
@@ -5937,6 +6614,12 @@ class MainWindow(QMainWindow):
 
         ttf_quick_shortcut = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
         ttf_quick_shortcut.activated.connect(self.run_quick_tag_to_file)
+
+        all_tags_shortcut = QShortcut(QKeySequence("Ctrl+E"), self)
+        all_tags_shortcut.activated.connect(self.open_all_tags_dialog)
+
+        shortcuts_help_shortcut = QShortcut(QKeySequence("F1"), self)
+        shortcuts_help_shortcut.activated.connect(self.open_shortcuts_cheatsheet)
 
         space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self.table)
         space_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
@@ -6947,6 +7630,15 @@ class MainWindow(QMainWindow):
                 menu.addAction(paste_cell_act)
             menu.addSeparator()
 
+        if not self.model.is_trashed(track.abs_path):
+            all_tags_ctx = QAction("View / Edit All Tags...\tCtrl+E", self)
+            all_tags_ctx.setIcon(
+                ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+            )
+            all_tags_ctx.triggered.connect(lambda: self.open_all_tags_dialog(track))
+            menu.addAction(all_tags_ctx)
+            menu.addSeparator()
+
         preview_act = QAction("Preview in Riffle\tSpace", self)
         preview_act.setIcon(ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay))
         preview_act.triggered.connect(lambda: self._play_track_in_preview(track))
@@ -7452,6 +8144,16 @@ class MainWindow(QMainWindow):
             )
             return
 
+        if tracks and all(Path(t.abs_path).suffix.lower() in {".aac", ".dff"} for t in tracks):
+            ext = Path(tracks[0].abs_path).suffix.lower()
+            if ext == ".aac":
+                what = "cover artwork" if artwork_mode else "tags"
+                msg = f"Raw .aac files cannot store {what}. Save or convert the file as .m4a to edit {what}."
+            else:
+                msg = f"{ext.upper()} files are read-only and do not support tag or artwork editing."
+            QMessageBox.information(self, "Read-Only Format", msg)
+            return
+
         self._release_player_if_affected(tracks)
         lib_path = Path(self.library_root) if self.library_root else None
 
@@ -7530,6 +8232,8 @@ class MainWindow(QMainWindow):
                 self._meta_prog.canceled.disconnect()
             except TypeError:
                 pass
+            self._meta_prog.hide()
+            self._meta_prog.reset()
             self._meta_prog.close()
             self._meta_prog.deleteLater()
             self._meta_prog = None
@@ -7903,6 +8607,19 @@ class MainWindow(QMainWindow):
                 library_root=lib_path,
                 art_map=art_map,
             )
+        elif isinstance(action, RawTagEditAction):
+            set_tags = action.before_set if is_undo else action.after_set
+            del_keys = action.before_delete if is_undo else action.after_delete
+            trk = tracks_by_path.get(action.abs_path)
+            if trk is not None:
+                self._release_player_if_affected([trk])
+            self._undo_meta_label = f"{verb}: {action.label}"
+            self._undo_meta_before_tags = None
+            self._undo_meta_worker = UndoMetadataWorker(
+                tracks_by_path=tracks_by_path,
+                library_root=lib_path,
+                raw_ops=(action.abs_path, set_tags, del_keys),
+            )
         else:
             return
 
@@ -8180,6 +8897,71 @@ class MainWindow(QMainWindow):
         if result.failed:
             msg += f", {result.failed} failed"
         self.statusBar().showMessage(msg, 5000)
+
+    def open_shortcuts_cheatsheet(self):
+        dlg = ShortcutCheatsheetDialog(parent=self)
+        dlg.exec()
+
+    def open_all_tags_dialog(self, track: Optional[Track] = None):
+        if self._is_undo_worker_busy():
+            QMessageBox.information(
+                self, "Busy", "Wait for the current tag or file operation to finish."
+            )
+            return
+        target = track if track is not None else self.current_or_first_selected_track()
+        if target is None or self.model.is_trashed(target.abs_path):
+            QMessageBox.information(self, "No Song Selected", "Select a song first to inspect or edit all tags.")
+            return
+        lib_path = Path(self.library_root) if self.library_root else None
+        sel = self.selected_tracks()
+        if len(sel) > 1 and any(t.abs_path == target.abs_path for t in sel):
+            nav_tracks = sel
+        else:
+            nav_tracks = []
+            for r in range(self.proxy.rowCount()):
+                trk = self._track_from_proxy_index(self.proxy.index(r, 0))
+                if trk is not None and not self.model.is_trashed(trk.abs_path):
+                    nav_tracks.append(trk)
+            if not nav_tracks or not any(t.abs_path == target.abs_path for t in nav_tracks):
+                nav_tracks = [target]
+        start_idx = next(
+            (i for i, t in enumerate(nav_tracks) if t.abs_path == target.abs_path), 0
+        )
+        try:
+            dlg = AllTagsDialog(
+                track=target,
+                library_root=lib_path,
+                before_start_cb=self._release_player_if_affected,
+                on_saved_cb=self._on_all_tags_saved,
+                track_list=nav_tracks,
+                current_index=start_idx,
+                parent=self,
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Could Not Read Tags", str(exc))
+            return
+        dlg.exec()
+
+    def _on_all_tags_saved(self, old_track: Track, updated_track: Track, action: RawTagEditAction):
+        # Record core field diffs into Edited This Session markers
+        core_before: dict[str, str] = {}
+        for field_name in TrackTableModel.COLUMN_TO_TAG_FIELD.values():
+            old_v = TrackTableModel._field_value_for_track(old_track, field_name)
+            new_v = TrackTableModel._field_value_for_track(updated_track, field_name)
+            if old_v != new_v:
+                core_before[field_name] = old_v
+        if core_before:
+            self.model.record_session_tag_edits(
+                {old_track.abs_path: core_before}, [(old_track.abs_path, updated_track)]
+            )
+        self._record_undo(action)
+        self.model.apply_updated_tracks([(old_track.abs_path, updated_track)])
+        self.crate_panel.apply_updated_tracks([(old_track.abs_path, updated_track)])
+        self._refresh_filter_combos_from_model()
+        self.proxy.invalidate()
+        self.update_stats()
+        self._refresh_artwork_panel()
+        self.statusBar().showMessage(f"Saved tags for {Path(updated_track.abs_path).name}", 3500)
 
     def open_tag_to_file_dialog(self, warning_banner: str = ""):
         if self._is_undo_worker_busy():

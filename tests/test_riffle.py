@@ -3171,6 +3171,150 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertTrue(win.undo_manager.can_undo())
             win.close()
 
+    def test_all_tags_inspector_edit_add_delete_binary_protection_and_undo(self):
+        from riffle.app import AllTagsDialog
+        from riffle.scanner import read_track_metadata
+        from riffle.tag_editor import (
+            atomic_set_track_artwork,
+            atomic_update_track_tags,
+            prepare_artwork_payload_from_image,
+            read_all_track_tags,
+            validate_new_tag_key,
+        )
+
+        # 1. Tag name validation across containers & binary key protection
+        self.assertEqual(validate_new_tag_key("PUBLISHER", "id3")[:2], (True, "TPUB"))
+        self.assertEqual(validate_new_tag_key("CUSTOM_TAG", "id3")[:2], (True, "TXXX:CUSTOM_TAG"))
+        self.assertEqual(validate_new_tag_key("publisher", "vorbis")[:2], (True, "PUBLISHER"))
+        self.assertEqual(
+            validate_new_tag_key("LABEL", "mp4")[:2], (True, "----:com.apple.iTunes:LABEL")
+        )
+        self.assertFalse(validate_new_tag_key("APIC", "id3")[0])
+        self.assertFalse(validate_new_tag_key("covr", "mp4")[0])
+        self.assertFalse(validate_new_tag_key("METADATA_BLOCK_PICTURE", "vorbis")[0])
+        self.assertFalse(validate_new_tag_key("BAD=KEY", "vorbis")[0])
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f = root / "sample.wav"
+            _write_silent_wav(f, seconds=1)
+
+            trk = read_track_metadata(f, root)
+            trk = atomic_update_track_tags(
+                trk,
+                {"title": "Original Title", "artist": "Original Artist", "genre": "Jazz"},
+                root,
+            )
+            img = QImage(24, 24, QImage.Format.Format_RGB32)
+            img.fill(QColor(30, 150, 90))
+            trk = atomic_set_track_artwork(trk, prepare_artwork_payload_from_image(img), root)
+
+            # 2. read_all_track_tags exposes text tags as editable and APIC cover art as read-only
+            c_lbl, c_kind, entries = read_all_track_tags(f)
+            self.assertEqual(c_kind, "id3")
+            by_key = {e.key: e for e in entries}
+            self.assertTrue(by_key["TIT2"].editable)
+            self.assertEqual(by_key["TIT2"].value, "Original Title")
+            apic_entries = [e for e in entries if e.key.startswith("APIC")]
+            self.assertEqual(len(apic_entries), 1)
+            self.assertFalse(apic_entries[0].editable)
+
+            # 3. AllTagsDialog: edit TIT2, add TPUB, delete TCON -> atomic save + cover intact
+            settings = QSettings(str(root / "alltags.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.library_root = str(root)
+            win.model.set_tracks([trk])
+
+            dlg = AllTagsDialog(
+                track=trk,
+                library_root=root,
+                before_start_cb=win._release_player_if_affected,
+                on_saved_cb=win._on_all_tags_saved,
+                parent=win,
+            )
+            # Edit Title
+            tit2_row = next(i for i, r in enumerate(dlg._rows) if r["key"] == "TIT2")
+            dlg.tags_table.item(tit2_row, 1).setText("Updated Title")
+            # Delete Genre (TCON)
+            tcon_row = next(i for i, r in enumerate(dlg._rows) if r["key"] == "TCON")
+            dlg.tags_table.selectRow(tcon_row)
+            dlg._toggle_delete_selected()
+            # Add Publisher (TPUB)
+            dlg.add_tag_entry("TPUB", "Blue Note Records")
+            self.assertTrue(dlg.save_btn.isEnabled())
+            dlg._save_changes()
+            dlg.close()
+
+            # Verify on disk & in MainWindow model
+            _, _, after_entries = read_all_track_tags(f)
+            after_map = {e.key: e for e in after_entries}
+            self.assertEqual(after_map["TIT2"].value, "Updated Title")
+            self.assertEqual(after_map["TPUB"].value, "Blue Note Records")
+            self.assertNotIn("TCON", after_map)
+            self.assertTrue(any(e.key.startswith("APIC") for e in after_entries))
+            self.assertEqual(win.model.active_tracks()[0].title, "Updated Title")
+            self.assertTrue(win.model.active_tracks()[0].has_cover)
+
+            # 4. Undo restores Original Title & Jazz genre and removes TPUB
+            win.undo_last_action()
+            if win._undo_meta_worker is not None:
+                win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            _, _, undo_entries = read_all_track_tags(f)
+            undo_map = {e.key: e for e in undo_entries}
+            self.assertEqual(undo_map["TIT2"].value, "Original Title")
+            self.assertEqual(undo_map["TCON"].value, "Jazz")
+            self.assertNotIn("TPUB", undo_map)
+
+            # 5. Redo reapplies Updated Title, TPUB, and deleted TCON
+            win.redo_last_action()
+            if win._undo_meta_worker is not None:
+                win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            _, _, redo_entries = read_all_track_tags(f)
+            redo_map = {e.key: e for e in redo_entries}
+            self.assertEqual(redo_map["TIT2"].value, "Updated Title")
+            self.assertEqual(redo_map["TPUB"].value, "Blue Note Records")
+            self.assertNotIn("TCON", redo_map)
+
+            # 6. Prev / Next navigation between multiple tracks in AllTagsDialog
+            f2 = root / "sample2.wav"
+            _write_silent_wav(f2, seconds=1)
+            trk2 = atomic_update_track_tags(
+                read_track_metadata(f2, root), {"title": "Second Song"}, root
+            )
+            nav_dlg = AllTagsDialog(
+                track=win.model.active_tracks()[0],
+                library_root=root,
+                track_list=[win.model.active_tracks()[0], trk2],
+                current_index=0,
+                parent=win,
+            )
+            self.assertFalse(nav_dlg.prev_btn.isEnabled())
+            self.assertTrue(nav_dlg.next_btn.isEnabled())
+            self.assertEqual(nav_dlg.pos_lbl.text(), "1 / 2")
+            self.assertTrue(nav_dlg.step_track(1))
+            self.assertEqual(nav_dlg.pos_lbl.text(), "2 / 2")
+            self.assertTrue(nav_dlg.prev_btn.isEnabled())
+            self.assertFalse(nav_dlg.next_btn.isEnabled())
+            self.assertEqual(nav_dlg.track.title, "Second Song")
+            self.assertTrue(nav_dlg.step_track(-1))
+            self.assertEqual(nav_dlg.pos_lbl.text(), "1 / 2")
+            nav_dlg.close()
+
+            # 7. Searchable ShortcutCheatsheetDialog filters live
+            from riffle.app import ShortcutCheatsheetDialog
+            cs = ShortcutCheatsheetDialog(parent=win)
+            total_rows = cs.table.rowCount()
+            self.assertGreaterEqual(total_rows, 15)
+            cs.search_edit.setText("Ctrl+E")
+            visible_rows = [r for r in range(total_rows) if not cs.table.isRowHidden(r)]
+            self.assertEqual(len(visible_rows), 1)
+            self.assertIn("All Tags", cs.table.item(visible_rows[0], 2).text())
+            cs.close()
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

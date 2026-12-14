@@ -28,6 +28,9 @@ from mutagen.id3 import (
     TPOS,
     TRCK,
     TXXX,
+    USLT,
+    Frames as ID3Frames,
+    TextFrame as ID3TextFrame,
 )
 from mutagen.mp4 import AtomDataType, MP4, MP4Cover, MP4FreeForm, MP4Tags
 from PyQt6.QtCore import QBuffer, QIODevice, QThread, pyqtSignal
@@ -587,6 +590,10 @@ def _apply_asf_changes(tags: Any, changes: dict[str, str]):
 
 
 def _apply_tag_changes_to_audio(audio: Any, changes: dict[str, str]):
+    if type(audio).__name__ == "AAC":
+        raise ValueError(
+            "Raw .aac files cannot store tags. Save or convert the file as .m4a to edit tags."
+        )
     if getattr(audio, "tags", None) is None:
         audio.add_tags()
     tags = audio.tags
@@ -618,6 +625,10 @@ def _make_flac_picture(payload: ArtworkPayload) -> Picture:
 
 
 def _apply_artwork_to_audio(audio: Any, payload: Optional[ArtworkPayload]):
+    if type(audio).__name__ == "AAC":
+        raise ValueError(
+            "Raw .aac files cannot store cover artwork. Save or convert the file as .m4a to add artwork."
+        )
     if getattr(audio, "tags", None) is None and not isinstance(audio, FLAC):
         if payload is None:
             return
@@ -836,3 +847,666 @@ class MetadataWriteWorker(QThread):
                 errors.append(f"{fname}: {exc}")
 
         self.finished_write.emit(updated, errors)
+
+
+# ---------------------------------------------------------------------------
+# All Tags Inspector & Atomic Extended-Tag Editor
+# ---------------------------------------------------------------------------
+
+COMMON_TAG_SUGGESTIONS: list[str] = [
+    "TITLE",
+    "ARTIST",
+    "ALBUM",
+    "ALBUMARTIST",
+    "DATE",
+    "ORIGINALDATE",
+    "GENRE",
+    "LANGUAGE",
+    "COMPOSER",
+    "LYRICIST",
+    "PERFORMER",
+    "CONDUCTOR",
+    "TRACKNUMBER",
+    "DISCNUMBER",
+    "PUBLISHER",
+    "LABEL",
+    "ISRC",
+    "BPM",
+    "MOOD",
+    "COPYRIGHT",
+    "LYRICS",
+    "COMMENT",
+    "CATALOGNUMBER",
+    "BARCODE",
+    "ENCODER",
+    "REPLAYGAIN_TRACK_GAIN",
+    "REPLAYGAIN_ALBUM_GAIN",
+]
+
+_RESERVED_BINARY_KEYS: set[str] = {
+    "apic",
+    "covr",
+    "metadata_block_picture",
+    "priv",
+    "geob",
+    "ufid",
+    "mcdi",
+    "sylt",
+    "popm",
+    "wm/picture",
+    "cover art (front)",
+    "cover art (back)",
+}
+
+_ID3_FRAME_LABELS: dict[str, str] = {
+    "TIT2": "Title",
+    "TPE1": "Artist",
+    "TPE2": "Album Artist",
+    "TPE3": "Conductor",
+    "TPE4": "Remixer",
+    "TALB": "Album",
+    "TCOM": "Composer",
+    "TEXT": "Lyricist",
+    "TCON": "Genre",
+    "TLAN": "Language",
+    "TDRC": "Date / Year",
+    "TDOR": "Original Date",
+    "TYER": "Year (v2.3)",
+    "TRCK": "Track #",
+    "TPOS": "Disc #",
+    "TPUB": "Publisher",
+    "TSRC": "ISRC",
+    "TBPM": "BPM",
+    "TMOO": "Mood",
+    "TCOP": "Copyright",
+    "TSSE": "Encoder",
+    "TENC": "Encoded By",
+    "TIT1": "Grouping",
+    "TIT3": "Subtitle",
+}
+
+_ID3_FRIENDLY_TO_FRAME: dict[str, str] = {
+    "TITLE": "TIT2",
+    "ARTIST": "TPE1",
+    "ALBUMARTIST": "TPE2",
+    "ALBUM_ARTIST": "TPE2",
+    "CONDUCTOR": "TPE3",
+    "REMIXER": "TPE4",
+    "ALBUM": "TALB",
+    "COMPOSER": "TCOM",
+    "LYRICIST": "TEXT",
+    "GENRE": "TCON",
+    "LANGUAGE": "TLAN",
+    "DATE": "TDRC",
+    "YEAR": "TDRC",
+    "ORIGINALDATE": "TDOR",
+    "TRACKNUMBER": "TRCK",
+    "TRACK": "TRCK",
+    "DISCNUMBER": "TPOS",
+    "DISC": "TPOS",
+    "PUBLISHER": "TPUB",
+    "ISRC": "TSRC",
+    "BPM": "TBPM",
+    "MOOD": "TMOO",
+    "COPYRIGHT": "TCOP",
+    "ENCODER": "TSSE",
+    "LYRICS": "USLT::eng",
+    "COMMENT": "COMM::eng",
+}
+
+_MP4_ATOM_LABELS: dict[str, str] = {
+    "\xa9nam": "Title",
+    "\xa9ART": "Artist",
+    "aART": "Album Artist",
+    "\xa9alb": "Album",
+    "\xa9day": "Date / Year",
+    "\xa9gen": "Genre",
+    "\xa9wrt": "Composer",
+    "\xa9cmt": "Comment",
+    "\xa9lyr": "Lyrics",
+    "\xa9too": "Encoder",
+    "\xa9grp": "Grouping",
+    "cprt": "Copyright",
+    "trkn": "Track #",
+    "disk": "Disc #",
+    "tmpo": "BPM",
+}
+
+_MP4_FRIENDLY_TO_ATOM: dict[str, str] = {
+    "TITLE": "\xa9nam",
+    "ARTIST": "\xa9ART",
+    "ALBUMARTIST": "aART",
+    "ALBUM_ARTIST": "aART",
+    "ALBUM": "\xa9alb",
+    "DATE": "\xa9day",
+    "YEAR": "\xa9day",
+    "GENRE": "\xa9gen",
+    "COMPOSER": "\xa9wrt",
+    "COMMENT": "\xa9cmt",
+    "LYRICS": "\xa9lyr",
+    "ENCODER": "\xa9too",
+    "COPYRIGHT": "cprt",
+    "TRACKNUMBER": "trkn",
+    "TRACK": "trkn",
+    "DISCNUMBER": "disk",
+    "DISC": "disk",
+    "BPM": "tmpo",
+}
+
+_ASF_FRIENDLY_TO_KEY: dict[str, str] = {
+    "TITLE": "Title",
+    "ARTIST": "Author",
+    "ALBUMARTIST": "WM/AlbumArtist",
+    "ALBUM_ARTIST": "WM/AlbumArtist",
+    "ALBUM": "WM/AlbumTitle",
+    "DATE": "WM/Year",
+    "YEAR": "WM/Year",
+    "GENRE": "WM/Genre",
+    "COMPOSER": "WM/Composer",
+    "LANGUAGE": "WM/Language",
+    "PUBLISHER": "WM/Publisher",
+    "ISRC": "WM/ISRC",
+    "BPM": "WM/BeatsPerMinute",
+    "MOOD": "WM/Mood",
+    "LYRICS": "WM/Lyrics",
+    "COMMENT": "Description",
+    "COPYRIGHT": "Copyright",
+    "TRACKNUMBER": "WM/TrackNumber",
+    "DISCNUMBER": "WM/PartOfSet",
+}
+
+_VALID_KEY_CHARS_RE = re.compile(r"^[\x20-\x7e]+$")
+
+
+@dataclass
+class RawTagEntry:
+    key: str
+    label: str
+    value: str
+    editable: bool = True
+    kind: str = "text"  # "text", "multiline", "binary"
+
+
+def _fmt_bytes(n: int) -> str:
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+def _detect_container_kind(audio: Any) -> tuple[str, str]:
+    tags = getattr(audio, "tags", None)
+    cls_name = type(audio).__name__
+    if isinstance(audio, FLAC):
+        return "FLAC (Vorbis)", "vorbis"
+    if isinstance(tags, VCommentDict):
+        return f"{cls_name} (Vorbis)", "vorbis"
+    if isinstance(audio, MP4) or isinstance(tags, MP4Tags):
+        return "MP4 / M4A", "mp4"
+    if isinstance(tags, ID3) or cls_name in {"MP3", "WAVE", "AIFF", "DSF"}:
+        return f"{cls_name} (ID3)", "id3"
+    if isinstance(tags, APEv2) or cls_name in {"WavPack", "Musepack", "MonkeysAudio"}:
+        return f"{cls_name} (APEv2)", "ape"
+    if isinstance(audio, ASF):
+        return "ASF / WMA", "asf"
+    return cls_name, "unknown"
+
+
+def validate_new_tag_key(raw_key: str, container_kind: str) -> tuple[bool, str, str]:
+    """Validates and normalizes a user-supplied tag name for the given audio container."""
+    key = (raw_key or "").strip()
+    if not key:
+        return False, "", "Tag name cannot be empty."
+    if not _VALID_KEY_CHARS_RE.match(key):
+        return False, "", "Tag name must use printable ASCII characters only."
+    if "=" in key:
+        return False, "", "Tag name cannot contain '='."
+
+    kl = key.lower()
+    if kl in _RESERVED_BINARY_KEYS or kl.startswith("apic:") or kl.startswith("priv:"):
+        return False, "", f"'{key}' is a reserved binary/artwork tag and cannot be edited as text."
+
+    if container_kind == "vorbis":
+        if not re.fullmatch(r"[A-Za-z0-9_.\- ]+", key):
+            return False, "", "Vorbis tag names may only use letters, digits, '_', '-', '.', or spaces."
+        return True, key.upper(), ""
+
+    if container_kind == "ape":
+        if len(key) < 2 or len(key) > 255:
+            return False, "", "APEv2 tag name must be between 2 and 255 characters."
+        return True, key, ""
+
+    if container_kind == "id3":
+        up = key.upper()
+        if up in _ID3_FRIENDLY_TO_FRAME:
+            return True, _ID3_FRIENDLY_TO_FRAME[up], ""
+        if up.startswith("TXXX:"):
+            desc = key.split(":", 1)[1].strip()
+            if not desc:
+                return False, "", "TXXX frame requires a description after 'TXXX:'."
+            return True, f"TXXX:{desc}", ""
+        if up.startswith("COMM:") or up.startswith("USLT:"):
+            return True, key, ""
+        # Direct 4-char standard ID3 text frame (e.g., TPUB, TBPM, TSRC)
+        if len(up) == 4 and up.startswith("T") and up != "TXXX":
+            cls = ID3Frames.get(up)
+            if cls is not None and issubclass(cls, ID3TextFrame):
+                return True, up, ""
+            return False, "", f"'{up}' is not a valid standard ID3 text frame."
+        # Any other custom name becomes a safe UTF-8 TXXX frame
+        return True, f"TXXX:{key}", ""
+
+    if container_kind == "mp4":
+        up = key.upper()
+        if up in _MP4_FRIENDLY_TO_ATOM:
+            return True, _MP4_FRIENDLY_TO_ATOM[up], ""
+        if key in _MP4_ATOM_LABELS:
+            return True, key, ""
+        if key.startswith("----:"):
+            return True, key, ""
+        return True, f"----:com.apple.iTunes:{key}", ""
+
+    if container_kind == "asf":
+        up = key.upper()
+        if up in _ASF_FRIENDLY_TO_KEY:
+            return True, _ASF_FRIENDLY_TO_KEY[up], ""
+        return True, key, ""
+
+    if container_kind == "unknown":
+        return False, "", "This audio format does not support embedded tags (read-only)."
+    return False, "", f"Adding tags is not supported for container type '{container_kind}'."
+
+
+def read_all_track_tags(file_path: str | Path) -> tuple[str, str, list[RawTagEntry]]:
+    """Reads every tag in file_path, returning (container_label, container_kind, entries)."""
+    src = Path(file_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Audio file not found: {src}")
+
+    audio = mutagen.File(str(src), easy=False)
+    if audio is None:
+        raise ValueError(f"Could not parse audio file: {src.name}")
+
+    container_label, container_kind = _detect_container_kind(audio)
+    tags = getattr(audio, "tags", None)
+    entries: list[RawTagEntry] = []
+
+    if isinstance(audio, FLAC) and getattr(audio, "pictures", None):
+        for i, pic in enumerate(audio.pictures, start=1):
+            desc = f"[Binary: {pic.mime or 'image'}, {_fmt_bytes(len(pic.data))}]"
+            entries.append(
+                RawTagEntry(
+                    key=f"FLAC_PICTURE_{i}",
+                    label=f"Embedded Picture #{i}",
+                    value=desc,
+                    editable=False,
+                    kind="binary",
+                )
+            )
+
+    if tags is None:
+        return container_label, container_kind, entries
+
+    if container_kind == "vorbis":
+        for k, vals in tags.items():
+            kl = str(k).lower()
+            if kl in _RESERVED_BINARY_KEYS:
+                size_b = sum(len(str(v).encode("utf-8", errors="ignore")) for v in vals)
+                entries.append(
+                    RawTagEntry(
+                        key=str(k),
+                        label=str(k),
+                        value=f"[Binary: {_fmt_bytes(size_b)}]",
+                        editable=False,
+                        kind="binary",
+                    )
+                )
+                continue
+            val_str = "; ".join(str(v) for v in vals) if isinstance(vals, (list, tuple)) else str(vals)
+            is_multi = "\n" in val_str or kl in {"lyrics", "unsyncedlyrics", "comment", "description"}
+            entries.append(
+                RawTagEntry(
+                    key=str(k),
+                    label=str(k),
+                    value=val_str,
+                    editable=True,
+                    kind="multiline" if is_multi else "text",
+                )
+            )
+    elif container_kind == "ape":
+        for k, val in tags.items():
+            kl = str(k).lower()
+            if isinstance(val, APEBinaryValue) or kl in _RESERVED_BINARY_KEYS:
+                raw_b = bytes(val) if isinstance(val, APEBinaryValue) else b""
+                entries.append(
+                    RawTagEntry(
+                        key=str(k),
+                        label=str(k),
+                        value=f"[Binary: {_fmt_bytes(len(raw_b))}]",
+                        editable=False,
+                        kind="binary",
+                    )
+                )
+                continue
+            val_str = "; ".join(str(v) for v in val) if isinstance(val, (list, tuple)) else str(val)
+            entries.append(
+                RawTagEntry(
+                    key=str(k),
+                    label=str(k),
+                    value=val_str,
+                    editable=True,
+                    kind="multiline" if "\n" in val_str else "text",
+                )
+            )
+    elif container_kind == "id3":
+        for fk, frame in tags.items():
+            fid = str(getattr(frame, "FrameID", fk.split(":", 1)[0]))
+            if isinstance(frame, APIC):
+                entries.append(
+                    RawTagEntry(
+                        key=str(fk),
+                        label=f"{fk} (Cover Art)",
+                        value=f"[Binary: {frame.mime or 'image'}, {_fmt_bytes(len(frame.data))}]",
+                        editable=False,
+                        kind="binary",
+                    )
+                )
+            elif isinstance(frame, TXXX):
+                val_str = "; ".join(str(x) for x in frame.text)
+                entries.append(
+                    RawTagEntry(
+                        key=str(fk),
+                        label=f"TXXX:{frame.desc}" if frame.desc else "TXXX",
+                        value=val_str,
+                        editable=True,
+                        kind="multiline" if "\n" in val_str else "text",
+                    )
+                )
+            elif isinstance(frame, (COMM, USLT)):
+                raw_txt = frame.text
+                val_str = (
+                    "\n".join(str(x) for x in raw_txt)
+                    if isinstance(raw_txt, (list, tuple))
+                    else str(raw_txt)
+                )
+                friendly = "Lyrics" if isinstance(frame, USLT) else "Comment"
+                entries.append(
+                    RawTagEntry(
+                        key=str(fk),
+                        label=f"{fk} ({friendly})",
+                        value=val_str,
+                        editable=True,
+                        kind="multiline",
+                    )
+                )
+            elif isinstance(frame, ID3TextFrame):
+                val_str = "; ".join(str(x) for x in frame.text)
+                friendly = _ID3_FRAME_LABELS.get(fid, "")
+                lbl = f"{fid} ({friendly})" if friendly else str(fk)
+                entries.append(
+                    RawTagEntry(
+                        key=str(fk),
+                        label=lbl,
+                        value=val_str,
+                        editable=True,
+                        kind="text",
+                    )
+                )
+            else:
+                data_b = getattr(frame, "data", None)
+                size_info = _fmt_bytes(len(data_b)) if isinstance(data_b, (bytes, bytearray)) else "internal"
+                entries.append(
+                    RawTagEntry(
+                        key=str(fk),
+                        label=str(fk),
+                        value=f"[Read-Only Frame: {size_info}]",
+                        editable=False,
+                        kind="binary",
+                    )
+                )
+    elif container_kind == "mp4":
+        for k, vals in tags.items():
+            ks = str(k)
+            if ks == "covr":
+                total_b = sum(len(bytes(v)) for v in vals) if isinstance(vals, list) else 0
+                entries.append(
+                    RawTagEntry(
+                        key=ks,
+                        label="covr (Cover Art)",
+                        value=f"[Binary: {len(vals) if isinstance(vals, list) else 1} image(s), {_fmt_bytes(total_b)}]",
+                        editable=False,
+                        kind="binary",
+                    )
+                )
+                continue
+            if ks in {"trkn", "disk"} and isinstance(vals, list) and vals:
+                num, tot = vals[0]
+                val_str = f"{num}/{tot}" if tot else str(num)
+                lbl = f"{ks} ({_MP4_ATOM_LABELS.get(ks, ks)})"
+                entries.append(RawTagEntry(key=ks, label=lbl, value=val_str, editable=True))
+                continue
+            if ks == "tmpo" and isinstance(vals, list) and vals:
+                entries.append(
+                    RawTagEntry(key=ks, label="tmpo (BPM)", value=str(vals[0]), editable=True)
+                )
+                continue
+            if ks.startswith("----:"):
+                decoded_vals: list[str] = []
+                is_bin = False
+                for v in (vals if isinstance(vals, list) else [vals]):
+                    if isinstance(v, (bytes, bytearray, MP4FreeForm)):
+                        try:
+                            decoded_vals.append(bytes(v).decode("utf-8"))
+                        except UnicodeDecodeError:
+                            is_bin = True
+                            break
+                    else:
+                        decoded_vals.append(str(v))
+                short_name = ks.rsplit(":", 1)[-1]
+                if is_bin:
+                    entries.append(
+                        RawTagEntry(
+                            key=ks,
+                            label=f"iTunes:{short_name}",
+                            value="[Binary MP4 FreeForm]",
+                            editable=False,
+                            kind="binary",
+                        )
+                    )
+                else:
+                    val_str = "; ".join(decoded_vals)
+                    entries.append(
+                        RawTagEntry(
+                            key=ks,
+                            label=f"iTunes:{short_name}",
+                            value=val_str,
+                            editable=True,
+                            kind="multiline" if "\n" in val_str else "text",
+                        )
+                    )
+                continue
+            if isinstance(vals, list) and all(isinstance(v, str) for v in vals):
+                val_str = "; ".join(vals)
+                friendly = _MP4_ATOM_LABELS.get(ks, "")
+                lbl = f"{ks} ({friendly})" if friendly else ks
+                entries.append(
+                    RawTagEntry(
+                        key=ks,
+                        label=lbl,
+                        value=val_str,
+                        editable=True,
+                        kind="multiline" if (ks == "\xa9lyr" or "\n" in val_str) else "text",
+                    )
+                )
+            else:
+                entries.append(
+                    RawTagEntry(
+                        key=ks,
+                        label=ks,
+                        value=f"[Read-Only Atom: {type(vals).__name__}]",
+                        editable=False,
+                        kind="binary",
+                    )
+                )
+    elif container_kind == "asf":
+        for k, vals in tags.items():
+            ks = str(k)
+            if ks.lower() in _RESERVED_BINARY_KEYS:
+                entries.append(
+                    RawTagEntry(
+                        key=ks,
+                        label=ks,
+                        value="[Binary ASF Attribute]",
+                        editable=False,
+                        kind="binary",
+                    )
+                )
+                continue
+            str_vals: list[str] = []
+            is_bin = False
+            for v in (vals if isinstance(vals, list) else [vals]):
+                raw_v = getattr(v, "value", v)
+                if isinstance(raw_v, (bytes, bytearray)):
+                    is_bin = True
+                    break
+                str_vals.append(str(raw_v))
+            if is_bin:
+                entries.append(
+                    RawTagEntry(
+                        key=ks,
+                        label=ks,
+                        value="[Binary ASF Attribute]",
+                        editable=False,
+                        kind="binary",
+                    )
+                )
+            else:
+                val_str = "; ".join(str_vals)
+                entries.append(
+                    RawTagEntry(
+                        key=ks,
+                        label=ks,
+                        value=val_str,
+                        editable=True,
+                        kind="multiline" if "\n" in val_str else "text",
+                    )
+                )
+
+    entries.sort(key=lambda e: (not e.editable, e.label.lower()))
+    return container_label, container_kind, entries
+
+
+def _apply_raw_tag_changes_to_audio(
+    audio: Any,
+    set_tags: dict[str, str],
+    delete_keys: list[str],
+):
+    _, container_kind = _detect_container_kind(audio)
+    if getattr(audio, "tags", None) is None:
+        if not set_tags:
+            return
+        audio.add_tags()
+    tags = audio.tags
+
+    # Guard against touching reserved binary/artwork keys
+    for k in list(delete_keys) + list(set_tags.keys()):
+        kl = str(k).lower()
+        if kl in _RESERVED_BINARY_KEYS or kl.startswith("apic:") or kl.startswith("priv:"):
+            raise ValueError(f"Refusing to modify binary/reserved tag: {k}")
+
+    if container_kind in {"vorbis", "ape"}:
+        for k in delete_keys:
+            if k in tags:
+                del tags[k]
+        for k, v in set_tags.items():
+            vals = _split_multi(v) if ("\n" not in v and ";" in v) else ([v] if v != "" else [])
+            if vals:
+                tags[k] = vals
+            elif k in tags:
+                del tags[k]
+        return
+
+    if container_kind == "id3":
+        for k in delete_keys:
+            if k in tags:
+                del tags[k]
+        for k, v in set_tags.items():
+            if v == "":
+                if k in tags:
+                    del tags[k]
+                continue
+            if k.startswith("TXXX:"):
+                desc = k.split(":", 1)[1]
+                tags[k] = TXXX(encoding=3, desc=desc, text=_split_multi(v) if ";" in v else [v])
+            elif k.startswith("COMM:"):
+                parts = k.split(":", 2)
+                desc = parts[1] if len(parts) > 1 else ""
+                lang = (parts[2] if len(parts) > 2 else "eng")[:3].ljust(3, "x")
+                tags[k] = COMM(encoding=3, lang=lang, desc=desc, text=[v])
+            elif k.startswith("USLT:"):
+                parts = k.split(":", 2)
+                desc = parts[1] if len(parts) > 1 else ""
+                lang = (parts[2] if len(parts) > 2 else "eng")[:3].ljust(3, "x")
+                tags[k] = USLT(encoding=3, lang=lang, desc=desc, text=v)
+            else:
+                fid = k.split(":", 1)[0].upper()
+                cls = ID3Frames.get(fid)
+                if cls is not None and issubclass(cls, ID3TextFrame):
+                    vals = _split_multi(v) if (";" in v and fid not in {"TDRC", "TDOR", "TRCK", "TPOS"}) else [v]
+                    tags[fid] = cls(encoding=3, text=vals)
+                else:
+                    tags[f"TXXX:{k}"] = TXXX(encoding=3, desc=k, text=[v])
+        return
+
+    if container_kind == "mp4":
+        for k in delete_keys:
+            tags.pop(k, None)
+        for k, v in set_tags.items():
+            if v == "":
+                tags.pop(k, None)
+                continue
+            if k in {"trkn", "disk"}:
+                num, tot = _parse_num_and_total(v, 0)
+                if num is not None:
+                    tags[k] = [(num, tot)]
+                else:
+                    tags.pop(k, None)
+            elif k == "tmpo":
+                m = re.match(r"^\s*(\d+)", v)
+                if not m:
+                    raise ValueError(f"BPM (tmpo) must be an integer, got: {v!r}")
+                tags["tmpo"] = [int(m.group(1))]
+            elif k.startswith("----:"):
+                vals = _split_multi(v) if ("\n" not in v and ";" in v) else [v]
+                tags[k] = [MP4FreeForm(x.encode("utf-8"), AtomDataType.UTF8) for x in vals]
+            else:
+                vals = _split_multi(v) if ("\n" not in v and ";" in v and k != "\xa9lyr") else [v]
+                tags[k] = vals
+        return
+
+    if container_kind == "asf":
+        for k in delete_keys:
+            tags.pop(k, None)
+        for k, v in set_tags.items():
+            tags.pop(k, None)
+            if v != "":
+                vals = _split_multi(v) if ("\n" not in v and ";" in v) else [v]
+                tags[k] = vals
+        return
+
+    raise ValueError(f"Extended tag editing is not supported for container: {type(audio).__name__}")
+
+
+def atomic_apply_raw_tag_changes(
+    track: Track,
+    set_tags: dict[str, str],
+    delete_keys: list[str],
+    library_root: Optional[Path] = None,
+) -> Track:
+    """Atomically applies arbitrary valid text tag edits/additions/deletions to track."""
+    return _atomic_mutate_track(
+        track,
+        lambda audio: _apply_raw_tag_changes_to_audio(audio, set_tags, delete_keys),
+        library_root=library_root,
+    )

@@ -61,6 +61,16 @@ class FileOrganizeAction:
     prune_empty: bool = True
 
 
+@dataclass
+class RawTagEditAction:
+    label: str
+    abs_path: str
+    before_set: dict[str, str]
+    before_delete: list[str]
+    after_set: dict[str, str]
+    after_delete: list[str]
+
+
 UndoAction = Union[
     CrateSnapshotAction,
     MainListSnapshotAction,
@@ -68,6 +78,7 @@ UndoAction = Union[
     ArtworkEditAction,
     PlaylistFileAction,
     FileOrganizeAction,
+    RawTagEditAction,
 ]
 
 
