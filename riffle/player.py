@@ -1,3 +1,5 @@
+import math
+import re
 from typing import Optional
 
 from PyQt6.QtCore import QSize, Qt, QUrl, pyqtSignal
@@ -96,6 +98,35 @@ class ElidedLabel(QLabel):
         super().setText(elided)
 
 
+def _parse_rg_float(text: str) -> Optional[float]:
+    if not text:
+        return None
+    m = re.match(r"^\s*([+-]?\d+(?:\.\d+)?)", text)
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+def compute_rg_linear_scale(track: Optional[Track]) -> tuple[float, Optional[float], Optional[float]]:
+    """Return (linear_scale, applied_gain_db, peak) using Track Gain (fallback Album Gain) with peak clipping guard."""
+    if track is None:
+        return 1.0, None, None
+    gain_db = _parse_rg_float(track.rg_track_gain)
+    peak = _parse_rg_float(track.rg_track_peak)
+    if gain_db is None:
+        gain_db = _parse_rg_float(track.rg_album_gain)
+        peak = _parse_rg_float(track.rg_album_peak)
+    if gain_db is None:
+        return 1.0, None, None
+    scale = 10.0 ** (gain_db / 20.0)
+    if peak is not None and peak > 0.0 and (scale * peak) > 1.0:
+        scale = 1.0 / peak
+    return max(0.0, scale), gain_db, peak
+
+
 class PreviewPlayerBar(QFrame):
     """Compact read-only audio preview bar powered by PyQt6.QtMultimedia."""
 
@@ -103,8 +134,14 @@ class PreviewPlayerBar(QFrame):
     next_requested = pyqtSignal()
     play_requested = pyqtSignal()
     volume_changed = pyqtSignal(int)
+    rg_toggled = pyqtSignal(bool)
 
-    def __init__(self, initial_volume: int = 80, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        initial_volume: int = 80,
+        initial_rg_enabled: bool = False,
+        parent: Optional[QWidget] = None,
+    ):
         super().__init__(parent)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -157,7 +194,7 @@ class PreviewPlayerBar(QFrame):
 
         self.seek_slider = SeekSlider(Qt.Orientation.Horizontal)
         self.seek_slider.setRange(0, 0)
-        self.seek_slider.setMinimumWidth(90)
+        self.seek_slider.setMinimumWidth(60)
         self.seek_slider.setFixedHeight(14)
         self.seek_slider.setStyleSheet(
             "QSlider::groove:horizontal { height: 4px; border-radius: 2px; background: rgba(128,128,128,0.35); }"
@@ -174,6 +211,12 @@ class PreviewPlayerBar(QFrame):
         self.time_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
+
+        self.rg_btn = QPushButton("RG")
+        self.rg_btn.setCheckable(True)
+        self.rg_btn.setChecked(bool(initial_rg_enabled))
+        self.rg_btn.setMaximumWidth(36)
+        self.rg_btn.toggled.connect(self._on_rg_toggled)
 
         self.auto_next_btn = QPushButton("Auto")
         self.auto_next_btn.setCheckable(True)
@@ -201,15 +244,17 @@ class PreviewPlayerBar(QFrame):
         layout.addWidget(self.stop_btn)
         layout.addWidget(self.seek_slider, 1)
         layout.addWidget(self.time_label)
+        layout.addWidget(self.rg_btn)
         layout.addWidget(self.auto_next_btn)
         layout.addWidget(self.mute_btn)
         layout.addWidget(self.vol_slider)
+        self._update_rg_tooltip()
 
     def _ensure_player(self):
         if self.player is not None:
             return
         self.audio_output = QAudioOutput(self)
-        self.audio_output.setVolume(self.vol_slider.value() / 100.0)
+        self.audio_output.setVolume(self.effective_volume())
         self.audio_output.setMuted(self._muted)
         self.player = QMediaPlayer(self)
         self.player.setAudioOutput(self.audio_output)
@@ -234,6 +279,7 @@ class PreviewPlayerBar(QFrame):
         self.track_label.setVisible(True)
 
         self.player.stop()
+        self._apply_effective_volume()
         self.player.setSource(QUrl.fromLocalFile(track.abs_path))
         self.player.play()
 
@@ -260,6 +306,45 @@ class PreviewPlayerBar(QFrame):
         self.time_label.setText("0:00 / 0:00")
         self.track_label.set_full_text("")
         self.track_label.setVisible(False)
+        self._update_rg_tooltip()
+
+    def effective_volume(self) -> float:
+        base = self.vol_slider.value() / 100.0
+        if self.rg_btn.isChecked() and self.current_track is not None:
+            scale, _, _ = compute_rg_linear_scale(self.current_track)
+            return max(0.0, min(1.0, base * scale))
+        return max(0.0, min(1.0, base))
+
+    def _apply_effective_volume(self):
+        if self.audio_output is not None:
+            self.audio_output.setVolume(self.effective_volume())
+        self._update_rg_tooltip()
+
+    def _update_rg_tooltip(self):
+        if not self.rg_btn.isChecked():
+            self.rg_btn.setToolTip(
+                "ReplayGain: OFF — click to apply ReplayGain during preview playback"
+            )
+            return
+        if self.current_track is None:
+            self.rg_btn.setToolTip("ReplayGain: ON (applies Track/Album Gain with peak clipping guard)")
+            return
+        _scale, gain_db, peak = compute_rg_linear_scale(self.current_track)
+        if gain_db is None:
+            self.rg_btn.setToolTip("ReplayGain: ON (no ReplayGain tag on current track)")
+        else:
+            pk_txt = f", peak {peak:.6f}" if peak is not None else ""
+            self.rg_btn.setToolTip(f"ReplayGain: ON (applying {gain_db:+.2f} dB{pk_txt})")
+
+    def _on_rg_toggled(self, checked: bool):
+        self._apply_effective_volume()
+        self.rg_toggled.emit(checked)
+
+    def refresh_current_track(self, track: Track):
+        """Update cached metadata for the currently playing track and re-apply RG volume."""
+        if self.current_track is not None and self.current_track.abs_path == track.abs_path:
+            self.current_track = track
+            self._apply_effective_volume()
 
     def toggle_mute(self):
         self._muted = not self._muted
@@ -272,8 +357,7 @@ class PreviewPlayerBar(QFrame):
             self._muted = False
             if self.audio_output is not None:
                 self.audio_output.setMuted(False)
-        if self.audio_output is not None:
-            self.audio_output.setVolume(value / 100.0)
+        self._apply_effective_volume()
         self._update_volume_icon()
         self.volume_changed.emit(value)
 

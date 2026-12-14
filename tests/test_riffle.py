@@ -1310,7 +1310,41 @@ class TestPlaylistPathEditor(unittest.TestCase):
             self.assertIn("#EXTINF:180,Artist A - Song 1", text_out)
             self.assertIn("/storage/SD/Music/Rock/a.flac", text_out)
             self.assertIn("/storage/SD/Music/Jazz/b.flac", text_out)
+
+            # Verify Old & New prefix Save / Remove / Empty-option / Remembered persistence
+            dlg.old_prefix_combo.setCurrentText("/home/pavel/Music")
+            dlg._save_old_prefix()
+            dlg.new_prefix_combo.setCurrentText("/storage/SD/Music")
+            dlg._save_new_prefix()
+            self.assertIn("/home/pavel/Music", dlg._load_saved_prefixes())
+            self.assertIn("/storage/SD/Music", dlg._load_saved_prefixes())
+            self.assertEqual(dlg.old_prefix_combo.itemText(0), dlg.EMPTY_OLD_PREFIX_LABEL)
+            self.assertEqual(dlg.new_prefix_combo.itemText(0), dlg.EMPTY_NEW_PREFIX_LABEL)
+
+            # Selecting index 0 clears text to ""
+            dlg._on_old_prefix_activated(0)
+            self.assertEqual(dlg._current_old_prefix(), "")
+            dlg._on_new_prefix_activated(0)
+            self.assertEqual(dlg._current_new_prefix(), "")
+
+            # Persisted last-used Old & New prefixes restore in a new dialog instance
+            settings.setValue("pl_edit_last_old_prefix", "/home/pavel/Music")
+            settings.setValue("pl_edit_last_new_prefix", "/storage/SD/Music")
+            settings.setValue("pl_last_edit_path", "")
+            settings.sync()
             dlg.close()
+
+            dlg2 = PlaylistPathEditorDialog(settings)
+            self.assertEqual(dlg2._current_old_prefix(), "/home/pavel/Music")
+            self.assertEqual(dlg2._current_new_prefix(), "/storage/SD/Music")
+            self.assertIn("/home/pavel/Music", [dlg2.old_prefix_combo.itemText(i) for i in range(dlg2.old_prefix_combo.count())])
+            self.assertIn("/storage/SD/Music", [dlg2.new_prefix_combo.itemText(i) for i in range(dlg2.new_prefix_combo.count())])
+
+            # Remove button removes from saved list
+            dlg2._remove_new_prefix()
+            self.assertNotIn("/storage/SD/Music", dlg2._load_saved_prefixes())
+            self.assertEqual(dlg2._current_new_prefix(), "")
+            dlg2.close()
 
 
 class TestV11WorkflowUpgrades(unittest.TestCase):
@@ -3313,6 +3347,374 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertEqual(len(visible_rows), 1)
             self.assertIn("All Tags", cs.table.item(visible_rows[0], 2).text())
             cs.close()
+            win.close()
+
+    def test_replaygain_peak_columns_sorting_and_audit_filters(self):
+        from mutagen.id3 import RVA2, TXXX
+        from mutagen.wave import WAVE
+        from riffle.scanner import _TagReader
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. WAV with ID3 TXXX ReplayGain tags
+            f_txxx = root / "txxx.wav"
+            _write_silent_wav(f_txxx, seconds=1)
+            w1 = WAVE(f_txxx)
+            w1.add_tags()
+            w1.tags.add(TXXX(encoding=3, desc="REPLAYGAIN_TRACK_GAIN", text=["-10.50 dB"]))
+            w1.tags.add(TXXX(encoding=3, desc="REPLAYGAIN_TRACK_PEAK", text=["0.988525"]))
+            w1.tags.add(TXXX(encoding=3, desc="REPLAYGAIN_ALBUM_GAIN", text=["-8.20 dB"]))
+            w1.tags.add(TXXX(encoding=3, desc="REPLAYGAIN_ALBUM_PEAK", text=["1.000000"]))
+            w1.save()
+
+            # 2. WAV with ID3 RVA2 fallback
+            f_rva = root / "rva2.wav"
+            _write_silent_wav(f_rva, seconds=1)
+            w2 = WAVE(f_rva)
+            w2.add_tags()
+            w2.tags.add(RVA2(desc="track", channel=1, gain=-3.25, peak=0.75))
+            w2.tags.add(RVA2(desc="album", channel=1, gain=1.50, peak=0.90))
+            w2.save()
+
+            # 3. Untagged WAV (no ReplayGain)
+            f_none = root / "plain.wav"
+            _write_silent_wav(f_none, seconds=1)
+
+            t1 = read_track_metadata(f_txxx, root)
+            t2 = read_track_metadata(f_rva, root)
+            t3 = read_track_metadata(f_none, root)
+
+            self.assertEqual(t1.rg_track_gain, "-10.50 dB")
+            self.assertEqual(t1.rg_track_peak, "0.988525")
+            self.assertEqual(t1.rg_album_gain, "-8.20 dB")
+            self.assertEqual(t1.rg_album_peak, "1.000000")
+
+            self.assertEqual(t2.rg_track_gain, "-3.25 dB")
+            self.assertEqual(t2.rg_track_peak, "0.750000")
+            self.assertEqual(t2.rg_album_gain, "+1.50 dB")
+            self.assertAlmostEqual(float(t2.rg_album_peak), 0.90, places=4)
+
+            self.assertEqual(t3.rg_track_gain, "")
+            self.assertEqual(t3.rg_album_peak, "")
+
+            # 4. Opus R128_TRACK_GAIN / R128_ALBUM_GAIN fallback via _TagReader
+            class _FakeAudio:
+                tags = {"R128_TRACK_GAIN": ["-512"], "R128_ALBUM_GAIN": ["256"]}
+            tg, tp, ag, ap = _TagReader(_FakeAudio()).get_replaygain(".opus")
+            self.assertEqual(tg, "-2.00 dB")
+            self.assertEqual(ag, "+1.00 dB")
+            self.assertEqual(tp, "")
+            self.assertEqual(ap, "")
+
+            # 5. Headless MainWindow: default hidden + existing-user migration
+            #    Also verify a stale 18-column header state does not break hit-testing / resizing / moving cols 18..21
+            from PyQt6.QtGui import QStandardItemModel
+            from PyQt6.QtWidgets import QTableView
+            old_tv = QTableView()
+            old_tv.setModel(QStandardItemModel(1, 18))
+            old_hdr = old_tv.horizontalHeader()
+            old_hdr.setSectionsMovable(True)
+            old_hdr.moveSection(17, 10)
+            stale_18_state = old_hdr.saveState()
+
+            win = MainWindow()
+            win.settings = QSettings(str(root / "ui.ini"), QSettings.Format.IniFormat)
+            win.settings.setValue("table_header_state_v2", stale_18_state)
+            win.settings.setValue("table_hidden_cols_v2", "11,12,13,14,15,16")
+            win.settings.setValue("rg_cols_default_hidden_v1", False)
+            win._restore_ui_state()
+            for col in (18, 19, 20, 21):
+                self.assertTrue(win.table.isColumnHidden(col))
+
+            # Unhide Track Gain (18) and Track Peak (19) and verify interactive hit-testing & moving
+            win._toggle_table_column(18, True)
+            win._toggle_table_column(19, True)
+            win.resize(1600, 600)
+            win.show()
+            app.processEvents()
+            hdr = win.table.horizontalHeader()
+            pos_18 = hdr.sectionViewportPosition(18)
+            self.assertEqual(hdr.logicalIndexAt(pos_18 + 10), 18)
+            hdr.resizeSection(18, 132)
+            self.assertEqual(win.table.columnWidth(18), 132)
+            old_vis_18 = hdr.visualIndex(18)
+            hdr.moveSection(old_vis_18, 2)
+            self.assertEqual(hdr.visualIndex(18), 2)
+
+            win.model.set_tracks([t3, t2, t1])
+            app.processEvents()
+
+            # Check DisplayRole & ToolTipRole on t1
+            src_row_t1 = 2
+            self.assertEqual(
+                win.model.data(win.model.index(src_row_t1, 18), Qt.ItemDataRole.DisplayRole),
+                "-10.50 dB",
+            )
+            self.assertEqual(
+                win.model.data(win.model.index(src_row_t1, 19), Qt.ItemDataRole.DisplayRole),
+                "0.988525",
+            )
+            tip = win.model.data(win.model.index(src_row_t1, 18), Qt.ItemDataRole.ToolTipRole)
+            self.assertIn("Track Gain: -10.50 dB", tip)
+            self.assertIn("Album Peak: 1.000000", tip)
+
+            # 6. Numeric sorting on Track Gain (col 18): -10.50 < -3.25 < ""
+            win.proxy.sort(18, Qt.SortOrder.AscendingOrder)
+            app.processEvents()
+            ordered_gains = [
+                win.proxy.data(win.proxy.index(r, 18), Qt.ItemDataRole.DisplayRole)
+                for r in range(win.proxy.rowCount())
+            ]
+            self.assertEqual(ordered_gains, ["-10.50 dB", "-3.25 dB", ""])
+
+            # 7. Audit filters: Missing ReplayGain & Has ReplayGain
+            win.audit_combo.setCurrentText("Missing ReplayGain")
+            win.apply_filters()
+            app.processEvents()
+            self.assertEqual(win.proxy.rowCount(), 1)
+            self.assertEqual(
+                win.proxy.data(win.proxy.index(0, 1), Qt.ItemDataRole.DisplayRole),
+                "plain",
+            )
+
+            win.audit_combo.setCurrentText("Has ReplayGain")
+            win.apply_filters()
+            app.processEvents()
+            self.assertEqual(win.proxy.rowCount(), 2)
+            win.close()
+
+    def test_replaygain_scanner_dialog_atomic_write_remove_and_undo(self):
+        import math
+        import struct
+        import wave
+        from mutagen.id3 import RVA2
+        from mutagen.wave import WAVE
+        from riffle.app import ReplayGainDialog
+        from riffle.replaygain import (
+            detect_rg_engine,
+            group_tracks_for_scan,
+            parse_ffmpeg_ebur128,
+        )
+
+        def _write_tone_wav(path: Path, amp: int, freq: float = 440.0):
+            with wave.open(str(path), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(44100)
+                frames = bytearray()
+                for i in range(44100):
+                    s = int(amp * math.sin(2.0 * math.pi * freq * i / 44100.0))
+                    frames += struct.pack("<hh", s, s)
+                wf.writeframes(frames)
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            alb1_dir = root / "AlbumOne"
+            alb2_dir = root / "AlbumTwo"
+            alb1_dir.mkdir()
+            alb2_dir.mkdir()
+
+            f1 = alb1_dir / "loud.wav"
+            f2 = alb1_dir / "quiet.wav"
+            f3 = alb2_dir / "other.wav"
+            _write_tone_wav(f1, amp=24000, freq=440.0)
+            _write_tone_wav(f2, amp=6000, freq=660.0)
+            _write_tone_wav(f3, amp=12000, freq=520.0)
+
+            t1 = atomic_update_track_tags(
+                read_track_metadata(f1, root),
+                {"title": "Loud", "artist": "Band A", "album": "LP 1"},
+                root,
+            )
+            t2 = atomic_update_track_tags(
+                read_track_metadata(f2, root),
+                {"title": "Quiet", "artist": "Band A", "album": "LP 1"},
+                root,
+            )
+            t3 = atomic_update_track_tags(
+                read_track_metadata(f3, root),
+                {"title": "Other", "artist": "Band B", "album": "LP 2"},
+                root,
+            )
+
+            # 1. Verify all 4 grouping modes
+            self.assertEqual(len(group_tracks_for_scan([t1, t2, t3], "track")), 3)
+            self.assertEqual(len(group_tracks_for_scan([t1, t2, t3], "single_album")), 1)
+            self.assertEqual(len(group_tracks_for_scan([t1, t2, t3], "albums_by_tags")), 2)
+            self.assertEqual(len(group_tracks_for_scan([t1, t2, t3], "albums_by_folders")), 2)
+
+            # 2. Verify ffmpeg fallback parser
+            sample_stderr = (
+                "  Integrated loudness:\n"
+                "    I:         -14.2 LUFS\n"
+                "  Sample peak:\n"
+                "    Peak:       -6.0 dBFS\n"
+            )
+            lufs, peak = parse_ffmpeg_ebur128(sample_stderr)
+            self.assertAlmostEqual(lufs, -14.2, places=2)
+            self.assertAlmostEqual(peak, 10.0 ** (-6.0 / 20.0), places=4)
+
+            # 3. Real scan via ReplayGainDialog (requires rsgain or ffmpeg)
+            self.assertTrue(detect_rg_engine() in {"rsgain", "ffmpeg"})
+            settings = QSettings(str(root / "rg.ini"), QSettings.Format.IniFormat)
+            dlg = ReplayGainDialog(tracks=[t1, t2], settings=settings)
+            idx_single = dlg.mode_combo.findData("single_album")
+            dlg.mode_combo.setCurrentIndex(idx_single)
+            dlg.start_scan()
+            if dlg.scan_worker is not None:
+                dlg.scan_worker.wait(10000)
+            app.processEvents()
+
+            self.assertTrue(dlg.apply_btn.isEnabled())
+            self.assertEqual(len(dlg.results), 2)
+            self.assertEqual(dlg.results[0].status, "OK")
+            self.assertEqual(dlg.results[1].status, "OK")
+            # Both tracks share the same album gain & peak, while track gains differ
+            self.assertEqual(dlg.results[0].album_gain, dlg.results[1].album_gain)
+            self.assertEqual(dlg.results[0].album_peak, dlg.results[1].album_peak)
+            self.assertNotEqual(dlg.results[0].track_gain, dlg.results[1].track_gain)
+
+            dlg._on_apply_tags()
+            changes = dict(dlg.per_file_changes)
+            dlg.close()
+
+            # 4. Atomic write via MainWindow + verify columns + Ctrl+Z Undo & Ctrl+Y Redo
+            win = MainWindow()
+            win.library_root = str(root)
+            win.model.set_tracks([t1, t2])
+            win._start_metadata_write(
+                tracks=[t1, t2],
+                label="Saving ReplayGain Tags",
+                per_file_tag_changes=changes,
+            )
+            if win.meta_worker is not None:
+                win.meta_worker.wait(5000)
+            app.processEvents()
+
+            r1 = read_track_metadata(f1, root)
+            r2 = read_track_metadata(f2, root)
+            self.assertTrue(r1.rg_track_gain.endswith(" dB"))
+            self.assertTrue(r1.rg_album_gain.endswith(" dB"))
+            self.assertEqual(r1.rg_album_gain, r2.rg_album_gain)
+            self.assertEqual(
+                win.model.data(win.model.index(0, 18), Qt.ItemDataRole.DisplayRole),
+                r1.rg_track_gain,
+            )
+
+            # Undo restores empty ReplayGain tags
+            win.undo_last_action()
+            if win._undo_meta_worker is not None:
+                win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(read_track_metadata(f1, root).rg_track_gain, "")
+            self.assertEqual(read_track_metadata(f2, root).rg_album_peak, "")
+
+            # Redo reapplies them
+            win.redo_last_action()
+            if win._undo_meta_worker is not None:
+                win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(read_track_metadata(f1, root).rg_track_gain, r1.rg_track_gain)
+            self.assertEqual(read_track_metadata(f2, root).rg_album_peak, r2.rg_album_peak)
+
+            # 5. Atomic Remove also clears RVA2 frames
+            w_rva = WAVE(f1)
+            w_rva.tags.add(RVA2(desc="track", channel=1, gain=-4.0, peak=0.8))
+            w_rva.save()
+            atomic_update_track_tags(
+                read_track_metadata(f1, root),
+                {
+                    "rg_track_gain": "",
+                    "rg_track_peak": "",
+                    "rg_album_gain": "",
+                    "rg_album_peak": "",
+                },
+                root,
+            )
+            cleared = read_track_metadata(f1, root)
+            self.assertEqual(cleared.rg_track_gain, "")
+            self.assertEqual(cleared.rg_track_peak, "")
+            self.assertEqual(cleared.rg_album_gain, "")
+            self.assertEqual(cleared.rg_album_peak, "")
+
+            # 6. Verify ReplayGainDialog persists all options immediately & stays open on Remove
+            r2_now = read_track_metadata(f2, root)
+            dlg_rm = ReplayGainDialog(
+                tracks=[r2_now],
+                settings=settings,
+                library_root=root,
+                parent=win,
+            )
+            dlg_rm.tags_committed.connect(win._on_replaygain_tags_committed)
+            dlg_rm.mode_combo.setCurrentIndex(dlg_rm.mode_combo.findData("albums_by_folders"))
+            dlg_rm.lufs_spin.setValue(-16.0)
+            dlg_rm.true_peak_cb.setChecked(True)
+            dlg_rm.skip_existing_cb.setChecked(True)
+            dlg_rm.show()
+            app.processEvents()
+
+            # Removing tags runs in-place and keeps dialog open
+            dlg_rm.start_remove_tags([r2_now])
+            if dlg_rm.remove_worker is not None:
+                dlg_rm.remove_worker.wait(5000)
+            app.processEvents()
+            self.assertTrue(dlg_rm.isVisible())
+            self.assertEqual(read_track_metadata(f2, root).rg_track_gain, "")
+            self.assertFalse(dlg_rm.remove_btn.isEnabled())
+            self.assertTrue(dlg_rm.scan_btn.isEnabled())
+            self.assertEqual(dlg_rm.table.item(0, 2).text(), "Removed")
+            dlg_rm.close()
+
+            # Fresh dialog restores all saved parameters
+            dlg_reopen = ReplayGainDialog(tracks=[r2_now], settings=settings, parent=win)
+            self.assertEqual(dlg_reopen.mode_combo.currentData(), "albums_by_folders")
+            self.assertEqual(int(round(dlg_reopen.lufs_spin.value())), -16)
+            self.assertTrue(dlg_reopen.true_peak_cb.isChecked())
+            self.assertTrue(dlg_reopen.skip_existing_cb.isChecked())
+            dlg_reopen.close()
+
+            # 7. PreviewPlayerBar RG toggle scales volume & guards peak clipping
+            from riffle.player import PreviewPlayerBar, compute_rg_linear_scale
+            bar = PreviewPlayerBar(initial_volume=100, initial_rg_enabled=True)
+            bar.current_track = r1  # has negative track gain (dB)
+            self.assertLess(bar.effective_volume(), 1.0)
+            bar.rg_btn.setChecked(False)
+            self.assertAlmostEqual(bar.effective_volume(), 1.0, places=4)
+            # Peak clipping guard: +6 dB with peak 0.8 -> clamped to 1/0.8 = 1.25 (not ~2.0)
+            clip_trk = Track(
+                abs_path="/tmp/clip.flac",
+                rel_path="clip.flac",
+                title="Clip",
+                artist="A",
+                album_artist="",
+                album="B",
+                composer="",
+                genre="",
+                language="",
+                comment="",
+                year=None,
+                raw_date="",
+                track_num=None,
+                disc_num=None,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                bitrate=900,
+                sample_rate=44100,
+                bit_depth=16,
+                duration=10,
+                size=1000,
+                rg_track_gain="+6.00 dB",
+                rg_track_peak="0.800000",
+            )
+            scale, gain_db, pk = compute_rg_linear_scale(clip_trk)
+            self.assertAlmostEqual(scale, 1.25, places=4)
+            self.assertAlmostEqual(gain_db, 6.0, places=2)
+            self.assertAlmostEqual(pk, 0.8, places=4)
+            bar.close()
             win.close()
 
 

@@ -76,6 +76,10 @@ class Track:
     duration: int  # seconds
     size: int  # bytes
     has_cover: bool = False
+    rg_track_gain: str = ""
+    rg_track_peak: str = ""
+    rg_album_gain: str = ""
+    rg_album_peak: str = ""
 
 
 def _item_to_str(item: Any) -> str:
@@ -161,6 +165,7 @@ class _TagReader:
         self.lower: dict[str, Any] = {}
         self.txxx: dict[str, Any] = {}
         self.mp4_freeform: dict[str, Any] = {}
+        self.rva2: dict[str, Any] = {}
         self.comments: list[str] = []
         self.has_apic_or_pic = False
 
@@ -193,6 +198,10 @@ class _TagReader:
                 atom_desc = key_low.rsplit(":", 1)[-1].strip()
                 if atom_desc and atom_desc not in self.mp4_freeform:
                     self.mp4_freeform[atom_desc] = val
+            elif key_low.startswith("rva2:"):
+                rva_desc = key_low[5:].strip()
+                if rva_desc and rva_desc not in self.rva2:
+                    self.rva2[rva_desc] = val
             elif key_low.startswith("comm"):
                 # ID3 COMM frames have keys like 'COMM::eng' or 'COMM:desc:eng'
                 parts = key_str.split(":", 2)
@@ -277,6 +286,77 @@ class _TagReader:
         pics = getattr(self.audio, "pictures", None)
         return bool(pics)
 
+    def get_replaygain(self, ext: str = "") -> tuple[str, str, str, str]:
+        """Extract (track_gain, track_peak, album_gain, album_peak) across formats."""
+        t_gain = self.get_str(
+            lower_keys=("replaygain_track_gain",),
+            custom_keys=("replaygain_track_gain",),
+        )
+        t_peak = self.get_str(
+            lower_keys=("replaygain_track_peak",),
+            custom_keys=("replaygain_track_peak",),
+        )
+        a_gain = self.get_str(
+            lower_keys=("replaygain_album_gain",),
+            custom_keys=("replaygain_album_gain",),
+        )
+        a_peak = self.get_str(
+            lower_keys=("replaygain_album_peak",),
+            custom_keys=("replaygain_album_peak",),
+        )
+
+        # ID3 RVA2 fallback (e.g. RVA2:track / RVA2:album)
+        if self.rva2:
+            if not t_gain or not t_peak:
+                rva_t = self.rva2.get("track") or self.rva2.get("track gain")
+                if rva_t is not None:
+                    if not t_gain and getattr(rva_t, "gain", None) is not None:
+                        try:
+                            t_gain = f"{float(rva_t.gain):+.2f} dB"
+                        except (TypeError, ValueError):
+                            pass
+                    if not t_peak and getattr(rva_t, "peak", None) is not None:
+                        try:
+                            peak_val = float(rva_t.peak)
+                            if peak_val > 0:
+                                t_peak = f"{peak_val:.6f}"
+                        except (TypeError, ValueError):
+                            pass
+            if not a_gain or not a_peak:
+                rva_a = self.rva2.get("album") or self.rva2.get("album gain")
+                if rva_a is not None:
+                    if not a_gain and getattr(rva_a, "gain", None) is not None:
+                        try:
+                            a_gain = f"{float(rva_a.gain):+.2f} dB"
+                        except (TypeError, ValueError):
+                            pass
+                    if not a_peak and getattr(rva_a, "peak", None) is not None:
+                        try:
+                            peak_val = float(rva_a.peak)
+                            if peak_val > 0:
+                                a_peak = f"{peak_val:.6f}"
+                        except (TypeError, ValueError):
+                            pass
+
+        # Opus RFC 7845 fallback: R128_TRACK_GAIN / R128_ALBUM_GAIN (Q7.8 integer)
+        if ext in {".opus", ".oga"}:
+            if not t_gain:
+                raw_r128_t = self.get_str(lower_keys=("r128_track_gain",))
+                if raw_r128_t:
+                    try:
+                        t_gain = f"{int(raw_r128_t) / 256.0:+.2f} dB"
+                    except ValueError:
+                        pass
+            if not a_gain:
+                raw_r128_a = self.get_str(lower_keys=("r128_album_gain",))
+                if raw_r128_a:
+                    try:
+                        a_gain = f"{int(raw_r128_a) / 256.0:+.2f} dB"
+                    except ValueError:
+                        pass
+
+        return t_gain, t_peak, a_gain, a_peak
+
 
 def _detect_format_and_quality(
     ext: str,
@@ -338,6 +418,10 @@ def read_track_metadata(filepath: Path, library_root: Path) -> Track:
     raw_date = ""
     track_num: Optional[int] = None
     disc_num: Optional[int] = None
+    rg_track_gain = ""
+    rg_track_peak = ""
+    rg_album_gain = ""
+    rg_album_peak = ""
     duration = 0
     bitrate = 0
     sample_rate = 0
@@ -457,6 +541,9 @@ def read_track_metadata(filepath: Path, library_root: Path) -> Track:
                 custom_keys=("discnumber", "disc"),
             )
             has_cover = reader.has_cover()
+            rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak = (
+                reader.get_replaygain(ext)
+            )
     except Exception:
         # Unreadable or untagged file: keep filename fallback without interrupting scan
         pass
@@ -492,6 +579,10 @@ def read_track_metadata(filepath: Path, library_root: Path) -> Track:
         duration=duration,
         size=size,
         has_cover=has_cover,
+        rg_track_gain=rg_track_gain,
+        rg_track_peak=rg_track_peak,
+        rg_album_gain=rg_album_gain,
+        rg_album_peak=rg_album_peak,
     )
 
 

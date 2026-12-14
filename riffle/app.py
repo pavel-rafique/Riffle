@@ -72,6 +72,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QCompleter,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -123,6 +124,13 @@ from riffle.organizer import (
     is_absolute_pattern,
 )
 from riffle.player import ElidedLabel, PreviewPlayerBar
+from riffle.replaygain import (
+    RG_DEFAULT_TARGET_LUFS,
+    ReplayGainResult,
+    ReplayGainScanWorker,
+    detect_rg_engine,
+    track_has_replaygain,
+)
 from riffle.playlist import (
     analyze_playlist_sync,
     analyze_playlist_update,
@@ -671,9 +679,13 @@ class TrackTableModel(QAbstractTableModel):
         "Disc #",
         "Cover",
         "Absolute Path",
+        "Track Gain",
+        "Track Peak",
+        "Album Gain",
+        "Album Peak",
     ]
-    DEFAULT_HIDDEN_COLS = {11, 12, 13, 14, 15, 16}
-    RIGHT_ALIGNED_COLS = {0, 6, 7, 8, 9, 10, 12, 15}
+    DEFAULT_HIDDEN_COLS = {11, 12, 13, 14, 15, 16, 18, 19, 20, 21}
+    RIGHT_ALIGNED_COLS = {0, 6, 7, 8, 9, 10, 12, 15, 18, 19, 20, 21}
     CENTER_ALIGNED_COLS = {16}
     COLUMN_TO_TAG_FIELD = {
         0: "track_num",
@@ -1010,6 +1022,14 @@ class TrackTableModel(QAbstractTableModel):
                 return "✓" if track.has_cover else "—"
             if col == 17:
                 return track.abs_path
+            if col == 18:
+                return track.rg_track_gain
+            if col == 19:
+                return track.rg_track_peak
+            if col == 20:
+                return track.rg_album_gain
+            if col == 21:
+                return track.rg_album_peak
 
         is_del = track.abs_path in self._trashed_paths
         tag_field = self.COLUMN_TO_TAG_FIELD.get(col)
@@ -1055,6 +1075,19 @@ class TrackTableModel(QAbstractTableModel):
                     now_disp = f'"{val}"' if val else "(empty)"
                     return f"Edited this session\nWas: {was_disp}\nNow: {now_disp}"
                 text = (prefix + val + edit_hint).strip()
+                return text if text else None
+            if col in (18, 19, 20, 21):
+                rg_parts = []
+                if track.rg_track_gain:
+                    rg_parts.append(f"Track Gain: {track.rg_track_gain}")
+                if track.rg_track_peak:
+                    rg_parts.append(f"Track Peak: {track.rg_track_peak}")
+                if track.rg_album_gain:
+                    rg_parts.append(f"Album Gain: {track.rg_album_gain}")
+                if track.rg_album_peak:
+                    rg_parts.append(f"Album Peak: {track.rg_album_peak}")
+                body = " · ".join(rg_parts)
+                text = (prefix + body).strip()
                 return text if text else None
             if is_del:
                 return prefix.strip()
@@ -1180,6 +1213,20 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
                 return False
             elif c.audit == "Has Cover Art" and not track.has_cover:
                 return False
+            elif c.audit == "Missing ReplayGain" and (
+                bool(track.rg_track_gain)
+                or bool(track.rg_track_peak)
+                or bool(track.rg_album_gain)
+                or bool(track.rg_album_peak)
+            ):
+                return False
+            elif c.audit == "Has ReplayGain" and not (
+                bool(track.rg_track_gain)
+                or bool(track.rg_track_peak)
+                or bool(track.rg_album_gain)
+                or bool(track.rg_album_peak)
+            ):
+                return False
             elif c.audit == "Missing Any Core Tag" and (
                 track.year is not None
                 and bool(track.language.strip())
@@ -1227,6 +1274,18 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
         return True
 
     @staticmethod
+    def _parse_rg_number(text: str) -> tuple[int, float]:
+        if not text:
+            return (1, 0.0)
+        m = re.match(r"^\s*([+-]?\d+(?:\.\d+)?)", text)
+        if not m:
+            return (1, 0.0)
+        try:
+            return (0, float(m.group(1)))
+        except ValueError:
+            return (1, 0.0)
+
+    @staticmethod
     def _sort_tuple(track: Track, col: int) -> tuple:
         disc = track.disc_num if track.disc_num is not None else 999999
         trk = track.track_num if track.track_num is not None else 999999
@@ -1271,6 +1330,16 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
             return (disc, trk, alb, art, ttl, rel)
         if col == 16:
             return (0 if track.has_cover else 1, art, alb, disc, trk, rel)
+        if col == 17:
+            return (track.abs_path.lower(),)
+        if col == 18:
+            return (*TrackFilterProxyModel._parse_rg_number(track.rg_track_gain), art, alb, disc, trk, rel)
+        if col == 19:
+            return (*TrackFilterProxyModel._parse_rg_number(track.rg_track_peak), art, alb, disc, trk, rel)
+        if col == 20:
+            return (*TrackFilterProxyModel._parse_rg_number(track.rg_album_gain), art, alb, disc, trk, rel)
+        if col == 21:
+            return (*TrackFilterProxyModel._parse_rg_number(track.rg_album_peak), art, alb, disc, trk, rel)
         return (track.abs_path.lower(),)
 
     def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
@@ -2848,19 +2917,492 @@ class AllTagsDialog(QDialog):
         return True
 
 
+class ReplayGainDialog(QDialog):
+    """Unified foobar2000-accurate ReplayGain scanner, previewer, and tag updater."""
+
+    MODE_OPTIONS = [
+        ("Albums (by tags)", "albums_by_tags"),
+        ("Albums (by folders)", "albums_by_folders"),
+        ("Single album", "single_album"),
+        ("Track gain only", "track"),
+    ]
+
+    tags_committed = pyqtSignal(list, str, dict, dict)  # (updated_pairs, label, before_tags, after_tags)
+
+    def __init__(
+        self,
+        tracks: list[Track],
+        settings: QSettings,
+        library_root: Optional[Path] = None,
+        release_player_cb=None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.tracks = list(tracks)
+        self.settings = settings
+        self.library_root = library_root
+        self._release_player_cb = release_player_cb
+        self.engine = detect_rg_engine()
+        self.scan_worker: Optional[ReplayGainScanWorker] = None
+        self.remove_worker: Optional[MetadataWriteWorker] = None
+        self._pending_remove_before: dict[str, dict[str, str]] = {}
+        self._pending_remove_after: dict[str, dict[str, str]] = {}
+        self.results: list[ReplayGainResult] = []
+        self.requested_action: Optional[str] = None  # "update" | None
+        self.per_file_changes: dict[str, dict[str, str]] = {}
+
+        self.setWindowTitle(f"ReplayGain Scanner ({len(self.tracks)} song(s))")
+        saved_w = int(self.settings.value("rg_dialog_width", 840))
+        saved_h = int(self.settings.value("rg_dialog_height", 520))
+        self.resize(max(680, saved_w), max(380, saved_h))
+        self.setMinimumSize(680, 380)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+
+        # --- Top controls bar ---
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(8)
+        ctrl_row.addWidget(QLabel("Mode:"))
+        self.mode_combo = QComboBox()
+        for label, key in self.MODE_OPTIONS:
+            self.mode_combo.addItem(label, key)
+        saved_mode = self.settings.value("rg_scan_mode", "albums_by_tags", type=str)
+        for i in range(self.mode_combo.count()):
+            if self.mode_combo.itemData(i) == saved_mode:
+                self.mode_combo.setCurrentIndex(i)
+                break
+        ctrl_row.addWidget(self.mode_combo)
+
+        ctrl_row.addWidget(QLabel("Target:"))
+        self.lufs_spin = QDoubleSpinBox()
+        self.lufs_spin.setRange(-26.0, -10.0)
+        self.lufs_spin.setSingleStep(1.0)
+        self.lufs_spin.setDecimals(0)
+        self.lufs_spin.setSuffix(" LUFS")
+        self.lufs_spin.setToolTip(
+            "Target loudness (-18 LUFS is the ReplayGain 2.0 / foobar2000 standard = 89 dB SPL)"
+        )
+        saved_lufs = round(float(self.settings.value("rg_target_lufs", RG_DEFAULT_TARGET_LUFS)))
+        self.lufs_spin.setValue(float(saved_lufs))
+        ctrl_row.addWidget(self.lufs_spin)
+
+        self.true_peak_cb = QCheckBox("True Peak")
+        self.true_peak_cb.setToolTip(
+            "4x oversampled True Peak (slower; catches inter-sample peaks). Unchecked = Sample Peak (foobar2000 default)."
+        )
+        self.true_peak_cb.setChecked(self.settings.value("rg_true_peak", False, type=bool))
+        ctrl_row.addWidget(self.true_peak_cb)
+
+        self.skip_existing_cb = QCheckBox("Skip already tagged")
+        self.skip_existing_cb.setToolTip("Skip tracks/albums that already have ReplayGain tags")
+        self.skip_existing_cb.setChecked(
+            self.settings.value("rg_skip_existing", False, type=bool)
+        )
+        ctrl_row.addWidget(self.skip_existing_cb)
+
+        # Persist all parameters immediately whenever changed
+        self.mode_combo.currentIndexChanged.connect(lambda _i: self._save_options())
+        self.lufs_spin.valueChanged.connect(lambda _v: self._save_options())
+        self.true_peak_cb.toggled.connect(lambda _c: self._save_options())
+        self.skip_existing_cb.toggled.connect(lambda _c: self._save_options())
+
+        ctrl_row.addStretch(1)
+
+        self.scan_btn = QPushButton("Scan")
+        self.scan_btn.setAutoDefault(False)
+        self.scan_btn.setIcon(
+            ui_icon("system-search", QStyle.StandardPixmap.SP_BrowserReload)
+        )
+        self.scan_btn.clicked.connect(self._on_scan_or_cancel)
+        ctrl_row.addWidget(self.scan_btn)
+        layout.addLayout(ctrl_row)
+
+        # --- Inline progress + status ---
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(8)
+        engine_disp = (
+            "rsgain (libebur128)"
+            if self.engine == "rsgain"
+            else ("ffmpeg (ebur128)" if self.engine == "ffmpeg" else "No scanner found")
+        )
+        self.status_lbl = QLabel(
+            f"Ready — {len(self.tracks)} song(s) selected · Engine: {engine_disp}"
+        )
+        prog_row.addWidget(self.status_lbl, 1)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, max(1, len(self.tracks)))
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedWidth(180)
+        self.progress_bar.setVisible(False)
+        prog_row.addWidget(self.progress_bar)
+        layout.addLayout(prog_row)
+
+        # --- Results table ---
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(
+            ["Title", "Album / Group", "Status", "Track Gain", "Track Peak", "Album Gain", "Album Peak"]
+        )
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        for c in (3, 4, 5, 6):
+            hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setColumnWidth(1, 180)
+        layout.addWidget(self.table, 1)
+
+        # Pre-populate existing tags so user can see current state right away
+        self._populate_initial_rows()
+
+        # --- Bottom buttons ---
+        btn_row = QHBoxLayout()
+        has_any_rg = any(track_has_replaygain(t) for t in self.tracks)
+        self.remove_btn = QPushButton("Remove Existing Tags")
+        self.remove_btn.setAutoDefault(False)
+        self.remove_btn.setEnabled(has_any_rg)
+        self.remove_btn.setToolTip(
+            "Remove all ReplayGain & Peak tags from the selected song(s) (Undoable with Ctrl+Z)"
+        )
+        self.remove_btn.clicked.connect(self._on_remove_tags)
+        btn_row.addWidget(self.remove_btn)
+        btn_row.addStretch(1)
+
+        self.apply_btn = QPushButton("Update File Tags")
+        self.apply_btn.setAutoDefault(False)
+        self.apply_btn.setIcon(
+            ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton)
+        )
+        self.apply_btn.setEnabled(False)
+        self.apply_btn.clicked.connect(self._on_apply_tags)
+        btn_row.addWidget(self.apply_btn)
+
+        self.close_btn = QPushButton("Close")
+        self.close_btn.setAutoDefault(False)
+        self.close_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.close_btn)
+        layout.addLayout(btn_row)
+
+        if not self.engine:
+            self.scan_btn.setEnabled(False)
+            self.status_lbl.setText(
+                "No ReplayGain scanner found. Please install 'rsgain' or 'ffmpeg'."
+            )
+
+    def _populate_initial_rows(self):
+        self.table.setRowCount(len(self.tracks))
+        for r, trk in enumerate(self.tracks):
+            title = trk.title or Path(trk.abs_path).name
+            group = trk.album or Path(trk.abs_path).parent.name
+            status = "Tagged" if track_has_replaygain(trk) else "Not scanned"
+            vals = [
+                title,
+                group,
+                status,
+                trk.rg_track_gain,
+                trk.rg_track_peak,
+                trk.rg_album_gain,
+                trk.rg_album_peak,
+            ]
+            for c, txt in enumerate(vals):
+                item = QTableWidgetItem(txt)
+                if c >= 3:
+                    item.setTextAlignment(
+                        int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    )
+                self.table.setItem(r, c, item)
+
+    def _save_options(self):
+        self.settings.setValue("rg_scan_mode", self.mode_combo.currentData())
+        self.settings.setValue("rg_target_lufs", int(round(self.lufs_spin.value())))
+        self.settings.setValue("rg_true_peak", self.true_peak_cb.isChecked())
+        self.settings.setValue("rg_skip_existing", self.skip_existing_cb.isChecked())
+        self.settings.setValue("rg_dialog_width", self.width())
+        self.settings.setValue("rg_dialog_height", self.height())
+        self.settings.sync()
+
+    def _set_controls_enabled(self, enabled: bool):
+        self.mode_combo.setEnabled(enabled)
+        self.lufs_spin.setEnabled(enabled)
+        self.true_peak_cb.setEnabled(enabled)
+        self.skip_existing_cb.setEnabled(enabled)
+        self.remove_btn.setEnabled(
+            enabled and any(track_has_replaygain(t) for t in self.tracks)
+        )
+
+    def _on_scan_or_cancel(self):
+        if self.scan_worker and self.scan_worker.isRunning():
+            self.scan_btn.setEnabled(False)
+            self.status_lbl.setText("Cancelling scan...")
+            self.scan_worker.cancel()
+            return
+        self.start_scan()
+
+    def start_scan(self):
+        if not self.engine or not self.tracks:
+            return
+        self._save_options()
+        self.results = []
+        self.table.setRowCount(0)
+        self.apply_btn.setEnabled(False)
+        self._set_controls_enabled(False)
+        self.scan_btn.setText("Cancel Scan")
+        self.progress_bar.setRange(0, len(self.tracks))
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+        self.status_lbl.setText("Starting ReplayGain scan...")
+
+        self.scan_worker = ReplayGainScanWorker(
+            tracks=self.tracks,
+            mode=str(self.mode_combo.currentData() or "albums_by_tags"),
+            target_lufs=self.lufs_spin.value(),
+            true_peak=self.true_peak_cb.isChecked(),
+            skip_existing=self.skip_existing_cb.isChecked(),
+            engine=self.engine,
+        )
+        self.scan_worker.progress.connect(self._on_scan_progress)
+        self.scan_worker.group_scanned.connect(self._on_group_scanned)
+        self.scan_worker.finished_scan.connect(self._on_scan_finished)
+        self.scan_worker.error.connect(self._on_scan_error)
+        self.scan_worker.start()
+
+    def _on_scan_progress(self, done: int, total: int, label: str):
+        self.progress_bar.setRange(0, max(1, total))
+        self.progress_bar.setValue(done)
+        self.status_lbl.setText(f"{done}/{total} — {label}")
+
+    def _on_group_scanned(self, batch: list[ReplayGainResult]):
+        for res in batch:
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            vals = [
+                res.title,
+                res.group_label,
+                res.status,
+                res.track_gain,
+                res.track_peak,
+                res.album_gain,
+                res.album_peak,
+            ]
+            for c, txt in enumerate(vals):
+                item = QTableWidgetItem(txt)
+                if c >= 3:
+                    item.setTextAlignment(
+                        int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    )
+                if res.status.startswith("Error"):
+                    item.setForeground(QBrush(QColor(210, 60, 60)))
+                self.table.setItem(r, c, item)
+
+    def _cleanup_worker(self):
+        if self.scan_worker is not None:
+            self.scan_worker.wait(3000)
+            self.scan_worker.deleteLater()
+            self.scan_worker = None
+
+    def _on_scan_finished(self, results: list[ReplayGainResult]):
+        was_cancelled = bool(self.scan_worker and self.scan_worker.was_cancelled)
+        self._cleanup_worker()
+        self.results = list(results)
+        self.progress_bar.setVisible(False)
+        self._set_controls_enabled(True)
+        self.scan_btn.setText("Scan")
+        self.scan_btn.setEnabled(True)
+
+        ok_count = sum(1 for r in self.results if r.status == "OK")
+        skip_count = sum(1 for r in self.results if r.status.startswith("Skipped"))
+        err_count = sum(1 for r in self.results if r.status.startswith("Error"))
+        prefix = "Scan cancelled — " if was_cancelled else "Scanned "
+        parts = [f"{prefix}{ok_count} ready to update"]
+        if skip_count:
+            parts.append(f"{skip_count} skipped")
+        if err_count:
+            parts.append(f"{err_count} failed")
+        parts.append(f"Target: {int(round(self.lufs_spin.value()))} LUFS")
+        parts.append("True Peak" if self.true_peak_cb.isChecked() else "Sample Peak")
+        self.status_lbl.setText(" · ".join(parts))
+        self.apply_btn.setEnabled(ok_count > 0)
+
+    def _on_scan_error(self, msg: str):
+        self._cleanup_worker()
+        self.progress_bar.setVisible(False)
+        self._set_controls_enabled(True)
+        self.scan_btn.setText("Scan")
+        self.scan_btn.setEnabled(True)
+        self.status_lbl.setText(f"Scan error: {msg}")
+        QMessageBox.warning(self, "ReplayGain Scan Error", msg)
+
+    def _on_apply_tags(self):
+        changes: dict[str, dict[str, str]] = {}
+        for res in self.results:
+            if res.status != "OK":
+                continue
+            if Path(res.abs_path).suffix.lower() in {".aac", ".dff"}:
+                continue
+            file_map: dict[str, str] = {
+                "rg_track_gain": res.track_gain,
+                "rg_track_peak": res.track_peak,
+            }
+            if res.is_album_mode:
+                file_map["rg_album_gain"] = res.album_gain
+                file_map["rg_album_peak"] = res.album_peak
+            changes[res.abs_path] = file_map
+        if not changes:
+            return
+        self._save_options()
+        self.per_file_changes = changes
+        self.requested_action = "update"
+        self.accept()
+
+    def _on_remove_tags(self):
+        if self.remove_worker and self.remove_worker.isRunning():
+            return
+        tagged = [
+            t
+            for t in self.tracks
+            if track_has_replaygain(t)
+            and Path(t.abs_path).suffix.lower() not in {".aac", ".dff"}
+        ]
+        if not tagged:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Remove ReplayGain Tags",
+            f"Remove all ReplayGain & Peak tags from {len(tagged)} song(s)?\n\n"
+            "You can undo this with Ctrl+Z.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self.start_remove_tags(tagged)
+
+    def start_remove_tags(self, tagged: list[Track]):
+        """Remove ReplayGain tags in-place while keeping this window open for further actions."""
+        if not tagged or (self.remove_worker and self.remove_worker.isRunning()):
+            return
+        self._save_options()
+        if self._release_player_cb is not None:
+            self._release_player_cb(tagged)
+
+        clear_fields = {
+            "rg_track_gain": "",
+            "rg_track_peak": "",
+            "rg_album_gain": "",
+            "rg_album_peak": "",
+        }
+        self._pending_remove_before = {
+            t.abs_path: {k: str(getattr(t, k, "") or "") for k in clear_fields}
+            for t in tagged
+        }
+        self._pending_remove_after = {t.abs_path: dict(clear_fields) for t in tagged}
+
+        self._set_controls_enabled(False)
+        self.scan_btn.setEnabled(False)
+        self.apply_btn.setEnabled(False)
+        self.progress_bar.setRange(0, len(tagged))
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+        self.status_lbl.setText(f"Removing ReplayGain tags from {len(tagged)} song(s)...")
+
+        self.remove_worker = MetadataWriteWorker(
+            tracks=tagged,
+            library_root=self.library_root,
+            per_file_tag_changes=self._pending_remove_after,
+        )
+        self.remove_worker.progress.connect(
+            lambda cur, tot, fn: (
+                self.progress_bar.setRange(0, max(1, tot)),
+                self.progress_bar.setValue(cur),
+                self.status_lbl.setText(f"Removing ({cur}/{tot}): {fn}"),
+            )
+        )
+        self.remove_worker.finished_write.connect(self._on_remove_finished)
+        self.remove_worker.start()
+
+    def _cleanup_remove_worker(self):
+        if self.remove_worker is not None:
+            self.remove_worker.wait(3000)
+            self.remove_worker.deleteLater()
+            self.remove_worker = None
+
+    def _on_remove_finished(self, updated_pairs: list, errors: list):
+        self._cleanup_remove_worker()
+        self.progress_bar.setVisible(False)
+        if updated_pairs:
+            by_old = {old_p: new_trk for old_p, new_trk in updated_pairs}
+            self.tracks = [by_old.get(t.abs_path, t) for t in self.tracks]
+            succeeded = set(by_old.keys())
+            before_ok = {
+                k: v for k, v in self._pending_remove_before.items() if k in succeeded
+            }
+            after_ok = {
+                k: v for k, v in self._pending_remove_after.items() if k in succeeded
+            }
+            self.tags_committed.emit(
+                updated_pairs, "Removing ReplayGain Tags", before_ok, after_ok
+            )
+            self.results = []
+            self._populate_initial_rows()
+            for r, trk in enumerate(self.tracks):
+                if trk.abs_path in succeeded:
+                    item = self.table.item(r, 2)
+                    if item is not None:
+                        item.setText("Removed")
+
+        self._pending_remove_before = {}
+        self._pending_remove_after = {}
+        self._set_controls_enabled(True)
+        self.scan_btn.setEnabled(bool(self.engine))
+        self.apply_btn.setEnabled(False)
+
+        if errors:
+            self.status_lbl.setText(
+                f"Removed from {len(updated_pairs)} song(s) · {len(errors)} failed"
+            )
+            QMessageBox.warning(
+                self,
+                "ReplayGain Remove Warnings",
+                f"Removed: {len(updated_pairs)}  |  Failed: {len(errors)}\n\n"
+                + "\n".join(errors[:10]),
+            )
+        else:
+            self.status_lbl.setText(
+                f"Removed ReplayGain tags from {len(updated_pairs)} song(s). Ready to scan again."
+            )
+
+    def closeEvent(self, event: QCloseEvent):
+        self._save_options()
+        if self.scan_worker and self.scan_worker.isRunning():
+            self.scan_worker.cancel()
+            self.scan_worker.wait(3000)
+        self._cleanup_worker()
+        if self.remove_worker and self.remove_worker.isRunning():
+            self.remove_worker.cancel()
+            self.remove_worker.wait(3000)
+        self._cleanup_remove_worker()
+        super().closeEvent(event)
+
+
 class ShortcutCheatsheetDialog(QDialog):
     """Searchable keyboard shortcuts & mouse-gesture cheatsheet for Riffle."""
 
     SHORTCUTS: list[tuple[str, str, str]] = [
         ("Tagging & Editing", "F2 / Double-Click", "Edit selected tag cell inline"),
         ("Tagging & Editing", "Ctrl+E", "View / Edit All Tags (extended tag inspector)"),
+        ("Tagging & Editing", "Ctrl+Shift+R", "ReplayGain Scanner (scan, review & update Gain/Peak tags)"),
         ("Tagging & Editing", "Ctrl+V", "Paste text into focused tag cell, or paste Cover Artwork"),
         ("Tagging & Editing", "Ctrl+C", "Copy selected cell value"),
         ("Tagging & Editing", "Ctrl+Shift+C", "Copy Artist - Album"),
-        ("Tagging & Editing", "Ctrl+Z", "Undo last action (tags, artwork, Tag → File, Crate, list)"),
+        ("Tagging & Editing", "Ctrl+Z", "Undo last action (tags, artwork, ReplayGain, Tag → File, Crate)"),
         ("Tagging & Editing", "Ctrl+Y / Ctrl+Shift+Z", "Redo last undone action"),
         ("Organizing & Files", "Ctrl+R", "Tag → File (Preview & Pattern editor)"),
-        ("Organizing & Files", "Ctrl+Shift+R", "Quick Tag → File (runs saved pattern; pauses on warnings)"),
+        ("Organizing & Files", "Ctrl+Shift+T", "Quick Tag → File (runs saved pattern; pauses on warnings)"),
         ("Organizing & Files", "Delete", "Remove selected song(s) from main list (keeps files on disk)"),
         ("Organizing & Files", "Ctrl+Delete", "Move selected song(s) to System Trash"),
         ("Selection & Crate", "Drag unselected row", "Sweep-select multiple songs in the main list"),
@@ -3650,6 +4192,9 @@ class PlaylistDialog(QDialog):
 class PlaylistPathEditorDialog(QDialog):
     """Standalone editor to rewrite base path prefixes, slashes, and EOL in .m3u/.m3u8 files."""
 
+    EMPTY_OLD_PREFIX_LABEL = "Leave EMPTY to prepend New Prefix"
+    EMPTY_NEW_PREFIX_LABEL = "Leave EMPTY to strip to relative path"
+
     file_overwritten = pyqtSignal(object, bytes, bytes)  # (Path, before_bytes, after_bytes)
 
     def __init__(self, settings: QSettings, parent=None):
@@ -3686,33 +4231,78 @@ class PlaylistPathEditorDialog(QDialog):
         rg_layout = QGridLayout(rules_group)
 
         rg_layout.addWidget(QLabel("Old Prefix to Replace:"), 0, 0)
-        self.old_prefix_edit = QLineEdit()
+        old_prefix_row = QHBoxLayout()
+        old_prefix_row.setContentsMargins(0, 0, 0, 0)
+        old_prefix_row.setSpacing(4)
+        self.old_prefix_combo = QComboBox()
+        self.old_prefix_combo.setEditable(True)
+        self.old_prefix_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.old_prefix_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.old_prefix_edit = self.old_prefix_combo.lineEdit()
         self.old_prefix_edit.setClearButtonEnabled(True)
         self.old_prefix_edit.setPlaceholderText(
             "Auto-detected common prefix (leave empty to prepend New Prefix)"
         )
-        self.old_prefix_edit.textChanged.connect(self._refresh_preview)
-        rg_layout.addWidget(self.old_prefix_edit, 0, 1, 1, 2)
+        self.old_prefix_combo.activated.connect(self._on_old_prefix_activated)
+        self.old_prefix_combo.currentTextChanged.connect(self._refresh_preview)
+
+        self.save_old_prefix_btn = QPushButton("Save")
+        self.save_old_prefix_btn.setAutoDefault(False)
+        self.save_old_prefix_btn.setToolTip("Save this prefix to the dropdown list")
+        self.save_old_prefix_btn.clicked.connect(self._save_old_prefix)
+        self.del_old_prefix_btn = QPushButton("Remove")
+        self.del_old_prefix_btn.setAutoDefault(False)
+        self.del_old_prefix_btn.setToolTip("Remove this prefix from the saved dropdown list")
+        self.del_old_prefix_btn.clicked.connect(self._remove_old_prefix)
+
+        old_prefix_row.addWidget(self.old_prefix_combo, 1)
+        old_prefix_row.addWidget(self.save_old_prefix_btn)
+        old_prefix_row.addWidget(self.del_old_prefix_btn)
+        rg_layout.addLayout(old_prefix_row, 0, 1, 1, 2)
 
         rg_layout.addWidget(QLabel("New Prefix:"), 1, 0)
+        new_prefix_row = QHBoxLayout()
+        new_prefix_row.setContentsMargins(0, 0, 0, 0)
+        new_prefix_row.setSpacing(4)
         self.new_prefix_combo = QComboBox()
         self.new_prefix_combo.setEditable(True)
+        self.new_prefix_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.new_prefix_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.new_prefix_combo.lineEdit().setClearButtonEnabled(True)
         self.new_prefix_combo.lineEdit().setPlaceholderText(
             "Leave EMPTY to strip to relative — or e.g. /storage/9C33-6BBD/Music"
         )
-        recent_prefixes = self.settings.value("recent_prefixes", [], type=list)
-        self.new_prefix_combo.addItem("")
-        for p in recent_prefixes:
-            if p:
-                self.new_prefix_combo.addItem(str(p))
+        self.new_prefix_combo.activated.connect(self._on_new_prefix_activated)
         self.new_prefix_combo.currentTextChanged.connect(self._refresh_preview)
-        rg_layout.addWidget(self.new_prefix_combo, 1, 1)
+
+        self.save_new_prefix_btn = QPushButton("Save")
+        self.save_new_prefix_btn.setAutoDefault(False)
+        self.save_new_prefix_btn.setToolTip("Save this prefix to the dropdown list")
+        self.save_new_prefix_btn.clicked.connect(self._save_new_prefix)
+        self.del_new_prefix_btn = QPushButton("Remove")
+        self.del_new_prefix_btn.setAutoDefault(False)
+        self.del_new_prefix_btn.setToolTip("Remove this prefix from the saved dropdown list")
+        self.del_new_prefix_btn.clicked.connect(self._remove_new_prefix)
+
+        new_prefix_row.addWidget(self.new_prefix_combo, 1)
+        new_prefix_row.addWidget(self.save_new_prefix_btn)
+        new_prefix_row.addWidget(self.del_new_prefix_btn)
+        rg_layout.addLayout(new_prefix_row, 1, 1)
 
         pick_dir_btn = QPushButton("Browse Folder...")
         pick_dir_btn.setAutoDefault(False)
         pick_dir_btn.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
         pick_dir_btn.clicked.connect(self._pick_new_prefix_folder)
         rg_layout.addWidget(pick_dir_btn, 1, 2)
+
+        self._reload_prefix_combos(
+            keep_old=self.settings.value("pl_edit_last_old_prefix", "", type=str),
+            keep_new=self.settings.value("pl_edit_last_new_prefix", "", type=str),
+        )
 
         rg_layout.addWidget(QLabel("Path Separator:"), 2, 0)
         sep_box = QWidget()
@@ -3795,25 +4385,113 @@ class PlaylistPathEditorDialog(QDialog):
             return "\\"
         return "auto"
 
+    def _load_saved_prefixes(self) -> list[str]:
+        raw = self.settings.value("recent_prefixes", None)
+        items: list[str] = []
+        if isinstance(raw, list):
+            items = [str(x).strip() for x in raw if str(x).strip()]
+        elif isinstance(raw, str) and raw.strip():
+            items = [raw.strip()]
+        seen: set[str] = set()
+        uniq: list[str] = []
+        for p in items:
+            if p not in seen:
+                seen.add(p)
+                uniq.append(p)
+        return uniq
+
+    def _current_old_prefix(self) -> str:
+        txt = self.old_prefix_combo.currentText()
+        if txt.strip() == self.EMPTY_OLD_PREFIX_LABEL:
+            return ""
+        return txt
+
+    def _current_new_prefix(self) -> str:
+        txt = self.new_prefix_combo.currentText()
+        if txt.strip() == self.EMPTY_NEW_PREFIX_LABEL:
+            return ""
+        return txt
+
+    def _on_old_prefix_activated(self, idx: int):
+        if idx == 0:
+            self.old_prefix_combo.setCurrentText("")
+
+    def _on_new_prefix_activated(self, idx: int):
+        if idx == 0:
+            self.new_prefix_combo.setCurrentText("")
+
+    def _reload_prefix_combos(
+        self,
+        keep_old: Optional[str] = None,
+        keep_new: Optional[str] = None,
+    ):
+        cur_old = keep_old if keep_old is not None else self._current_old_prefix()
+        cur_new = keep_new if keep_new is not None else self._current_new_prefix()
+        recent = self._load_saved_prefixes()
+
+        self.old_prefix_combo.blockSignals(True)
+        self.old_prefix_combo.clear()
+        self.old_prefix_combo.addItem(self.EMPTY_OLD_PREFIX_LABEL, "")
+        for p in recent:
+            self.old_prefix_combo.addItem(p, p)
+        self.old_prefix_combo.setCurrentText(cur_old)
+        self.old_prefix_combo.blockSignals(False)
+
+        self.new_prefix_combo.blockSignals(True)
+        self.new_prefix_combo.clear()
+        self.new_prefix_combo.addItem(self.EMPTY_NEW_PREFIX_LABEL, "")
+        for p in recent:
+            self.new_prefix_combo.addItem(p, p)
+        self.new_prefix_combo.setCurrentText(cur_new)
+        self.new_prefix_combo.blockSignals(False)
+
+    def _save_old_prefix(self):
+        prefix = self._current_old_prefix().strip()
+        if not prefix:
+            return
+        self._remember_prefix(prefix)
+
+    def _remove_old_prefix(self):
+        prefix = self._current_old_prefix().strip()
+        if not prefix:
+            return
+        recent = self._load_saved_prefixes()
+        if prefix in recent:
+            recent.remove(prefix)
+            self.settings.setValue("recent_prefixes", recent)
+            self.settings.sync()
+            self._reload_prefix_combos(keep_old="")
+            self._refresh_preview()
+
+    def _save_new_prefix(self):
+        prefix = self._current_new_prefix().strip()
+        if not prefix:
+            return
+        self._remember_prefix(prefix)
+
+    def _remove_new_prefix(self):
+        prefix = self._current_new_prefix().strip()
+        if not prefix:
+            return
+        recent = self._load_saved_prefixes()
+        if prefix in recent:
+            recent.remove(prefix)
+            self.settings.setValue("recent_prefixes", recent)
+            self.settings.sync()
+            self._reload_prefix_combos(keep_new="")
+            self._refresh_preview()
+
     def _remember_prefix(self, prefix: str):
         prefix = prefix.strip()
         if not prefix:
             return
-        recent = [str(x) for x in self.settings.value("recent_prefixes", [], type=list) if x]
+        recent = self._load_saved_prefixes()
         if prefix in recent:
             recent.remove(prefix)
         recent.insert(0, prefix)
-        recent = recent[:100]
-        self.settings.setValue("recent_prefixes", recent)
+        self.settings.setValue("recent_prefixes", recent[:100])
         self.settings.sync()
-        current_txt = self.new_prefix_combo.currentText()
-        self.new_prefix_combo.blockSignals(True)
-        self.new_prefix_combo.clear()
-        self.new_prefix_combo.addItem("")
-        for p in recent:
-            self.new_prefix_combo.addItem(p)
-        self.new_prefix_combo.setCurrentText(current_txt)
-        self.new_prefix_combo.blockSignals(False)
+        self._reload_prefix_combos()
 
     def _on_path_text_changed(self, text: str):
         raw = text.strip()
@@ -3849,7 +4527,7 @@ class PlaylistPathEditorDialog(QDialog):
         self.load_playlist(Path(path_str))
 
     def _pick_new_prefix_folder(self):
-        start_dir = self.new_prefix_combo.currentText().strip()
+        start_dir = self._current_new_prefix().strip()
         if not start_dir or not Path(start_dir).is_dir():
             start_dir = str(self.source_path.parent) if self.source_path else str(Path.home())
         chosen = QFileDialog.getExistingDirectory(self, "Choose New Base Folder", start_dir)
@@ -3874,9 +4552,9 @@ class PlaylistPathEditorDialog(QDialog):
         self.settings.setValue("last_playlist_dir", str(playlist_path.parent))
         self.settings.setValue("pl_last_edit_path", str(playlist_path))
 
-        self.old_prefix_edit.blockSignals(True)
-        self.old_prefix_edit.setText(info["common_prefix"])
-        self.old_prefix_edit.blockSignals(False)
+        self.old_prefix_combo.blockSignals(True)
+        self.old_prefix_combo.setCurrentText(info["common_prefix"])
+        self.old_prefix_combo.blockSignals(False)
 
         self._loaded_use_crlf = info["use_crlf"]
         self.crlf_cb.blockSignals(True)
@@ -3903,8 +4581,8 @@ class PlaylistPathEditorDialog(QDialog):
 
         _, stats = rewrite_playlist_lines(
             self._loaded_lines,
-            old_prefix=self.old_prefix_edit.text(),
-            new_prefix=self.new_prefix_combo.currentText(),
+            old_prefix=self._current_old_prefix(),
+            new_prefix=self._current_new_prefix(),
             separator_mode=self._separator_mode(),
             case_insensitive=self.case_cb.isChecked(),
         )
@@ -3924,7 +4602,8 @@ class PlaylistPathEditorDialog(QDialog):
     def _write_to_dest(self, dest_path: Path):
         if self.source_path is None:
             return
-        new_prefix = self.new_prefix_combo.currentText()
+        old_prefix = self._current_old_prefix()
+        new_prefix = self._current_new_prefix()
         before_bytes: Optional[bytes] = None
         if dest_path == self.source_path and dest_path.is_file():
             try:
@@ -3935,7 +4614,7 @@ class PlaylistPathEditorDialog(QDialog):
             stats = save_rewritten_playlist(
                 source_path=self.source_path,
                 dest_path=dest_path,
-                old_prefix=self.old_prefix_edit.text(),
+                old_prefix=old_prefix,
                 new_prefix=new_prefix,
                 separator_mode=self._separator_mode(),
                 use_crlf=self.crlf_cb.isChecked(),
@@ -3948,7 +4627,10 @@ class PlaylistPathEditorDialog(QDialog):
                         self.file_overwritten.emit(dest_path, before_bytes, after_bytes)
                 except OSError:
                     pass
+            self._remember_prefix(old_prefix)
             self._remember_prefix(new_prefix)
+            self.settings.setValue("pl_edit_last_old_prefix", old_prefix.strip())
+            self.settings.setValue("pl_edit_last_new_prefix", new_prefix.strip())
             self.settings.setValue("last_playlist_dir", str(dest_path.parent))
             self.settings.setValue("pl_last_edit_path", str(dest_path))
             QMessageBox.information(
@@ -5972,12 +6654,18 @@ class MainWindow(QMainWindow):
 
         # --- Built-in Audio Preview Transport (Always Visible in Top Bar) ---
         saved_vol = self.settings.value("player_volume", 80, type=int)
-        self.player_bar = PreviewPlayerBar(initial_volume=saved_vol, parent=self)
+        saved_rg = self.settings.value("player_rg_enabled", False, type=bool)
+        self.player_bar = PreviewPlayerBar(
+            initial_volume=saved_vol, initial_rg_enabled=saved_rg, parent=self
+        )
         self.player_bar.play_requested.connect(self._play_selected_from_active_list)
         self.player_bar.prev_requested.connect(lambda: self._step_preview_track(-1))
         self.player_bar.next_requested.connect(lambda: self._step_preview_track(1))
         self.player_bar.volume_changed.connect(
             lambda v: self.settings.setValue("player_volume", v)
+        )
+        self.player_bar.rg_toggled.connect(
+            lambda enabled: self.settings.setValue("player_rg_enabled", enabled)
         )
         self._transport_slot = QWidget()
         self._transport_slot.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -6196,6 +6884,8 @@ class MainWindow(QMainWindow):
                 "Missing Track #",
                 "Missing Cover Art",
                 "Has Cover Art",
+                "Missing ReplayGain",
+                "Has ReplayGain",
                 "Missing Any Core Tag",
             ]
         )
@@ -6356,6 +7046,10 @@ class MainWindow(QMainWindow):
             15: 56,  # Disc #
             16: 54,  # Cover
             17: 260, # Absolute Path
+            18: 88,  # Track Gain
+            19: 84,  # Track Peak
+            20: 88,  # Album Gain
+            21: 84,  # Album Peak
         }
         self._table_col_widths: dict[int, int] = dict(self._default_table_widths)
         for col_idx, width in self._default_table_widths.items():
@@ -6452,7 +7146,7 @@ class MainWindow(QMainWindow):
             QToolButton.ToolButtonPopupMode.MenuButtonPopup
         )
         self.tag_to_file_btn.setToolTip(
-            "Quick Tag → File using your saved folder & pattern (Ctrl+Shift+R)\n"
+            "Quick Tag → File using your saved folder & pattern (Ctrl+Shift+T)\n"
             "Click the arrow for Preview & Pattern editor (Ctrl+R)"
         )
         self.tag_to_file_btn.clicked.connect(self.run_quick_tag_to_file)
@@ -6522,7 +7216,14 @@ class MainWindow(QMainWindow):
         )
         self.all_tags_act.triggered.connect(self.open_all_tags_dialog)
 
+        self.replaygain_act = QAction("ReplayGain Scanner...\tCtrl+Shift+R", actions_menu)
+        self.replaygain_act.setIcon(
+            ui_icon("audio-volume-high", QStyle.StandardPixmap.SP_MediaVolume)
+        )
+        self.replaygain_act.triggered.connect(self.open_replaygain_dialog)
+
         actions_menu.addAction(self.all_tags_act)
+        actions_menu.addAction(self.replaygain_act)
         actions_menu.addSeparator()
         actions_menu.addAction(self.copy_files_act)
         actions_menu.addAction(self.move_files_act)
@@ -6612,8 +7313,11 @@ class MainWindow(QMainWindow):
         ttf_preview_shortcut = QShortcut(QKeySequence("Ctrl+R"), self)
         ttf_preview_shortcut.activated.connect(lambda: self.open_tag_to_file_dialog())
 
-        ttf_quick_shortcut = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
+        ttf_quick_shortcut = QShortcut(QKeySequence("Ctrl+Shift+T"), self)
         ttf_quick_shortcut.activated.connect(self.run_quick_tag_to_file)
+
+        rg_shortcut = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
+        rg_shortcut.activated.connect(self.open_replaygain_dialog)
 
         all_tags_shortcut = QShortcut(QKeySequence("Ctrl+E"), self)
         all_tags_shortcut.activated.connect(self.open_all_tags_dialog)
@@ -6761,10 +7465,18 @@ class MainWindow(QMainWindow):
             self.resize(self._last_normal_size)
             self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
 
+        header = self.table.horizontalHeader()
         hdr_state = self.settings.value("table_header_state_v2")
-        if isinstance(hdr_state, QByteArray) and not hdr_state.isEmpty():
-            self.table.horizontalHeader().restoreState(hdr_state)
-        self.table.horizontalHeader().setSectionsMovable(True)
+        saved_hdr_cols = self.settings.value("table_header_col_count", 0, type=int)
+        if (
+            isinstance(hdr_state, QByteArray)
+            and not hdr_state.isEmpty()
+            and saved_hdr_cols == len(TrackTableModel.COLUMNS)
+        ):
+            header.restoreState(hdr_state)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setSectionsMovable(True)
+        header.setStretchLastSection(True)
 
         saved_t_widths = self._decode_width_map(
             self.settings.value("table_col_widths_v2", "", type=str)
@@ -6781,10 +7493,15 @@ class MainWindow(QMainWindow):
             hidden_set = {
                 int(x) for x in raw_hidden.split(",") if x.strip().isdigit()
             } - {1}
+            if not self.settings.value("rg_cols_default_hidden_v1", False, type=bool):
+                hidden_set.update({18, 19, 20, 21})
+                self.settings.setValue("rg_cols_default_hidden_v1", True)
             for c in range(len(TrackTableModel.COLUMNS)):
                 self.table.setColumnHidden(c, c in hidden_set)
+        else:
+            self.settings.setValue("rg_cols_default_hidden_v1", True)
 
-        for c in range(len(TrackTableModel.COLUMNS) - 1):
+        for c in range(len(TrackTableModel.COLUMNS)):
             if not self.table.isColumnHidden(c) and c in self._table_col_widths:
                 self.table.setColumnWidth(c, self._table_col_widths[c])
 
@@ -6911,6 +7628,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("sidebar_artwork_height", self._last_artwork_height)
         self.settings.setValue("sidebar_crate_height", self._last_crate_height)
         self.settings.setValue("table_header_state_v2", self.table.horizontalHeader().saveState())
+        self.settings.setValue("table_header_col_count", len(TrackTableModel.COLUMNS))
         self.settings.setValue("table_col_widths_v2", self._encode_width_map(self._table_col_widths))
         self.settings.setValue("table_hidden_cols_v2", t_hidden)
         self.settings.setValue(
@@ -7637,6 +8355,13 @@ class MainWindow(QMainWindow):
             )
             all_tags_ctx.triggered.connect(lambda: self.open_all_tags_dialog(track))
             menu.addAction(all_tags_ctx)
+
+            rg_ctx = QAction("ReplayGain Scanner...\tCtrl+Shift+R", self)
+            rg_ctx.setIcon(
+                ui_icon("audio-volume-high", QStyle.StandardPixmap.SP_MediaVolume)
+            )
+            rg_ctx.triggered.connect(self.open_replaygain_dialog)
+            menu.addAction(rg_ctx)
             menu.addSeparator()
 
         preview_act = QAction("Preview in Riffle\tSpace", self)
@@ -7775,7 +8500,7 @@ class MainWindow(QMainWindow):
         move_files_act.triggered.connect(lambda: self.open_transfer_dialog("move"))
         menu.addAction(move_files_act)
 
-        ttf_quick_ctx = QAction("Tag → File (Quick)\tCtrl+Shift+R", self)
+        ttf_quick_ctx = QAction("Tag → File (Quick)\tCtrl+Shift+T", self)
         ttf_quick_ctx.setIcon(make_move_icon())
         ttf_quick_ctx.triggered.connect(self.run_quick_tag_to_file)
         menu.addAction(ttf_quick_ctx)
@@ -8130,6 +8855,70 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Export Error", f"Could not save image:\n{exc}")
 
+    def open_replaygain_dialog(self):
+        tracks = [t for t in self.selected_tracks() if not self.model.is_trashed(t.abs_path)]
+        if not tracks:
+            QMessageBox.information(
+                self, "No Songs Selected", "Select one or more songs to scan for ReplayGain."
+            )
+            return
+        if all(Path(t.abs_path).suffix.lower() in {".aac", ".dff"} for t in tracks):
+            ext = Path(tracks[0].abs_path).suffix.lower()
+            if ext == ".aac":
+                msg = "Raw .aac files cannot store tags. Save or convert the file as .m4a to store ReplayGain."
+            else:
+                msg = f"{ext.upper()} files are read-only and do not support ReplayGain tag editing."
+            QMessageBox.information(self, "Read-Only Format", msg)
+            return
+
+        lib_path = Path(self.library_root) if self.library_root else None
+        dlg = ReplayGainDialog(
+            tracks=tracks,
+            settings=self.settings,
+            library_root=lib_path,
+            release_player_cb=self._release_player_if_affected,
+            parent=self,
+        )
+        dlg.tags_committed.connect(self._on_replaygain_tags_committed)
+        if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.per_file_changes:
+            return
+        affected = [t for t in dlg.tracks if t.abs_path in dlg.per_file_changes]
+        if not affected:
+            return
+        self._start_metadata_write(
+            tracks=affected,
+            label="Saving ReplayGain Tags",
+            per_file_tag_changes=dlg.per_file_changes,
+        )
+
+    def _on_replaygain_tags_committed(
+        self,
+        updated_pairs: list,
+        label: str,
+        before_tags: dict,
+        after_tags: dict,
+    ):
+        if not updated_pairs:
+            return
+        if before_tags and after_tags:
+            self.model.record_session_tag_edits(before_tags, updated_pairs)
+            self._record_undo(
+                TagEditAction(
+                    label=f"{label} ({len(before_tags)} song(s))",
+                    before_tags=before_tags,
+                    after_tags=after_tags,
+                )
+            )
+        self.model.apply_updated_tracks(updated_pairs)
+        self.crate_panel.apply_updated_tracks(updated_pairs)
+        self._refresh_filter_combos_from_model()
+        self.proxy.invalidate()
+        self.update_stats()
+        self._refresh_artwork_panel()
+        self.statusBar().showMessage(
+            f"{label}: updated {len(updated_pairs)} song(s).", 3500
+        )
+
     def _start_metadata_write(
         self,
         tracks: list[Track],
@@ -8137,6 +8926,7 @@ class MainWindow(QMainWindow):
         tag_changes: Optional[dict[str, str]] = None,
         artwork_mode: Optional[str] = None,
         artwork_payload: Optional[ArtworkPayload] = None,
+        per_file_tag_changes: Optional[dict[str, dict[str, str]]] = None,
     ):
         if self.meta_worker and self.meta_worker.isRunning():
             QMessageBox.information(
@@ -8166,7 +8956,25 @@ class MainWindow(QMainWindow):
 
         self._meta_label = label
         self._pending_undo_action = None
-        if tag_changes:
+        if per_file_tag_changes:
+            before_tags: dict[str, dict[str, str]] = {}
+            after_tags: dict[str, dict[str, str]] = {}
+            for trk in tracks:
+                f_changes = per_file_tag_changes.get(trk.abs_path)
+                if not f_changes:
+                    continue
+                prev_map: dict[str, str] = {}
+                for field_name in f_changes:
+                    prev_map[field_name] = str(getattr(trk, field_name, "") or "")
+                before_tags[trk.abs_path] = prev_map
+                after_tags[trk.abs_path] = dict(f_changes)
+            if after_tags:
+                self._pending_undo_action = TagEditAction(
+                    label=f"{label} ({len(after_tags)} song(s))",
+                    before_tags=before_tags,
+                    after_tags=after_tags,
+                )
+        elif tag_changes:
             before_tags: dict[str, dict[str, str]] = {}
             after_tags: dict[str, dict[str, str]] = {}
             for trk in tracks:
@@ -8215,6 +9023,7 @@ class MainWindow(QMainWindow):
             tag_changes=tag_changes,
             artwork_mode=artwork_mode,
             artwork_payload=artwork_payload,
+            per_file_tag_changes=per_file_tag_changes,
         )
         self.meta_worker.progress.connect(self._on_meta_worker_progress)
         self._meta_prog.canceled.connect(self.meta_worker.cancel)

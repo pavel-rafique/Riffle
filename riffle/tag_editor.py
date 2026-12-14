@@ -51,6 +51,10 @@ EDITABLE_TAG_FIELDS = {
     "date",
     "track_num",
     "disc_num",
+    "rg_track_gain",
+    "rg_track_peak",
+    "rg_album_gain",
+    "rg_album_peak",
 }
 
 
@@ -373,6 +377,24 @@ def _apply_id3_changes(tags: ID3, changes: dict[str, str]):
             txt = f"{num}/{tot}" if tot > 0 else str(num)
             tags.add(TPOS(encoding=3, text=[txt]))
 
+    rg_id3_map = {
+        "rg_track_gain": ("REPLAYGAIN_TRACK_GAIN", ("track", "track gain")),
+        "rg_track_peak": ("REPLAYGAIN_TRACK_PEAK", ("track", "track gain")),
+        "rg_album_gain": ("REPLAYGAIN_ALBUM_GAIN", ("album", "album gain")),
+        "rg_album_peak": ("REPLAYGAIN_ALBUM_PEAK", ("album", "album gain")),
+    }
+    for field_key, (txxx_desc, rva_descs) in rg_id3_map.items():
+        if field_key in changes:
+            val = changes[field_key].strip()
+            for k in list(tags.keys()):
+                kl = str(k).lower()
+                if kl == f"txxx:{txxx_desc.lower()}":
+                    del tags[k]
+                elif not val and kl.startswith("rva2:") and kl[5:].strip() in rva_descs:
+                    del tags[k]
+            if val:
+                tags.add(TXXX(encoding=3, desc=txxx_desc, text=[val]))
+
 
 def _apply_vorbis_or_ape_changes(tags: Any, changes: dict[str, str], is_ape: bool = False):
     def _clear_keys(names_lower: set[str]) -> list[str]:
@@ -469,6 +491,18 @@ def _apply_vorbis_or_ape_changes(tags: Any, changes: dict[str, str], is_ape: boo
             txt = f"{num}/{tot}" if tot > 0 else str(num)
             tags["Disc" if is_ape else "DISCNUMBER"] = [txt]
 
+    rg_vorbis_map = {
+        "rg_track_gain": ("REPLAYGAIN_TRACK_GAIN", {"replaygain_track_gain", "r128_track_gain"}),
+        "rg_track_peak": ("REPLAYGAIN_TRACK_PEAK", {"replaygain_track_peak"}),
+        "rg_album_gain": ("REPLAYGAIN_ALBUM_GAIN", {"replaygain_album_gain", "r128_album_gain"}),
+        "rg_album_peak": ("REPLAYGAIN_ALBUM_PEAK", {"replaygain_album_peak"}),
+    }
+    for field_key, (canon, aliases) in rg_vorbis_map.items():
+        if field_key in changes:
+            val = changes[field_key].strip()
+            clear_set = aliases if not val else {canon.lower()}
+            _set_field(canon, clear_set, [val] if val else [])
+
 
 def _apply_mp4_changes(tags: MP4Tags, changes: dict[str, str]):
     def _set_atom(key: str, vals: list[str]):
@@ -548,6 +582,24 @@ def _apply_mp4_changes(tags: MP4Tags, changes: dict[str, str]):
         else:
             tags.pop("disk", None)
 
+    rg_mp4_map = {
+        "rg_track_gain": "replaygain_track_gain",
+        "rg_track_peak": "replaygain_track_peak",
+        "rg_album_gain": "replaygain_album_gain",
+        "rg_album_peak": "replaygain_album_peak",
+    }
+    for field_key, atom_name in rg_mp4_map.items():
+        if field_key in changes:
+            val = changes[field_key].strip()
+            for k in list(tags.keys()):
+                kl = str(k).lower()
+                if kl.startswith("----:") and kl.rsplit(":", 1)[-1] == atom_name:
+                    del tags[k]
+            if val:
+                tags[f"----:com.apple.iTunes:{atom_name}"] = [
+                    MP4FreeForm(val.encode("utf-8"), AtomDataType.UTF8)
+                ]
+
 
 def _apply_asf_changes(tags: Any, changes: dict[str, str]):
     def _set_asf(key: str, vals: list[str]):
@@ -587,6 +639,19 @@ def _apply_asf_changes(tags: Any, changes: dict[str, str]):
     if "disc_num" in changes:
         num, _ = _parse_num_and_total(changes["disc_num"], 0)
         _set_asf("WM/PartOfSet", [str(num)] if num is not None else [])
+    for field_key, asf_key in (
+        ("rg_track_gain", "replaygain_track_gain"),
+        ("rg_track_peak", "replaygain_track_peak"),
+        ("rg_album_gain", "replaygain_album_gain"),
+        ("rg_album_peak", "replaygain_album_peak"),
+    ):
+        if field_key in changes:
+            val = changes[field_key].strip()
+            for k in list(tags.keys()):
+                if str(k).lower() == asf_key:
+                    del tags[k]
+            if val:
+                tags[asf_key] = [val]
 
 
 def _apply_tag_changes_to_audio(audio: Any, changes: dict[str, str]):
@@ -806,11 +871,13 @@ class MetadataWriteWorker(QThread):
         tag_changes: Optional[dict[str, str]] = None,
         artwork_mode: Optional[str] = None,  # "set" or "remove" or None
         artwork_payload: Optional[ArtworkPayload] = None,
+        per_file_tag_changes: Optional[dict[str, dict[str, str]]] = None,
     ):
         super().__init__()
         self.tracks = tracks
         self.library_root = library_root
         self.tag_changes = tag_changes
+        self.per_file_tag_changes = per_file_tag_changes
         self.artwork_mode = artwork_mode
         self.artwork_payload = artwork_payload
         self._cancelled = False
@@ -830,9 +897,14 @@ class MetadataWriteWorker(QThread):
             self.progress.emit(idx, total, fname)
             try:
                 cur_track = track
-                if self.tag_changes:
+                file_changes = (
+                    self.per_file_tag_changes.get(track.abs_path)
+                    if self.per_file_tag_changes is not None
+                    else self.tag_changes
+                )
+                if file_changes:
                     cur_track = atomic_update_track_tags(
-                        cur_track, self.tag_changes, self.library_root
+                        cur_track, file_changes, self.library_root
                     )
                 if self.artwork_mode == "set":
                     cur_track = atomic_set_track_artwork(
