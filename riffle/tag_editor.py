@@ -270,8 +270,7 @@ def _parse_num_and_total(raw: str, existing_total: int = 0) -> tuple[Optional[in
     num = int(m.group(1))
     if num <= 0:
         return None, 0
-    tot = existing_total if existing_total >= num else 0
-    return num, tot
+    return num, 0
 
 
 def _existing_slash_total(raw_str: str) -> int:
@@ -477,7 +476,12 @@ def _apply_vorbis_or_ape_changes(tags: Any, changes: dict[str, str], is_ape: boo
 
     if "track_num" in changes:
         old_vals = _clear_keys({"tracknumber", "track"})
+        old_totals = _clear_keys({"tracktotal", "totaltracks"})
         prev_tot = _existing_slash_total(old_vals[0]) if old_vals else 0
+        if prev_tot == 0 and old_totals:
+            m_tot = re.search(r"(\d+)", old_totals[0])
+            if m_tot:
+                prev_tot = int(m_tot.group(1))
         num, tot = _parse_num_and_total(changes["track_num"], prev_tot)
         if num is not None:
             txt = f"{num}/{tot}" if tot > 0 else str(num)
@@ -485,7 +489,12 @@ def _apply_vorbis_or_ape_changes(tags: Any, changes: dict[str, str], is_ape: boo
 
     if "disc_num" in changes:
         old_vals = _clear_keys({"discnumber", "disc"})
+        old_totals = _clear_keys({"disctotal", "totaldiscs"})
         prev_tot = _existing_slash_total(old_vals[0]) if old_vals else 0
+        if prev_tot == 0 and old_totals:
+            m_tot = re.search(r"(\d+)", old_totals[0])
+            if m_tot:
+                prev_tot = int(m_tot.group(1))
         num, tot = _parse_num_and_total(changes["disc_num"], prev_tot)
         if num is not None:
             txt = f"{num}/{tot}" if tot > 0 else str(num)
@@ -634,11 +643,11 @@ def _apply_asf_changes(tags: Any, changes: dict[str, str]):
         tags.pop("WM/OriginalReleaseYear", None)
         _set_asf("WM/Year", [v] if v else [])
     if "track_num" in changes:
-        num, _ = _parse_num_and_total(changes["track_num"], 0)
-        _set_asf("WM/TrackNumber", [str(num)] if num is not None else [])
+        num, tot = _parse_num_and_total(changes["track_num"])
+        _set_asf("WM/TrackNumber", [f"{num}/{tot}" if tot > 0 else str(num)] if num is not None else [])
     if "disc_num" in changes:
-        num, _ = _parse_num_and_total(changes["disc_num"], 0)
-        _set_asf("WM/PartOfSet", [str(num)] if num is not None else [])
+        num, tot = _parse_num_and_total(changes["disc_num"])
+        _set_asf("WM/PartOfSet", [f"{num}/{tot}" if tot > 0 else str(num)] if num is not None else [])
     for field_key, asf_key in (
         ("rg_track_gain", "replaygain_track_gain"),
         ("rg_track_peak", "replaygain_track_peak"),

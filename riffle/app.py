@@ -18,6 +18,7 @@ from PyQt6.QtCore import (
     QByteArray,
     QDir,
     QEvent,
+    QFile,
     QItemSelection,
     QItemSelectionModel,
     QMimeData,
@@ -103,11 +104,24 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from riffle import __version__
+from riffle.cleaner import (
+    CleanCandidate,
+    CleanExecuteWorker,
+    CleanScanWorker,
+)
+from riffle.duplicates import (
+    DuplicateGroup,
+    DuplicateScanWorker,
+)
 from riffle.file_ops import (
     TransferWorker,
     TrashWorker,
+    _locate_trashed_file,
     check_disk_space,
     is_inside_folder,
+    move_path_to_trash,
+    restore_from_trash,
     reveal_file_in_file_manager,
 )
 from riffle.organizer import (
@@ -122,6 +136,7 @@ from riffle.organizer import (
     check_organize_disk_space,
     get_track_tag,
     is_absolute_pattern,
+    prune_empty_dirs,
 )
 from riffle.player import ElidedLabel, PreviewPlayerBar
 from riffle.replaygain import (
@@ -174,10 +189,12 @@ from riffle.undo import (
     ArtworkEditAction,
     CrateSnapshotAction,
     FileOrganizeAction,
+    FolderCleanAction,
     MainListSnapshotAction,
     PlaylistFileAction,
     RawTagEditAction,
     TagEditAction,
+    TrashFilesAction,
     UndoAction,
     UndoManager,
 )
@@ -726,9 +743,13 @@ class TrackTableModel(QAbstractTableModel):
         if field_name in ("date", "year"):
             return track.raw_date or (str(track.year) if track.year is not None else "")
         if field_name == "track_num":
-            return str(track.track_num) if track.track_num is not None else ""
+            if track.track_num is None:
+                return ""
+            return f"{track.track_num}/{track.track_total}" if track.track_total else str(track.track_num)
         if field_name == "disc_num":
-            return str(track.disc_num) if track.disc_num is not None else ""
+            if track.disc_num is None:
+                return ""
+            return f"{track.disc_num}/{track.disc_total}" if track.disc_total else str(track.disc_num)
         return str(getattr(track, field_name, "") or "")
 
     def record_session_tag_edits(
@@ -820,6 +841,15 @@ class TrackTableModel(QAbstractTableModel):
         if not abs_paths:
             return
         self._trashed_paths.update(abs_paths)
+        if self._tracks:
+            top_left = self.index(0, 0)
+            bottom_right = self.index(len(self._tracks) - 1, len(self.COLUMNS) - 1)
+            self.dataChanged.emit(top_left, bottom_right)
+
+    def unmark_trashed_paths(self, abs_paths: set[str]):
+        if not abs_paths:
+            return
+        self._trashed_paths.difference_update(abs_paths)
         if self._tracks:
             top_left = self.index(0, 0)
             bottom_right = self.index(len(self._tracks) - 1, len(self.COLUMNS) - 1)
@@ -958,7 +988,9 @@ class TrackTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.EditRole:
             if col == 0:
-                return str(track.track_num) if track.track_num is not None else ""
+                if track.track_num is None:
+                    return ""
+                return f"{track.track_num}/{track.track_total}" if track.track_total else str(track.track_num)
             if col == 1:
                 return track.title
             if col == 2:
@@ -978,7 +1010,9 @@ class TrackTableModel(QAbstractTableModel):
             if col == 14:
                 return track.album_artist
             if col == 15:
-                return str(track.disc_num) if track.disc_num is not None else ""
+                if track.disc_num is None:
+                    return ""
+                return f"{track.disc_num}/{track.disc_total}" if track.disc_total else str(track.disc_num)
             return None
 
         if role == Qt.ItemDataRole.DisplayRole:
@@ -986,8 +1020,10 @@ class TrackTableModel(QAbstractTableModel):
                 if track.track_num is None:
                     return ""
                 if track.disc_num and track.disc_num > 1:
-                    return f"{track.disc_num}-{track.track_num:02d}"
-                return str(track.track_num)
+                    base = f"{track.disc_num}-{track.track_num:02d}"
+                else:
+                    base = str(track.track_num)
+                return f"{base}/{track.track_total}" if track.track_total else base
             if col == 1:
                 return track.title
             if col == 2:
@@ -1017,7 +1053,9 @@ class TrackTableModel(QAbstractTableModel):
             if col == 14:
                 return track.album_artist
             if col == 15:
-                return str(track.disc_num) if track.disc_num is not None else ""
+                if track.disc_num is None:
+                    return ""
+                return f"{track.disc_num}/{track.disc_total}" if track.disc_total else str(track.disc_num)
             if col == 16:
                 return "✓" if track.has_cover else "—"
             if col == 17:
@@ -1157,26 +1195,41 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
 
         # 5. Audio Quality & Resolution Spec
         spec = c.audio_spec
-        if spec != "ALL":
+        if spec and spec != "ALL":
+            is_dsd = track.fmt in {"DSF", "DFF"}
             if spec == "Lossless Only" and not track.is_lossless:
                 return False
             elif spec == "Hi-Res / DSD Only" and not track.is_hires:
                 return False
             elif spec == "Lossy Only" and track.is_lossless:
                 return False
-            elif spec == "DSD (.dsf / .dff)" and track.fmt not in {"DSF", "DFF"}:
+            elif spec == "DSD (.dsf / .dff)" and not is_dsd:
                 return False
-            elif spec == "24-bit+" and (track.bit_depth < 24 or track.fmt in {"DSF", "DFF"}):
+            elif spec == "32-bit" and (track.bit_depth != 32 or is_dsd):
                 return False
-            elif spec == "16-bit" and track.bit_depth != 16:
+            elif spec == "24-bit+" and (track.bit_depth < 24 or is_dsd):
                 return False
-            elif spec == "88.2+ kHz (Hi-Res)" and (
-                track.sample_rate < 88200 or track.fmt in {"DSF", "DFF"}
-            ):
+            elif spec == "24-bit" and (track.bit_depth != 24 or is_dsd):
                 return False
-            elif spec == "48 kHz" and track.sample_rate != 48000:
+            elif spec == "16-bit" and (track.bit_depth != 16 or is_dsd):
                 return False
-            elif spec == "44.1 kHz" and track.sample_rate != 44100:
+            elif spec == "352.8+ kHz (DXD)" and (track.sample_rate < 352800 or is_dsd):
+                return False
+            elif spec == "192+ kHz" and (track.sample_rate < 192000 or is_dsd):
+                return False
+            elif spec == "192 kHz" and (track.sample_rate != 192000 or is_dsd):
+                return False
+            elif spec == "176.4 kHz" and (track.sample_rate != 176400 or is_dsd):
+                return False
+            elif spec == "96 kHz" and (track.sample_rate != 96000 or is_dsd):
+                return False
+            elif spec == "88.2+ kHz (Hi-Res)" and (track.sample_rate < 88200 or is_dsd):
+                return False
+            elif spec == "88.2 kHz" and (track.sample_rate != 88200 or is_dsd):
+                return False
+            elif spec == "48 kHz" and (track.sample_rate != 48000 or is_dsd):
+                return False
+            elif spec == "44.1 kHz" and (track.sample_rate != 44100 or is_dsd):
                 return False
 
         # 6. Bitrate range
@@ -1635,7 +1688,9 @@ class TagToFileDialog(QDialog):
         self._updating_table = False
 
         self.setWindowTitle(f"Tag → File — Organize {len(self.tracks)} Track(s)")
-        self.resize(940, 610)
+        saved_w = int(self.settings.value("ttf_dialog_width", 940))
+        saved_h = int(self.settings.value("ttf_dialog_height", 610))
+        self.resize(max(720, saved_w), max(460, saved_h))
         self.setMinimumSize(720, 460)
 
         layout = QVBoxLayout(self)
@@ -1789,12 +1844,22 @@ class TagToFileDialog(QDialog):
         self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.preview_table.verticalHeader().setVisible(False)
         hdr = self.preview_table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.preview_table.setColumnWidth(0, 28)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setMinimumSectionSize(20)
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(False)
+        default_widths = {0: 28, 1: 86, 2: 310, 3: 340, 4: 150}
+        saved_widths_raw = self.settings.value("ttf_preview_col_widths", "", type=str)
+        saved_widths: dict[int, int] = {}
+        for part in saved_widths_raw.split(","):
+            if ":" in part:
+                k_s, v_s = part.split(":", 1)
+                if k_s.strip().isdigit() and v_s.strip().isdigit():
+                    w_val = int(v_s.strip())
+                    if w_val >= 20:
+                        saved_widths[int(k_s.strip())] = w_val
+        for c, def_w in default_widths.items():
+            self.preview_table.setColumnWidth(c, saved_widths.get(c, def_w))
+        hdr.sectionResized.connect(lambda *_: self._save_preview_layout())
         self.preview_table.itemChanged.connect(self._on_preview_item_changed)
         layout.addWidget(self.preview_table, 1)
 
@@ -2159,11 +2224,28 @@ class TagToFileDialog(QDialog):
         else:
             self.reject()
 
+    def _save_preview_layout(self):
+        widths = ",".join(
+            f"{c}:{self.preview_table.columnWidth(c)}"
+            for c in range(self.preview_table.columnCount())
+            if self.preview_table.columnWidth(c) >= 20
+        )
+        self.settings.setValue("ttf_preview_col_widths", widths)
+        self.settings.setValue("ttf_dialog_width", self.width())
+        self.settings.setValue("ttf_dialog_height", self.height())
+        self.settings.sync()
+
+    def accept(self):
+        self._save_preview_layout()
+        super().accept()
+
     def reject(self):
+        self._save_preview_layout()
         self._stop_worker_safely()
         super().reject()
 
     def closeEvent(self, event: QCloseEvent):
+        self._save_preview_layout()
         self._stop_worker_safely()
         super().closeEvent(event)
 
@@ -3389,6 +3471,1259 @@ class ReplayGainDialog(QDialog):
         super().closeEvent(event)
 
 
+class FindDuplicatesDialog(QDialog):
+    """Dedicated duplicate-song finder with quality ranking, preview, and safe cleanup."""
+
+    MODE_OPTIONS = [
+        ("Same Artist + Title (±3s)", "artist_title"),
+        ("Same Artist + Album + Title", "artist_album_title"),
+        ("Same Title (±3s)", "title_duration"),
+        ("Exact Identical Files (SHA-256)", "exact_sha256"),
+    ]
+
+    tracks_trashed = pyqtSignal(list, list, bool, list)  # (paths, pairs, prune_empty, protected_roots)
+    tracks_removed_from_list = pyqtSignal(list)        # list[str] abs_paths
+
+    def __init__(
+        self,
+        all_tracks: list[Track],
+        filtered_tracks: list[Track],
+        settings: QSettings,
+        library_root: Optional[Path] = None,
+        play_track_cb=None,
+        stop_player_cb=None,
+        release_player_cb=None,
+        undo_cb=None,
+        redo_cb=None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.all_tracks = list(all_tracks)
+        self.filtered_tracks = list(filtered_tracks)
+        self.settings = settings
+        self.library_root = library_root
+        self._play_track_cb = play_track_cb
+        self._stop_player_cb = stop_player_cb
+        self._release_player_cb = release_player_cb
+        self._undo_cb = undo_cb
+        self._redo_cb = redo_cb
+        self._trashed_paths: set[str] = set()
+        self.scan_worker: Optional[DuplicateScanWorker] = None
+        self.trash_worker: Optional[TrashWorker] = None
+        self.groups: list[DuplicateGroup] = []
+        self._item_to_track: dict[int, Track] = {}
+
+        self.setWindowTitle("Find Duplicate Songs")
+        saved_w = int(self.settings.value("dup_dialog_width", 960))
+        saved_h = int(self.settings.value("dup_dialog_height", 580))
+        self.resize(max(740, saved_w), max(420, saved_h))
+        self.setMinimumSize(740, 420)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+
+        # --- Top Controls ---
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(8)
+        ctrl_row.addWidget(QLabel("Match:"))
+        self.mode_combo = QComboBox()
+        for label, key in self.MODE_OPTIONS:
+            self.mode_combo.addItem(label, key)
+        saved_mode = self.settings.value("dup_match_mode", "artist_title", type=str)
+        for i in range(self.mode_combo.count()):
+            if self.mode_combo.itemData(i) == saved_mode:
+                self.mode_combo.setCurrentIndex(i)
+                break
+        self.mode_combo.currentIndexChanged.connect(lambda _i: self._save_options())
+        ctrl_row.addWidget(self.mode_combo)
+
+        ctrl_row.addWidget(QLabel("Scope:"))
+        self.scope_combo = QComboBox()
+        self.scope_combo.addItem(f"All Loaded Songs ({len(self.all_tracks)})", "all")
+        self.scope_combo.addItem(f"Current Filtered View ({len(self.filtered_tracks)})", "filtered")
+        saved_scope = self.settings.value("dup_scope", "all", type=str)
+        if saved_scope == "filtered":
+            self.scope_combo.setCurrentIndex(1)
+        self.scope_combo.currentIndexChanged.connect(lambda _i: self._save_options())
+        ctrl_row.addWidget(self.scope_combo)
+
+        self.prune_empty_cb = QCheckBox("Delete empty folders")
+        self.prune_empty_cb.setToolTip(
+            "After moving duplicates to Trash, delete parent folders that become 100% empty "
+            "(never touches your library root or non-empty folders).\n"
+            "Press Ctrl+Z in Riffle to restore both the file and its deleted empty parent folder."
+        )
+        self.prune_empty_cb.setChecked(
+            self.settings.value("dup_prune_empty", False, type=bool)
+        )
+        self.prune_empty_cb.toggled.connect(lambda _c: self._save_options())
+        ctrl_row.addWidget(self.prune_empty_cb)
+
+        ctrl_row.addStretch(1)
+
+        self.scan_btn = QPushButton("Scan")
+        self.scan_btn.setAutoDefault(False)
+        self.scan_btn.setIcon(
+            ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView)
+        )
+        self.scan_btn.clicked.connect(self._on_scan_or_cancel)
+        ctrl_row.addWidget(self.scan_btn)
+        layout.addLayout(ctrl_row)
+
+        # --- Status + Inline Progress ---
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(8)
+        self.status_lbl = QLabel("Choose a match mode and click Scan to find duplicates.")
+        prog_row.addWidget(self.status_lbl, 1)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedWidth(180)
+        self.progress_bar.setVisible(False)
+        prog_row.addWidget(self.progress_bar)
+        layout.addLayout(prog_row)
+
+        # --- Grouped Duplicate Tree ---
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(8)
+        self.tree.setHeaderLabels(
+            ["Song / Group", "Artist", "Album", "Format", "Quality", "Length", "Size", "Path"]
+        )
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setRootIsDecorated(True)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._show_tree_menu)
+        self.tree.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self.tree.itemChanged.connect(self._on_item_changed)
+
+        hdr = self.tree.header()
+        hdr.setMinimumSectionSize(20)
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(False)
+        default_widths = {0: 210, 1: 120, 2: 130, 3: 58, 4: 118, 5: 56, 6: 68, 7: 260}
+        saved_w_raw = self.settings.value("dup_tree_col_widths", "", type=str)
+        saved_w_map: dict[int, int] = {}
+        for part in saved_w_raw.split(","):
+            if ":" in part:
+                k_s, v_s = part.split(":", 1)
+                if k_s.strip().isdigit() and v_s.strip().isdigit():
+                    wv = int(v_s.strip())
+                    if wv >= 20:
+                        saved_w_map[int(k_s.strip())] = wv
+        for c, dw in default_widths.items():
+            self.tree.setColumnWidth(c, saved_w_map.get(c, dw))
+        hdr.sectionResized.connect(lambda *_: self._save_options())
+        layout.addWidget(self.tree, 1)
+
+        # --- Bottom Action Bar ---
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+
+        self.auto_select_btn = QPushButton("Auto-Select Lower Quality")
+        self.auto_select_btn.setAutoDefault(False)
+        self.auto_select_btn.setToolTip(
+            "Checks lower-quality duplicate copies in each group, always keeping the best copy unchecked"
+        )
+        self.auto_select_btn.setEnabled(False)
+        self.auto_select_btn.clicked.connect(self.auto_select_lower_quality)
+        btn_row.addWidget(self.auto_select_btn)
+
+        self.uncheck_btn = QPushButton("Uncheck All")
+        self.uncheck_btn.setAutoDefault(False)
+        self.uncheck_btn.setEnabled(False)
+        self.uncheck_btn.clicked.connect(self.uncheck_all)
+        btn_row.addWidget(self.uncheck_btn)
+
+        self.preview_btn = QPushButton("Preview")
+        self.preview_btn.setAutoDefault(False)
+        self.preview_btn.setIcon(
+            ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay)
+        )
+        self.preview_btn.setEnabled(False)
+        self.preview_btn.clicked.connect(self._preview_current_item)
+        btn_row.addWidget(self.preview_btn)
+
+        self.stop_preview_btn = QPushButton("Stop")
+        self.stop_preview_btn.setAutoDefault(False)
+        self.stop_preview_btn.setIcon(
+            ui_icon("media-playback-stop", QStyle.StandardPixmap.SP_MediaStop)
+        )
+        self.stop_preview_btn.setToolTip("Stop preview playback")
+        self.stop_preview_btn.setEnabled(self._stop_player_cb is not None)
+        self.stop_preview_btn.clicked.connect(self._stop_preview)
+        btn_row.addWidget(self.stop_preview_btn)
+
+        btn_row.addStretch(1)
+
+        self.remove_list_btn = QPushButton("Remove Checked from List")
+        self.remove_list_btn.setAutoDefault(False)
+        self.remove_list_btn.setToolTip(
+            "Remove checked songs from Riffle's main list only (files on disk stay untouched; undoable with Ctrl+Z)"
+        )
+        self.remove_list_btn.setEnabled(False)
+        self.remove_list_btn.clicked.connect(self.remove_checked_from_list)
+        btn_row.addWidget(self.remove_list_btn)
+
+        self.trash_btn = QPushButton("Move Checked to Trash...")
+        self.trash_btn.setAutoDefault(False)
+        self.trash_btn.setIcon(ui_icon("user-trash", QStyle.StandardPixmap.SP_TrashIcon))
+        self.trash_btn.setEnabled(False)
+        self.trash_btn.clicked.connect(self._on_trash_checked)
+        btn_row.addWidget(self.trash_btn)
+
+        self.close_btn = QPushButton("Close")
+        self.close_btn.setAutoDefault(False)
+        self.close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.close_btn)
+        layout.addLayout(btn_row)
+
+        self.tree.currentItemChanged.connect(self._update_button_states)
+
+        if self._undo_cb is not None:
+            QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self._undo_cb)
+        if self._redo_cb is not None:
+            QShortcut(QKeySequence("Ctrl+Y"), self).activated.connect(self._redo_cb)
+            QShortcut(QKeySequence("Ctrl+Shift+Z"), self).activated.connect(self._redo_cb)
+
+    def _save_options(self):
+        self.settings.setValue("dup_match_mode", self.mode_combo.currentData())
+        self.settings.setValue("dup_scope", self.scope_combo.currentData())
+        self.settings.setValue("dup_prune_empty", self.prune_empty_cb.isChecked())
+        widths = ",".join(
+            f"{c}:{self.tree.columnWidth(c)}"
+            for c in range(self.tree.columnCount())
+            if self.tree.columnWidth(c) >= 20
+        )
+        self.settings.setValue("dup_tree_col_widths", widths)
+        self.settings.setValue("dup_dialog_width", self.width())
+        self.settings.setValue("dup_dialog_height", self.height())
+        self.settings.sync()
+
+    def _active_scope_tracks(self) -> list[Track]:
+        if self.scope_combo.currentData() == "filtered":
+            return self.filtered_tracks
+        return self.all_tracks
+
+    def _on_scan_or_cancel(self):
+        if self.scan_worker and self.scan_worker.isRunning():
+            self.scan_btn.setEnabled(False)
+            self.status_lbl.setText("Cancelling duplicate scan...")
+            self.scan_worker.cancel()
+            return
+        self.start_scan()
+
+    def start_scan(self):
+        tracks = self._active_scope_tracks()
+        if len(tracks) < 2:
+            self.tree.clear()
+            self.groups = []
+            self.status_lbl.setText("Need at least 2 songs to search for duplicates.")
+            self._update_button_states()
+            return
+        self._save_options()
+        self.tree.clear()
+        self._item_to_track.clear()
+        self.groups = []
+        self.mode_combo.setEnabled(False)
+        self.scope_combo.setEnabled(False)
+        self.scan_btn.setText("Cancel")
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(True)
+        self.status_lbl.setText(f"Scanning {len(tracks)} song(s) for duplicates...")
+        self._update_button_states()
+
+        self.scan_worker = DuplicateScanWorker(
+            tracks=tracks,
+            mode=str(self.mode_combo.currentData() or "artist_title"),
+        )
+        self.scan_worker.progress.connect(self._on_scan_progress)
+        self.scan_worker.finished_scan.connect(self._on_scan_finished)
+        self.scan_worker.error.connect(self._on_scan_error)
+        self.scan_worker.start()
+
+    def _on_scan_progress(self, cur: int, tot: int, label: str):
+        self.progress_bar.setRange(0, max(1, tot))
+        self.progress_bar.setValue(cur)
+        self.status_lbl.setText(f"{cur}/{tot} — {label}")
+
+    def _cleanup_scan_worker(self):
+        if self.scan_worker is not None:
+            self.scan_worker.wait(3000)
+            self.scan_worker.deleteLater()
+            self.scan_worker = None
+
+    def _on_scan_finished(self, groups: list[DuplicateGroup]):
+        was_cancelled = bool(self.scan_worker and self.scan_worker.was_cancelled)
+        self._cleanup_scan_worker()
+        self.progress_bar.setVisible(False)
+        self.mode_combo.setEnabled(True)
+        self.scope_combo.setEnabled(True)
+        self.scan_btn.setText("Scan")
+        self.scan_btn.setEnabled(True)
+
+        self.groups = list(groups)
+        self._populate_tree()
+        if was_cancelled:
+            self.status_lbl.setText("Duplicate scan cancelled.")
+        elif not self.groups:
+            self.status_lbl.setText("No duplicate songs found for the selected mode.")
+        else:
+            total_songs = sum(len(g.tracks) for g in self.groups)
+            rec_bytes = sum(g.recoverable_bytes for g in self.groups)
+            self.status_lbl.setText(
+                f"Found {len(self.groups)} duplicate group(s) ({total_songs} songs) · "
+                f"{format_size(rec_bytes)} recoverable"
+            )
+        self._update_button_states()
+
+    def _on_scan_error(self, msg: str):
+        self._cleanup_scan_worker()
+        self.progress_bar.setVisible(False)
+        self.mode_combo.setEnabled(True)
+        self.scope_combo.setEnabled(True)
+        self.scan_btn.setText("Scan")
+        self.scan_btn.setEnabled(True)
+        self.status_lbl.setText(f"Scan error: {msg}")
+        QMessageBox.warning(self, "Duplicate Scan Error", msg)
+
+    def _populate_tree(self):
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        self._item_to_track.clear()
+
+        bold_font = QFont()
+        bold_font.setBold(True)
+        is_dark = QApplication.palette().color(QPalette.ColorRole.Base).lightness() < 128
+        grp_bg = QBrush(QColor(48, 56, 70) if is_dark else QColor(235, 241, 250))
+        best_fg = QBrush(QColor(110, 220, 150) if is_dark else QColor(15, 118, 62))
+
+        for grp in self.groups:
+            parent_item = QTreeWidgetItem(self.tree)
+            parent_item.setData(0, Qt.ItemDataRole.UserRole, grp.label)
+            parent_item.setText(
+                0, f"{grp.label}  ({len(grp.tracks)} copies · {format_size(grp.recoverable_bytes)} extra)"
+            )
+            parent_item.setFirstColumnSpanned(True)
+            parent_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            parent_item.setFont(0, bold_font)
+            parent_item.setBackground(0, grp_bg)
+
+            for trk in grp.tracks:
+                is_best = trk.abs_path == grp.best_abs_path
+                child = QTreeWidgetItem(parent_item)
+                child.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                    | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                child.setCheckState(0, Qt.CheckState.Unchecked)
+                title_disp = trk.title or Path(trk.abs_path).name
+                if is_best:
+                    title_disp = f"★ Best · {title_disp}"
+                spec = format_sample_spec(trk)
+                br = f"{trk.bitrate} kbps" if trk.bitrate > 0 else ""
+                qual_disp = " · ".join(p for p in (spec, br) if p)
+
+                child.setText(0, title_disp)
+                child.setText(1, trk.artist)
+                child.setText(2, trk.album)
+                child.setText(3, trk.fmt)
+                child.setText(4, qual_disp)
+                child.setText(5, format_duration(trk.duration))
+                child.setText(6, format_size(trk.size))
+                child.setText(7, trk.abs_path)
+                child.setToolTip(7, trk.abs_path)
+                child.setData(0, Qt.ItemDataRole.UserRole, trk.abs_path)
+                child.setData(0, Qt.ItemDataRole.UserRole + 1, is_best)
+                for col_r in (3, 5, 6):
+                    child.setTextAlignment(
+                        col_r, int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    )
+                if is_best:
+                    child.setForeground(0, best_fg)
+                self._item_to_track[id(child)] = trk
+
+            parent_item.setExpanded(True)
+        self.tree.blockSignals(False)
+
+    def _iter_child_items(self):
+        for i in range(self.tree.topLevelItemCount()):
+            parent_item = self.tree.topLevelItem(i)
+            for j in range(parent_item.childCount()):
+                yield parent_item, parent_item.child(j)
+
+    def checked_tracks(self) -> list[Track]:
+        out: list[Track] = []
+        for _p, child in self._iter_child_items():
+            if child.checkState(0) == Qt.CheckState.Checked:
+                trk = self._item_to_track.get(id(child))
+                if trk is not None:
+                    out.append(trk)
+        return out
+
+    def auto_select_lower_quality(self):
+        self.tree.blockSignals(True)
+        for i in range(self.tree.topLevelItemCount()):
+            parent_item = self.tree.topLevelItem(i)
+            active_children = [
+                parent_item.child(j)
+                for j in range(parent_item.childCount())
+                if parent_item.child(j).data(0, Qt.ItemDataRole.UserRole) not in self._trashed_paths
+            ]
+            if len(active_children) < 2:
+                continue
+            best_item = active_children[0]
+            for ch in active_children:
+                if bool(ch.data(0, Qt.ItemDataRole.UserRole + 1)):
+                    best_item = ch
+                    break
+            for ch in active_children:
+                ch.setCheckState(
+                    0,
+                    Qt.CheckState.Unchecked if ch is best_item else Qt.CheckState.Checked,
+                )
+        self.tree.blockSignals(False)
+        self._update_button_states()
+
+    def uncheck_all(self):
+        self.tree.blockSignals(True)
+        for _p, child in self._iter_child_items():
+            child.setCheckState(0, Qt.CheckState.Unchecked)
+        self.tree.blockSignals(False)
+        self._update_button_states()
+
+    def keep_only_item(self, target_child: QTreeWidgetItem):
+        parent_item = target_child.parent()
+        if parent_item is None:
+            return
+        self.tree.blockSignals(True)
+        for j in range(parent_item.childCount()):
+            ch = parent_item.child(j)
+            ch.setCheckState(
+                0,
+                Qt.CheckState.Unchecked if ch is target_child else Qt.CheckState.Checked,
+            )
+        self.tree.blockSignals(False)
+        self._update_button_states()
+
+    def _on_item_changed(self, _item: QTreeWidgetItem, _col: int):
+        self._update_button_states()
+
+    def _update_button_states(self, *_args):
+        has_groups = self.tree.topLevelItemCount() > 0
+        checked = self.checked_tracks()
+        busy = bool(
+            (self.scan_worker and self.scan_worker.isRunning())
+            or (self.trash_worker and self.trash_worker.isRunning())
+        )
+        self.auto_select_btn.setEnabled(has_groups and not busy)
+        self.uncheck_btn.setEnabled(bool(checked) and not busy)
+        cur = self.tree.currentItem()
+        cur_trk = self._item_to_track.get(id(cur)) if cur is not None else None
+        is_cur_trashed = cur_trk is not None and cur_trk.abs_path in self._trashed_paths
+        self.preview_btn.setEnabled(
+            cur_trk is not None and not is_cur_trashed and self._play_track_cb is not None
+        )
+        self.remove_list_btn.setEnabled(bool(checked) and not busy)
+        self.trash_btn.setEnabled(bool(checked) and not busy)
+        if checked:
+            total_sz = sum(max(0, t.size) for t in checked)
+            self.trash_btn.setText(f"Move {len(checked)} to Trash ({format_size(total_sz)})...")
+        else:
+            self.trash_btn.setText("Move Checked to Trash...")
+
+    def _on_item_double_clicked(self, item: QTreeWidgetItem, _col: int):
+        trk = self._item_to_track.get(id(item))
+        if (
+            trk is not None
+            and trk.abs_path not in self._trashed_paths
+            and self._play_track_cb is not None
+        ):
+            self._play_track_cb(trk)
+
+    def _preview_current_item(self):
+        cur = self.tree.currentItem()
+        if cur is not None:
+            self._on_item_double_clicked(cur, 0)
+
+    def _stop_preview(self):
+        if self._stop_player_cb is not None:
+            self._stop_player_cb()
+
+    def _show_tree_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        trk = self._item_to_track.get(id(item))
+        if trk is None:
+            return
+        menu = QMenu(self)
+        if self._play_track_cb is not None:
+            play_act = QAction("Play Preview", menu)
+            play_act.setIcon(
+                ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay)
+            )
+            play_act.triggered.connect(lambda: self._play_track_cb(trk))
+            menu.addAction(play_act)
+
+        keep_act = QAction("Keep Only This Copy (Check Others in Group)", menu)
+        keep_act.triggered.connect(lambda: self.keep_only_item(item))
+        menu.addAction(keep_act)
+
+        reveal_act = QAction("Open Containing Folder", menu)
+        reveal_act.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
+        reveal_act.triggered.connect(lambda: reveal_file_in_file_manager(Path(trk.abs_path)))
+        menu.addAction(reveal_act)
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _refresh_group_header(self, parent_item: QTreeWidgetItem):
+        base_label = str(parent_item.data(0, Qt.ItemDataRole.UserRole) or "")
+        active_tracks: list[Track] = []
+        trashed_count = 0
+        for j in range(parent_item.childCount()):
+            ch = parent_item.child(j)
+            p = ch.data(0, Qt.ItemDataRole.UserRole)
+            trk = self._item_to_track.get(id(ch))
+            if p in self._trashed_paths:
+                trashed_count += 1
+            elif trk is not None:
+                active_tracks.append(trk)
+        extra_sz = sum(max(0, t.size) for t in active_tracks[1:])
+        parts = [f"{len(active_tracks)} copies"]
+        if extra_sz > 0:
+            parts.append(f"{format_size(extra_sz)} extra")
+        if trashed_count:
+            parts.append(f"{trashed_count} trashed")
+        parent_item.setText(0, f"{base_label}  ({' · '.join(parts)})")
+
+    def _mark_paths_trashed_in_tree(self, trashed_set: set[str]):
+        self._trashed_paths.update(trashed_set)
+        self.all_tracks = [t for t in self.all_tracks if t.abs_path not in trashed_set]
+        self.filtered_tracks = [t for t in self.filtered_tracks if t.abs_path not in trashed_set]
+        is_dark = QApplication.palette().color(QPalette.ColorRole.Base).lightness() < 128
+        bg_brush = QBrush(QColor(96, 30, 36) if is_dark else QColor(255, 210, 214))
+        fg_brush = QBrush(QColor(255, 168, 168) if is_dark else QColor(155, 18, 30))
+
+        self.tree.blockSignals(True)
+        for i in range(self.tree.topLevelItemCount()):
+            parent_item = self.tree.topLevelItem(i)
+            touched = False
+            for j in range(parent_item.childCount()):
+                ch = parent_item.child(j)
+                p = ch.data(0, Qt.ItemDataRole.UserRole)
+                if p in trashed_set:
+                    touched = True
+                    ch.setCheckState(0, Qt.CheckState.Unchecked)
+                    ch.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    cur_txt = ch.text(0)
+                    if not cur_txt.startswith("[Moved to Trash] "):
+                        ch.setText(0, f"[Moved to Trash] {cur_txt}")
+                    for col_i in range(self.tree.columnCount()):
+                        ch.setBackground(col_i, bg_brush)
+                        ch.setForeground(col_i, fg_brush)
+            if touched:
+                self._refresh_group_header(parent_item)
+        self.tree.blockSignals(False)
+        self._update_button_states()
+
+    def unmark_paths_restored_in_tree(self, restored_set: set[str]):
+        """Clear [Moved to Trash] styling inside the Duplicate Finder tree after Ctrl+Z Undo."""
+        if not restored_set:
+            return
+        self._trashed_paths.difference_update(restored_set)
+        is_dark = QApplication.palette().color(QPalette.ColorRole.Base).lightness() < 128
+        best_fg = QBrush(QColor(110, 220, 150) if is_dark else QColor(15, 118, 62))
+        clear_brush = QBrush()
+
+        self.tree.blockSignals(True)
+        for i in range(self.tree.topLevelItemCount()):
+            parent_item = self.tree.topLevelItem(i)
+            touched = False
+            for j in range(parent_item.childCount()):
+                ch = parent_item.child(j)
+                p = ch.data(0, Qt.ItemDataRole.UserRole)
+                if p in restored_set:
+                    touched = True
+                    ch.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled
+                        | Qt.ItemFlag.ItemIsSelectable
+                        | Qt.ItemFlag.ItemIsUserCheckable
+                    )
+                    ch.setCheckState(0, Qt.CheckState.Unchecked)
+                    cur_txt = ch.text(0)
+                    if cur_txt.startswith("[Moved to Trash] "):
+                        ch.setText(0, cur_txt[len("[Moved to Trash] ") :])
+                    is_best = bool(ch.data(0, Qt.ItemDataRole.UserRole + 1))
+                    for col_i in range(self.tree.columnCount()):
+                        ch.setBackground(col_i, clear_brush)
+                        ch.setForeground(col_i, best_fg if (col_i == 0 and is_best) else clear_brush)
+                    trk = self._item_to_track.get(id(ch))
+                    if trk is not None:
+                        if all(t.abs_path != trk.abs_path for t in self.all_tracks):
+                            self.all_tracks.append(trk)
+                        if all(t.abs_path != trk.abs_path for t in self.filtered_tracks):
+                            self.filtered_tracks.append(trk)
+            if touched:
+                self._refresh_group_header(parent_item)
+        self.tree.blockSignals(False)
+        self.status_lbl.setText(f"Restored {len(restored_set)} file(s) from System Trash.")
+        self._update_button_states()
+
+    def _prune_paths_from_tree(self, removed_paths: set[str]):
+        self.all_tracks = [t for t in self.all_tracks if t.abs_path not in removed_paths]
+        self.filtered_tracks = [t for t in self.filtered_tracks if t.abs_path not in removed_paths]
+        self.tree.blockSignals(True)
+        for i in range(self.tree.topLevelItemCount() - 1, -1, -1):
+            parent_item = self.tree.topLevelItem(i)
+            for j in range(parent_item.childCount() - 1, -1, -1):
+                ch = parent_item.child(j)
+                p = ch.data(0, Qt.ItemDataRole.UserRole)
+                if p in removed_paths:
+                    self._item_to_track.pop(id(ch), None)
+                    parent_item.removeChild(ch)
+            if parent_item.childCount() < 2:
+                for j in range(parent_item.childCount()):
+                    self._item_to_track.pop(id(parent_item.child(j)), None)
+                self.tree.takeTopLevelItem(i)
+            else:
+                self._refresh_group_header(parent_item)
+        self.tree.blockSignals(False)
+        self._update_button_states()
+
+    def remove_checked_from_list(self):
+        checked = self.checked_tracks()
+        if not checked:
+            return
+        paths = [t.abs_path for t in checked]
+        self.tracks_removed_from_list.emit(paths)
+        self._prune_paths_from_tree(set(paths))
+        self.status_lbl.setText(
+            f"Removed {len(paths)} song(s) from Riffle's list (files untouched on disk)."
+        )
+
+    def _groups_fully_checked(self) -> int:
+        full_count = 0
+        for i in range(self.tree.topLevelItemCount()):
+            p = self.tree.topLevelItem(i)
+            active = [
+                p.child(j)
+                for j in range(p.childCount())
+                if p.child(j).data(0, Qt.ItemDataRole.UserRole) not in self._trashed_paths
+            ]
+            if active and all(ch.checkState(0) == Qt.CheckState.Checked for ch in active):
+                full_count += 1
+        return full_count
+
+    def _on_trash_checked(self):
+        checked = self.checked_tracks()
+        if not checked or (self.trash_worker and self.trash_worker.isRunning()):
+            return
+        total_sz = sum(max(0, t.size) for t in checked)
+        extra_warn = ""
+        full_grps = self._groups_fully_checked()
+        if full_grps > 0:
+            extra_warn = (
+                f"\n\nWARNING: In {full_grps} group(s), ALL copies are checked "
+                "(no copy would remain in those groups)!"
+            )
+        prune_note = (
+            "\nEmpty parent folders left behind will also be deleted."
+            if self.prune_empty_cb.isChecked()
+            else ""
+        )
+        ans = QMessageBox.question(
+            self,
+            "Move Duplicates to Trash",
+            f"Move {len(checked)} checked duplicate file(s) ({format_size(total_sz)}) "
+            f"to System Trash?{extra_warn}{prune_note}\n\n"
+            "Files can be restored from your OS Trash.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        if self._release_player_cb is not None:
+            self._release_player_cb(checked)
+
+        self.progress_bar.setRange(0, len(checked))
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+        self.status_lbl.setText(f"Moving {len(checked)} file(s) to Trash...")
+        self.trash_worker = TrashWorker(checked)
+        self.trash_worker.progress.connect(
+            lambda cur, tot, fn: (
+                self.progress_bar.setRange(0, max(1, tot)),
+                self.progress_bar.setValue(cur),
+                self.status_lbl.setText(f"Trashing ({cur}/{tot}): {fn}"),
+            )
+        )
+        self.trash_worker.finished_trash.connect(self._on_trash_finished)
+        self.trash_worker.start()
+        self._update_button_states()
+
+    def _cleanup_trash_worker(self):
+        if self.trash_worker is not None:
+            self.trash_worker.wait(3000)
+            self.trash_worker.deleteLater()
+            self.trash_worker = None
+
+    def _on_trash_finished(self, trashed: int, failed: int, errors: list, trashed_paths: list):
+        trashed_pairs = (
+            list(self.trash_worker.trashed_pairs) if self.trash_worker is not None else []
+        )
+        self._cleanup_trash_worker()
+        self.progress_bar.setVisible(False)
+        pruned_dirs: list[Path] = []
+        prune_empty = self.prune_empty_cb.isChecked()
+        protected = [self.library_root] if self.library_root is not None else []
+        if trashed_paths:
+            self._mark_paths_trashed_in_tree(set(trashed_paths))
+            if prune_empty:
+                pruned_dirs = prune_empty_dirs(
+                    [Path(p).parent for p in trashed_paths],
+                    protected_roots=protected,
+                )
+            self.tracks_trashed.emit(
+                trashed_paths,
+                trashed_pairs,
+                prune_empty,
+                [str(p) for p in protected],
+            )
+        pruned_txt = f" · Removed {len(pruned_dirs)} empty folder(s)" if pruned_dirs else ""
+        if errors or failed:
+            self.status_lbl.setText(
+                f"Moved {trashed} to Trash{pruned_txt} · {failed} failed"
+            )
+            QMessageBox.warning(
+                self,
+                "Trash Warnings",
+                f"Trashed: {trashed}  |  Failed: {failed}\n\n"
+                + "\n".join(errors[:10]),
+            )
+        else:
+            self.status_lbl.setText(
+                f"Moved {trashed} duplicate file(s) to System Trash{pruned_txt}."
+            )
+        self._update_button_states()
+
+    def closeEvent(self, event: QCloseEvent):
+        self._save_options()
+        if self.scan_worker and self.scan_worker.isRunning():
+            self.scan_worker.cancel()
+            self.scan_worker.wait(3000)
+        self._cleanup_scan_worker()
+        if self.trash_worker and self.trash_worker.isRunning():
+            self.trash_worker.cancel()
+            self.trash_worker.wait(3000)
+        self._cleanup_trash_worker()
+        super().closeEvent(event)
+
+
+class FolderCleanerDialog(QDialog):
+    """Safety-first Junk & Empty Folder Cleaner with OS Trash and full Ctrl+Z/Ctrl+Y Undo."""
+
+    clean_committed = pyqtSignal(list, list, list)  # (trashed_pairs, removed_empty_dirs, protected_roots)
+
+    def __init__(
+        self,
+        initial_root: str,
+        settings: QSettings,
+        undo_cb=None,
+        redo_cb=None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.settings = settings
+        self._undo_cb = undo_cb
+        self._redo_cb = redo_cb
+        self.scan_worker: Optional[CleanScanWorker] = None
+        self.exec_worker: Optional[CleanExecuteWorker] = None
+        self.candidates: list[CleanCandidate] = []
+        self._item_to_cand: dict[int, CleanCandidate] = {}
+
+        self.setWindowTitle("Clean Junk & Empty Folders")
+        saved_w = int(self.settings.value("cleaner_dialog_width", 900))
+        saved_h = int(self.settings.value("cleaner_dialog_height", 560))
+        self.resize(max(700, saved_w), max(400, saved_h))
+        self.setMinimumSize(700, 400)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+
+        # --- Row 1: Target Folder ---
+        folder_row = QHBoxLayout()
+        folder_row.setSpacing(6)
+        folder_row.addWidget(QLabel("Folder:"))
+        self.root_edit = QLineEdit(initial_root or "")
+        self.root_edit.setPlaceholderText("Choose a music folder to scan for junk & empty folders...")
+        folder_row.addWidget(self.root_edit, 1)
+        browse_btn = QPushButton()
+        browse_btn.setAutoDefault(False)
+        browse_btn.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
+        browse_btn.setToolTip("Browse Folder...")
+        browse_btn.setFixedWidth(30)
+        browse_btn.clicked.connect(self._browse_folder)
+        folder_row.addWidget(browse_btn)
+        layout.addLayout(folder_row)
+
+        # --- Row 2: Category Checkboxes + Scan ---
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(10)
+        self.empty_cb = QCheckBox("Empty Folders")
+        self.empty_cb.setToolTip("Folders containing 0 files (checked by default)")
+        self.empty_cb.setChecked(self.settings.value("cleaner_inc_empty", True, type=bool))
+        self.empty_cb.toggled.connect(lambda _c: self._save_options())
+        ctrl_row.addWidget(self.empty_cb)
+
+        self.junk_cb = QCheckBox("OS / Temp Junk Files")
+        self.junk_cb.setToolTip(
+            ".DS_Store, Thumbs.db, desktop.ini, ._* (macOS), .directory, *.tmp, *.part, *.crdownload\n"
+            "(Never touches album art like cover.jpg or lyrics like .lrc)"
+        )
+        self.junk_cb.setChecked(self.settings.value("cleaner_inc_junk", True, type=bool))
+        self.junk_cb.toggled.connect(lambda _c: self._save_options())
+        ctrl_row.addWidget(self.junk_cb)
+
+        self.orphan_cb = QCheckBox("Orphan (Audio-less) Folders")
+        self.orphan_cb.setToolTip(
+            "Folders with NO audio files anywhere inside, only leftover non-audio files.\n"
+            "Always unchecked by default for safety — inspect before cleaning."
+        )
+        self.orphan_cb.setChecked(self.settings.value("cleaner_inc_orphan", True, type=bool))
+        self.orphan_cb.toggled.connect(lambda _c: self._save_options())
+        ctrl_row.addWidget(self.orphan_cb)
+
+        ctrl_row.addStretch(1)
+
+        self.scan_btn = QPushButton("Scan")
+        self.scan_btn.setAutoDefault(False)
+        self.scan_btn.setIcon(
+            ui_icon("system-search", QStyle.StandardPixmap.SP_BrowserReload)
+        )
+        self.scan_btn.clicked.connect(self._on_scan_or_cancel)
+        ctrl_row.addWidget(self.scan_btn)
+        layout.addLayout(ctrl_row)
+
+        # --- Inline Progress + Status ---
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(8)
+        self.status_lbl = QLabel(
+            "Safety-first: audio files are never touched, junk/orphan items go to OS Trash, and Ctrl+Z restores everything."
+        )
+        prog_row.addWidget(self.status_lbl, 1)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedWidth(180)
+        self.progress_bar.setVisible(False)
+        prog_row.addWidget(self.progress_bar)
+        layout.addLayout(prog_row)
+
+        # --- Grouped Preview Tree ---
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(4)
+        self.tree.setHeaderLabels(["Item / Category", "Contents / Details", "Size", "Path"])
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setRootIsDecorated(True)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._show_tree_menu)
+        self.tree.itemChanged.connect(self._update_button_states)
+
+        hdr = self.tree.header()
+        hdr.setMinimumSectionSize(20)
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(False)
+        default_widths = {0: 230, 1: 250, 2: 76, 3: 320}
+        saved_w_raw = self.settings.value("cleaner_tree_col_widths", "", type=str)
+        saved_w_map: dict[int, int] = {}
+        for part in saved_w_raw.split(","):
+            if ":" in part:
+                k_s, v_s = part.split(":", 1)
+                if k_s.strip().isdigit() and v_s.strip().isdigit():
+                    wv = int(v_s.strip())
+                    if wv >= 20:
+                        saved_w_map[int(k_s.strip())] = wv
+        for c, dw in default_widths.items():
+            self.tree.setColumnWidth(c, saved_w_map.get(c, dw))
+        hdr.sectionResized.connect(lambda *_: self._save_options())
+        layout.addWidget(self.tree, 1)
+
+        # --- Bottom Action Bar ---
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.select_safe_btn = QPushButton("Select Safe (Empty + OS Junk)")
+        self.select_safe_btn.setAutoDefault(False)
+        self.select_safe_btn.setEnabled(False)
+        self.select_safe_btn.clicked.connect(self.select_safe_items)
+        btn_row.addWidget(self.select_safe_btn)
+
+        self.uncheck_btn = QPushButton("Uncheck All")
+        self.uncheck_btn.setAutoDefault(False)
+        self.uncheck_btn.setEnabled(False)
+        self.uncheck_btn.clicked.connect(self.uncheck_all)
+        btn_row.addWidget(self.uncheck_btn)
+
+        btn_row.addStretch(1)
+
+        self.clean_btn = QPushButton("Clean Checked...")
+        self.clean_btn.setAutoDefault(False)
+        self.clean_btn.setIcon(ui_icon("user-trash", QStyle.StandardPixmap.SP_TrashIcon))
+        self.clean_btn.setEnabled(False)
+        self.clean_btn.clicked.connect(self._on_clean_checked)
+        btn_row.addWidget(self.clean_btn)
+
+        self.close_btn = QPushButton("Close")
+        self.close_btn.setAutoDefault(False)
+        self.close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.close_btn)
+        layout.addLayout(btn_row)
+
+        if self._undo_cb is not None:
+            QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self._undo_cb)
+        if self._redo_cb is not None:
+            QShortcut(QKeySequence("Ctrl+Y"), self).activated.connect(self._redo_cb)
+            QShortcut(QKeySequence("Ctrl+Shift+Z"), self).activated.connect(self._redo_cb)
+
+    def _browse_folder(self):
+        start = self.root_edit.text().strip() or str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "Choose Folder to Clean", start)
+        if chosen:
+            self.root_edit.setText(chosen)
+
+    def _save_options(self):
+        self.settings.setValue("cleaner_inc_empty", self.empty_cb.isChecked())
+        self.settings.setValue("cleaner_inc_junk", self.junk_cb.isChecked())
+        self.settings.setValue("cleaner_inc_orphan", self.orphan_cb.isChecked())
+        widths = ",".join(
+            f"{c}:{self.tree.columnWidth(c)}"
+            for c in range(self.tree.columnCount())
+            if self.tree.columnWidth(c) >= 20
+        )
+        self.settings.setValue("cleaner_tree_col_widths", widths)
+        self.settings.setValue("cleaner_dialog_width", self.width())
+        self.settings.setValue("cleaner_dialog_height", self.height())
+        self.settings.sync()
+
+    def _on_scan_or_cancel(self):
+        if self.scan_worker and self.scan_worker.isRunning():
+            self.scan_btn.setEnabled(False)
+            self.status_lbl.setText("Cancelling scan...")
+            self.scan_worker.cancel()
+            return
+        self.start_scan()
+
+    def start_scan(self):
+        raw_root = self.root_edit.text().strip()
+        if not raw_root or not Path(raw_root).expanduser().is_dir():
+            QMessageBox.information(
+                self, "Choose Folder", "Select an existing folder to scan first."
+            )
+            return
+        if not (
+            self.empty_cb.isChecked()
+            or self.junk_cb.isChecked()
+            or self.orphan_cb.isChecked()
+        ):
+            QMessageBox.information(
+                self, "No Categories Selected", "Check at least one category to scan for."
+            )
+            return
+        self._save_options()
+        self.tree.clear()
+        self._item_to_cand.clear()
+        self.candidates = []
+        self.scan_btn.setText("Cancel")
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(True)
+        self.status_lbl.setText("Scanning folders...")
+        self._update_button_states()
+
+        self.scan_worker = CleanScanWorker(
+            root_dir=Path(raw_root).expanduser(),
+            include_empty=self.empty_cb.isChecked(),
+            include_os_junk=self.junk_cb.isChecked(),
+            include_orphan=self.orphan_cb.isChecked(),
+        )
+        self.scan_worker.progress.connect(
+            lambda n, cur_p: self.status_lbl.setText(f"Scanned {n} folders — {Path(cur_p).name}")
+        )
+        self.scan_worker.finished_scan.connect(self._on_scan_finished)
+        self.scan_worker.error.connect(self._on_scan_error)
+        self.scan_worker.start()
+
+    def _cleanup_scan_worker(self):
+        if self.scan_worker is not None:
+            self.scan_worker.wait(3000)
+            self.scan_worker.deleteLater()
+            self.scan_worker = None
+
+    def _on_scan_finished(self, items: list[CleanCandidate]):
+        was_cancelled = bool(self.scan_worker and self.scan_worker.was_cancelled)
+        self._cleanup_scan_worker()
+        self.progress_bar.setVisible(False)
+        self.scan_btn.setText("Scan")
+        self.scan_btn.setEnabled(True)
+
+        self.candidates = list(items)
+        self._populate_tree()
+        if was_cancelled:
+            self.status_lbl.setText("Scan cancelled.")
+        elif not self.candidates:
+            self.status_lbl.setText("Library is clean — no empty folders, OS junk, or orphan folders found.")
+        else:
+            n_empty = sum(1 for c in self.candidates if c.category == "empty_dir")
+            n_junk = sum(1 for c in self.candidates if c.category == "os_junk")
+            n_orphan = sum(1 for c in self.candidates if c.category == "orphan_dir")
+            tot_sz = sum(max(0, c.size) for c in self.candidates)
+            self.status_lbl.setText(
+                f"Found {n_empty} empty folder(s), {n_junk} OS junk file(s), "
+                f"{n_orphan} orphan folder(s) · {format_size(tot_sz)} total"
+            )
+        self._update_button_states()
+
+    def _on_scan_error(self, msg: str):
+        self._cleanup_scan_worker()
+        self.progress_bar.setVisible(False)
+        self.scan_btn.setText("Scan")
+        self.scan_btn.setEnabled(True)
+        self.status_lbl.setText(f"Scan error: {msg}")
+        QMessageBox.warning(self, "Folder Cleaner Error", msg)
+
+    def _populate_tree(self):
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        self._item_to_cand.clear()
+
+        bold_font = QFont()
+        bold_font.setBold(True)
+        is_dark = QApplication.palette().color(QPalette.ColorRole.Base).lightness() < 128
+        grp_bg = QBrush(QColor(48, 56, 70) if is_dark else QColor(235, 241, 250))
+        warn_fg = QBrush(QColor(251, 191, 36) if is_dark else QColor(180, 83, 9))
+
+        sections = [
+            ("empty_dir", "Empty Folders (0 files — safe to remove)"),
+            ("os_junk", "OS / Temporary Junk Files (safe to trash)"),
+            ("orphan_dir", "Orphan / Audio-less Folders (unchecked by default — review carefully)"),
+        ]
+        for cat_key, cat_title in sections:
+            cat_items = [c for c in self.candidates if c.category == cat_key]
+            if not cat_items:
+                continue
+            cat_sz = sum(max(0, c.size) for c in cat_items)
+            sz_note = f" · {format_size(cat_sz)}" if cat_sz > 0 else ""
+            parent_item = QTreeWidgetItem(self.tree)
+            parent_item.setText(0, f"{cat_title}  ({len(cat_items)}{sz_note})")
+            parent_item.setFirstColumnSpanned(True)
+            parent_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            parent_item.setFont(0, bold_font)
+            parent_item.setBackground(0, grp_bg)
+            if cat_key == "orphan_dir":
+                parent_item.setForeground(0, warn_fg)
+
+            for cand in cat_items:
+                child = QTreeWidgetItem(parent_item)
+                child.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                    | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                child.setCheckState(
+                    0,
+                    Qt.CheckState.Checked if cand.default_checked else Qt.CheckState.Unchecked,
+                )
+                child.setText(0, cand.path.name)
+                child.setText(1, cand.details)
+                child.setText(2, format_size(cand.size) if cand.size > 0 else "—")
+                child.setText(3, str(cand.path))
+                child.setToolTip(3, str(cand.path))
+                child.setTextAlignment(
+                    2, int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                )
+                self._item_to_cand[id(child)] = cand
+
+            parent_item.setExpanded(True)
+        self.tree.blockSignals(False)
+
+    def _iter_children(self):
+        for i in range(self.tree.topLevelItemCount()):
+            p = self.tree.topLevelItem(i)
+            for j in range(p.childCount()):
+                yield p, p.child(j)
+
+    def checked_candidates(self) -> list[CleanCandidate]:
+        out: list[CleanCandidate] = []
+        for _p, ch in self._iter_children():
+            if ch.checkState(0) == Qt.CheckState.Checked:
+                cand = self._item_to_cand.get(id(ch))
+                if cand is not None:
+                    out.append(cand)
+        return out
+
+    def select_safe_items(self):
+        self.tree.blockSignals(True)
+        for _p, ch in self._iter_children():
+            cand = self._item_to_cand.get(id(ch))
+            if cand is not None:
+                ch.setCheckState(
+                    0,
+                    Qt.CheckState.Checked
+                    if cand.category in {"empty_dir", "os_junk"}
+                    else Qt.CheckState.Unchecked,
+                )
+        self.tree.blockSignals(False)
+        self._update_button_states()
+
+    def uncheck_all(self):
+        self.tree.blockSignals(True)
+        for _p, ch in self._iter_children():
+            ch.setCheckState(0, Qt.CheckState.Unchecked)
+        self.tree.blockSignals(False)
+        self._update_button_states()
+
+    def _update_button_states(self, *_args):
+        has_items = self.tree.topLevelItemCount() > 0
+        checked = self.checked_candidates()
+        busy = bool(
+            (self.scan_worker and self.scan_worker.isRunning())
+            or (self.exec_worker and self.exec_worker.isRunning())
+        )
+        self.select_safe_btn.setEnabled(has_items and not busy)
+        self.uncheck_btn.setEnabled(bool(checked) and not busy)
+        self.clean_btn.setEnabled(bool(checked) and not busy)
+        if checked:
+            sz = sum(max(0, c.size) for c in checked)
+            sz_txt = f" ({format_size(sz)})" if sz > 0 else ""
+            self.clean_btn.setText(f"Clean {len(checked)} Item(s){sz_txt}...")
+        else:
+            self.clean_btn.setText("Clean Checked...")
+
+    def _show_tree_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        cand = self._item_to_cand.get(id(item))
+        if cand is None:
+            return
+        menu = QMenu(self)
+        open_act = QAction("Open in File Manager", menu)
+        open_act.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
+        open_act.triggered.connect(lambda: reveal_file_in_file_manager(cand.path))
+        menu.addAction(open_act)
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _on_clean_checked(self):
+        checked = self.checked_candidates()
+        if not checked or (self.exec_worker and self.exec_worker.isRunning()):
+            return
+        n_empty = sum(1 for c in checked if c.category == "empty_dir")
+        n_junk = sum(1 for c in checked if c.category == "os_junk")
+        n_orphan = sum(1 for c in checked if c.category == "orphan_dir")
+        parts = []
+        if n_empty:
+            parts.append(f"• {n_empty} strictly empty folder(s) (moved to System Trash)")
+        if n_junk:
+            parts.append(f"• {n_junk} OS junk file(s) (moved to System Trash)")
+        if n_orphan:
+            parts.append(f"• {n_orphan} orphan folder(s) (moved to System Trash)")
+        ans = QMessageBox.question(
+            self,
+            "Confirm Clean Folders",
+            "Clean the following checked items?\n\n"
+            + "\n".join(parts)
+            + "\n\nAudio files are never touched. Press Ctrl+Z anytime to undo.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        root_p = Path(self.root_edit.text().strip()).expanduser()
+        self.progress_bar.setRange(0, len(checked))
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+        self.status_lbl.setText(f"Cleaning {len(checked)} item(s)...")
+        self._last_protected = [root_p] if root_p.is_dir() else []
+        self.exec_worker = CleanExecuteWorker(checked, protected_roots=self._last_protected)
+        self.exec_worker.progress.connect(
+            lambda cur, tot, name: (
+                self.progress_bar.setRange(0, max(1, tot)),
+                self.progress_bar.setValue(cur),
+                self.status_lbl.setText(f"Cleaning ({cur}/{tot}): {name}"),
+            )
+        )
+        self.exec_worker.finished_clean.connect(self._on_clean_finished)
+        self.exec_worker.start()
+        self._update_button_states()
+
+    def _cleanup_exec_worker(self):
+        if self.exec_worker is not None:
+            self.exec_worker.wait(3000)
+            self.exec_worker.deleteLater()
+            self.exec_worker = None
+
+    def _on_clean_finished(
+        self,
+        trashed_pairs: list,
+        removed_empty_dirs: list,
+        errors: list,
+    ):
+        self._cleanup_exec_worker()
+        self.progress_bar.setVisible(False)
+        cleaned_paths = {orig for orig, _ in trashed_pairs} | set(removed_empty_dirs)
+        if cleaned_paths:
+            self.clean_committed.emit(
+                trashed_pairs,
+                removed_empty_dirs,
+                [str(p) for p in getattr(self, "_last_protected", [])],
+            )
+            self.tree.blockSignals(True)
+            for i in range(self.tree.topLevelItemCount() - 1, -1, -1):
+                p_item = self.tree.topLevelItem(i)
+                for j in range(p_item.childCount() - 1, -1, -1):
+                    ch = p_item.child(j)
+                    cand = self._item_to_cand.get(id(ch))
+                    if cand is not None and (
+                        str(cand.path) in cleaned_paths or not cand.path.exists()
+                    ):
+                        self._item_to_cand.pop(id(ch), None)
+                        p_item.removeChild(ch)
+                if p_item.childCount() == 0:
+                    self.tree.takeTopLevelItem(i)
+            self.tree.blockSignals(False)
+
+        if removed_empty_dirs:
+            msg = (
+                f"Moved {len(trashed_pairs)} item(s) to System Trash and "
+                f"removed {len(removed_empty_dirs)} empty folder(s) (Ctrl+Z to undo)."
+            )
+        else:
+            msg = f"Moved {len(trashed_pairs)} item(s) to System Trash (Ctrl+Z to undo)."
+        if errors:
+            self.status_lbl.setText(f"{msg} · {len(errors)} warning(s)")
+            QMessageBox.warning(
+                self, "Folder Cleaner Warnings", "\n".join(errors[:10])
+            )
+        else:
+            self.status_lbl.setText(msg)
+        self._update_button_states()
+
+    def closeEvent(self, event: QCloseEvent):
+        self._save_options()
+        if self.scan_worker and self.scan_worker.isRunning():
+            self.scan_worker.cancel()
+            self.scan_worker.wait(3000)
+        self._cleanup_scan_worker()
+        if self.exec_worker and self.exec_worker.isRunning():
+            self.exec_worker.cancel()
+            self.exec_worker.wait(3000)
+        self._cleanup_exec_worker()
+        super().closeEvent(event)
+
+
 class ShortcutCheatsheetDialog(QDialog):
     """Searchable keyboard shortcuts & mouse-gesture cheatsheet for Riffle."""
 
@@ -3403,6 +4738,8 @@ class ShortcutCheatsheetDialog(QDialog):
         ("Tagging & Editing", "Ctrl+Y / Ctrl+Shift+Z", "Redo last undone action"),
         ("Organizing & Files", "Ctrl+R", "Tag → File (Preview & Pattern editor)"),
         ("Organizing & Files", "Ctrl+Shift+T", "Quick Tag → File (runs saved pattern; pauses on warnings)"),
+        ("Organizing & Files", "Ctrl+Shift+D", "Find Duplicate Songs (tag+duration & exact SHA-256)"),
+        ("Organizing & Files", "Ctrl+Shift+K", "Clean Junk & Empty Folders (safety-first, OS Trash + Undo)"),
         ("Organizing & Files", "Delete", "Remove selected song(s) from main list (keeps files on disk)"),
         ("Organizing & Files", "Ctrl+Delete", "Move selected song(s) to System Trash"),
         ("Selection & Crate", "Drag unselected row", "Sweep-select multiple songs in the main list"),
@@ -4279,6 +5616,13 @@ class PlaylistPathEditorDialog(QDialog):
         self.new_prefix_combo.activated.connect(self._on_new_prefix_activated)
         self.new_prefix_combo.currentTextChanged.connect(self._refresh_preview)
 
+        pick_dir_btn = QPushButton()
+        pick_dir_btn.setAutoDefault(False)
+        pick_dir_btn.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
+        pick_dir_btn.setToolTip("Browse Folder...")
+        pick_dir_btn.setFixedWidth(30)
+        pick_dir_btn.clicked.connect(self._pick_new_prefix_folder)
+
         self.save_new_prefix_btn = QPushButton("Save")
         self.save_new_prefix_btn.setAutoDefault(False)
         self.save_new_prefix_btn.setToolTip("Save this prefix to the dropdown list")
@@ -4289,15 +5633,10 @@ class PlaylistPathEditorDialog(QDialog):
         self.del_new_prefix_btn.clicked.connect(self._remove_new_prefix)
 
         new_prefix_row.addWidget(self.new_prefix_combo, 1)
+        new_prefix_row.addWidget(pick_dir_btn)
         new_prefix_row.addWidget(self.save_new_prefix_btn)
         new_prefix_row.addWidget(self.del_new_prefix_btn)
-        rg_layout.addLayout(new_prefix_row, 1, 1)
-
-        pick_dir_btn = QPushButton("Browse Folder...")
-        pick_dir_btn.setAutoDefault(False)
-        pick_dir_btn.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
-        pick_dir_btn.clicked.connect(self._pick_new_prefix_folder)
-        rg_layout.addWidget(pick_dir_btn, 1, 2)
+        rg_layout.addLayout(new_prefix_row, 1, 1, 1, 2)
 
         self._reload_prefix_combos(
             keep_old=self.settings.value("pl_edit_last_old_prefix", "", type=str),
@@ -6516,7 +7855,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, settings: Optional[QSettings] = None):
         super().__init__()
-        self.setWindowTitle("Riffle 1.3.2")
+        self.setWindowTitle(f"Riffle {__version__}")
         self._restoring_ui = True
         self.resize(1380, 800)
 
@@ -6784,7 +8123,7 @@ class MainWindow(QMainWindow):
         f_grid.addWidget(_rlabel("Year:"), 1, 6)
         f_grid.addWidget(_range_box(self.year_from_edit, self.year_to_edit), 1, 7)
 
-        # Row 2: Decades Strip + More Filters Toggle + Clear Filters
+        # Row 2: Decades (Cols 1-4) | Clean Folders + Find Duplicates aligned with Format (Col 5) | More Filters + Clear (Cols 6-7)
         decade_strip = QWidget()
         decade_row = QHBoxLayout(decade_strip)
         decade_row.setContentsMargins(0, 0, 0, 0)
@@ -6798,21 +8137,52 @@ class MainWindow(QMainWindow):
             )
             self._decade_buttons.append((btn, y1, y2))
             decade_row.addWidget(btn)
-
         decade_row.addStretch()
+
+        tools_strip = QWidget()
+        tools_row = QHBoxLayout(tools_strip)
+        tools_row.setContentsMargins(0, 0, 0, 0)
+        tools_row.setSpacing(4)
+
+        self.clean_folders_btn = QPushButton("Clean Folders")
+        self.clean_folders_btn.setIcon(
+            ui_icon("edit-clear", QStyle.StandardPixmap.SP_DialogResetButton)
+        )
+        self.clean_folders_btn.setToolTip(
+            "Safety-first Junk & Empty Folder Cleaner (Ctrl+Shift+K)"
+        )
+        self.clean_folders_btn.clicked.connect(self.open_folder_cleaner_dialog)
+        tools_row.addWidget(self.clean_folders_btn)
+
+        self.find_dups_btn = QPushButton("Find Duplicates")
+        self.find_dups_btn.setIcon(
+            ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView)
+        )
+        self.find_dups_btn.setToolTip("Find and clean up duplicate songs (Ctrl+Shift+D)")
+        self.find_dups_btn.clicked.connect(self.open_find_duplicates_dialog)
+        tools_row.addWidget(self.find_dups_btn)
+        tools_row.addStretch()
+
+        right_strip = QWidget()
+        right_row = QHBoxLayout(right_strip)
+        right_row.setContentsMargins(0, 0, 0, 0)
+        right_row.setSpacing(4)
+        right_row.addStretch()
 
         self.more_filters_btn = QPushButton("More Filters ▸")
         self.more_filters_btn.setCheckable(True)
         self.more_filters_btn.toggled.connect(self._on_toggle_more_filters)
-        decade_row.addWidget(self.more_filters_btn)
+        right_row.addWidget(self.more_filters_btn)
 
         clear_btn = QPushButton("Clear All Filters")
         clear_btn.setIcon(ui_icon("window-close", QStyle.StandardPixmap.SP_DialogCloseButton))
         clear_btn.clicked.connect(self.clear_filters)
-        decade_row.addWidget(clear_btn)
+        right_row.addWidget(clear_btn)
 
         f_grid.addWidget(_rlabel("Decades:"), 2, 0)
-        f_grid.addWidget(decade_strip, 2, 1, 1, 7)
+        f_grid.addWidget(decade_strip, 2, 1, 1, 4)
+        f_grid.addWidget(tools_strip, 2, 5, 1, 1)
+        f_grid.addWidget(right_strip, 2, 6, 1, 2)
 
         # Row 3: Thin Separator Line (visible when More Filters is expanded)
         more_divider = QFrame()
@@ -6840,16 +8210,35 @@ class MainWindow(QMainWindow):
 
         # Row 5 (More Filters): Quality | Bitrate | Comment | Audit
         self.audio_spec_combo = QComboBox()
+        self.audio_spec_combo.addItem("ALL")
+        self.audio_spec_combo.insertSeparator(self.audio_spec_combo.count())
         self.audio_spec_combo.addItems(
             [
-                "ALL",
                 "Lossless Only",
                 "Hi-Res / DSD Only",
                 "Lossy Only",
                 "DSD (.dsf / .dff)",
+            ]
+        )
+        self.audio_spec_combo.insertSeparator(self.audio_spec_combo.count())
+        self.audio_spec_combo.addItems(
+            [
+                "32-bit",
                 "24-bit+",
+                "24-bit",
                 "16-bit",
+            ]
+        )
+        self.audio_spec_combo.insertSeparator(self.audio_spec_combo.count())
+        self.audio_spec_combo.addItems(
+            [
+                "352.8+ kHz (DXD)",
+                "192+ kHz",
+                "192 kHz",
+                "176.4 kHz",
+                "96 kHz",
                 "88.2+ kHz (Hi-Res)",
+                "88.2 kHz",
                 "48 kHz",
                 "44.1 kHz",
             ]
@@ -7021,14 +8410,15 @@ class MainWindow(QMainWindow):
         )
 
         header = self.table.horizontalHeader()
+        header.setMinimumSectionSize(20)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionsMovable(True)
-        header.setStretchLastSection(True)
+        header.setStretchLastSection(False)
         header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         header.customContextMenuRequested.connect(self._show_header_menu)
 
         self._default_table_widths = {
-            0: 44,   # #
+            0: 36,   # #
             1: 190,  # Title
             2: 140,  # Artist
             3: 160,  # Album
@@ -7214,7 +8604,7 @@ class MainWindow(QMainWindow):
         self.all_tags_act.setIcon(
             ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
         )
-        self.all_tags_act.triggered.connect(self.open_all_tags_dialog)
+        self.all_tags_act.triggered.connect(lambda: self.open_all_tags_dialog())
 
         self.replaygain_act = QAction("ReplayGain Scanner...\tCtrl+Shift+R", actions_menu)
         self.replaygain_act.setIcon(
@@ -7222,8 +8612,22 @@ class MainWindow(QMainWindow):
         )
         self.replaygain_act.triggered.connect(self.open_replaygain_dialog)
 
+        self.find_dups_act = QAction("Find Duplicates...\tCtrl+Shift+D", actions_menu)
+        self.find_dups_act.setIcon(
+            ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView)
+        )
+        self.find_dups_act.triggered.connect(self.open_find_duplicates_dialog)
+
+        self.clean_folders_act = QAction("Clean Junk / Empty Folders...\tCtrl+Shift+K", actions_menu)
+        self.clean_folders_act.setIcon(
+            ui_icon("edit-clear", QStyle.StandardPixmap.SP_DialogResetButton)
+        )
+        self.clean_folders_act.triggered.connect(self.open_folder_cleaner_dialog)
+
         actions_menu.addAction(self.all_tags_act)
         actions_menu.addAction(self.replaygain_act)
+        actions_menu.addAction(self.find_dups_act)
+        actions_menu.addAction(self.clean_folders_act)
         actions_menu.addSeparator()
         actions_menu.addAction(self.copy_files_act)
         actions_menu.addAction(self.move_files_act)
@@ -7318,6 +8722,12 @@ class MainWindow(QMainWindow):
 
         rg_shortcut = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
         rg_shortcut.activated.connect(self.open_replaygain_dialog)
+
+        dups_shortcut = QShortcut(QKeySequence("Ctrl+Shift+D"), self)
+        dups_shortcut.activated.connect(self.open_find_duplicates_dialog)
+
+        clean_shortcut = QShortcut(QKeySequence("Ctrl+Shift+K"), self)
+        clean_shortcut.activated.connect(self.open_folder_cleaner_dialog)
 
         all_tags_shortcut = QShortcut(QKeySequence("Ctrl+E"), self)
         all_tags_shortcut.activated.connect(self.open_all_tags_dialog)
@@ -7474,9 +8884,10 @@ class MainWindow(QMainWindow):
             and saved_hdr_cols == len(TrackTableModel.COLUMNS)
         ):
             header.restoreState(hdr_state)
+        header.setMinimumSectionSize(20)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionsMovable(True)
-        header.setStretchLastSection(True)
+        header.setStretchLastSection(False)
 
         saved_t_widths = self._decode_width_map(
             self.settings.value("table_col_widths_v2", "", type=str)
@@ -8264,7 +9675,7 @@ class MainWindow(QMainWindow):
         self.lookup_track_on_web(track, provider, custom_template=custom_template)
 
     def open_google_search_customizer(self, track: Optional[Track] = None):
-        target = track if track is not None else self.current_or_first_selected_track()
+        target = track if isinstance(track, Track) else self.current_or_first_selected_track()
         dlg = GoogleSearchDialog(
             settings=self.settings,
             sample_track=target,
@@ -8855,6 +10266,131 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Export Error", f"Could not save image:\n{exc}")
 
+    def open_folder_cleaner_dialog(self):
+        initial_root = self.library_root or self.folder_edit.text().strip()
+        dlg = FolderCleanerDialog(
+            initial_root=initial_root,
+            settings=self.settings,
+            undo_cb=self.undo_last_action,
+            redo_cb=self.redo_last_action,
+            parent=self,
+        )
+        dlg.clean_committed.connect(self._on_folder_clean_committed)
+        dlg.exec()
+
+    def _on_folder_clean_committed(
+        self,
+        trashed_pairs: list,
+        removed_empty_dirs: list,
+        protected_roots: list,
+    ):
+        if not trashed_pairs and not removed_empty_dirs:
+            return
+        total = len(trashed_pairs) + len(removed_empty_dirs)
+        self._record_undo(
+            FolderCleanAction(
+                label=f"Clean Folders ({total} item(s))",
+                trashed_pairs=list(trashed_pairs),
+                removed_empty_dirs=list(removed_empty_dirs),
+                protected_roots=list(protected_roots),
+            )
+        )
+        self.statusBar().showMessage(
+            f"Cleaned {len(trashed_pairs)} trashed item(s) and "
+            f"{len(removed_empty_dirs)} empty folder(s) (Ctrl+Z to undo).",
+            4000,
+        )
+
+    def open_find_duplicates_dialog(self):
+        all_active = self.model.active_tracks()
+        if len(all_active) < 2:
+            QMessageBox.information(
+                self,
+                "Not Enough Songs",
+                "Scan a folder or drop at least 2 songs into Riffle before searching for duplicates.",
+            )
+            return
+        filtered_active: list[Track] = []
+        for r in range(self.proxy.rowCount()):
+            src_row = self.proxy.mapToSource(self.proxy.index(r, 0)).row()
+            t = self.model.track_at(src_row)
+            if t is not None and not self.model.is_trashed(t.abs_path):
+                filtered_active.append(t)
+
+        lib_path = Path(self.library_root) if self.library_root else None
+        dlg = FindDuplicatesDialog(
+            all_tracks=all_active,
+            filtered_tracks=filtered_active,
+            settings=self.settings,
+            library_root=lib_path,
+            play_track_cb=self._play_track_in_preview,
+            stop_player_cb=self.player_bar.stop_and_hide,
+            release_player_cb=self._release_player_if_affected,
+            undo_cb=self.undo_last_action,
+            redo_cb=self.redo_last_action,
+            parent=self,
+        )
+        dlg.tracks_trashed.connect(self._on_dups_trashed)
+        dlg.tracks_removed_from_list.connect(self._on_dups_removed_from_list)
+        self._active_dup_dlg = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._active_dup_dlg = None
+
+    def _on_dups_trashed(
+        self,
+        trashed_paths: list[str],
+        trashed_pairs: Optional[list[tuple[str, str]]] = None,
+        prune_empty: bool = False,
+        protected_roots: Optional[list[str]] = None,
+    ):
+        if not trashed_paths:
+            return
+        removed = set(trashed_paths)
+        self.model.mark_trashed_paths(removed)
+        self.crate_panel.remove_by_paths(removed)
+        if trashed_pairs:
+            self._record_undo(
+                TrashFilesAction(
+                    label=f"Move {len(trashed_pairs)} duplicate(s) to Trash",
+                    trashed_pairs=list(trashed_pairs),
+                    prune_empty=bool(prune_empty),
+                    protected_roots=list(protected_roots or []),
+                )
+            )
+        self.table.viewport().update()
+        self.update_stats()
+        self._refresh_artwork_panel()
+        self.statusBar().showMessage(
+            f"Moved {len(trashed_paths)} duplicate file(s) to System Trash (Ctrl+Z to restore).",
+            4000,
+        )
+
+    def _on_dups_removed_from_list(self, removed_paths: list[str]):
+        if not removed_paths:
+            return
+        path_set = set(removed_paths)
+        before = self.model.all_tracks()
+        after = [t for t in before if t.abs_path not in path_set]
+        if len(after) == len(before):
+            return
+        self._record_undo(
+            MainListSnapshotAction(
+                label=f"Remove {len(before) - len(after)} duplicate(s) from list",
+                before=before,
+                after=after,
+            )
+        )
+        self.model.set_tracks(after)
+        self._refresh_filter_combos_from_model()
+        self.proxy.invalidate()
+        self.update_stats()
+        self.statusBar().showMessage(
+            f"Removed {len(before) - len(after)} song(s) from list (files untouched; Ctrl+Z to undo).",
+            4000,
+        )
+
     def open_replaygain_dialog(self):
         tracks = [t for t in self.selected_tracks() if not self.model.is_trashed(t.abs_path)]
         if not tracks:
@@ -8980,20 +10516,9 @@ class MainWindow(QMainWindow):
             for trk in tracks:
                 prev_map: dict[str, str] = {}
                 for field_name in tag_changes:
-                    if field_name in ("date", "year"):
-                        prev_map[field_name] = trk.raw_date or (
-                            str(trk.year) if trk.year is not None else ""
-                        )
-                    elif field_name == "track_num":
-                        prev_map[field_name] = (
-                            str(trk.track_num) if trk.track_num is not None else ""
-                        )
-                    elif field_name == "disc_num":
-                        prev_map[field_name] = (
-                            str(trk.disc_num) if trk.disc_num is not None else ""
-                        )
-                    else:
-                        prev_map[field_name] = str(getattr(trk, field_name, "") or "")
+                    prev_map[field_name] = TrackTableModel._field_value_for_track(
+                        trk, field_name
+                    )
                 before_tags[trk.abs_path] = prev_map
                 after_tags[trk.abs_path] = dict(tag_changes)
             self._pending_undo_action = TagEditAction(
@@ -9321,6 +10846,147 @@ class MainWindow(QMainWindow):
             self.apply_filters()
             self._refresh_artwork_panel()
             self.statusBar().showMessage(f"{verb}: {action.label}", 3500)
+            self._refresh_undo_buttons()
+            return
+
+        if isinstance(action, FolderCleanAction):
+            if is_undo:
+                restored_cnt = 0
+                errs: list[str] = []
+                # Recreate removed empty dirs first (shallowest first)
+                for d_str in sorted(action.removed_empty_dirs, key=lambda s: len(Path(s).parts)):
+                    try:
+                        Path(d_str).mkdir(parents=True, exist_ok=True)
+                        restored_cnt += 1
+                    except OSError as exc:
+                        errs.append(f"{Path(d_str).name}: {exc}")
+                # Restore trashed OS junk / orphan dirs
+                for orig_p, trash_p in reversed(action.trashed_pairs):
+                    try:
+                        restore_from_trash(orig_p, trash_p)
+                        restored_cnt += 1
+                    except Exception as exc:
+                        errs.append(f"{Path(orig_p).name}: {exc}")
+                if errs:
+                    QMessageBox.warning(
+                        self, "Undo Clean Warnings", "\n".join(errs[:10])
+                    )
+                else:
+                    self.statusBar().showMessage(
+                        f"Undo: restored {restored_cnt} cleaned item(s).", 4000
+                    )
+            else:
+                new_pairs: list[tuple[str, str]] = []
+                errs = []
+                for orig_p, _old_trash in action.trashed_pairs:
+                    if not Path(orig_p).exists():
+                        continue
+                    ok, loc_str = move_path_to_trash(orig_p)
+                    if ok:
+                        if loc_str:
+                            new_pairs.append((orig_p, loc_str))
+                    else:
+                        errs.append(f"{Path(orig_p).name}: Could not move back to Trash")
+                if new_pairs:
+                    action.trashed_pairs = new_pairs
+                # Re-remove empty dirs deepest first
+                for d_str in sorted(
+                    action.removed_empty_dirs, key=lambda s: len(Path(s).parts), reverse=True
+                ):
+                    dp = Path(d_str)
+                    try:
+                        if dp.is_dir() and not dp.is_symlink() and next(dp.iterdir(), None) is None:
+                            ok, _ = move_path_to_trash(dp)
+                            if not ok:
+                                dp.rmdir()
+                    except OSError as exc:
+                        errs.append(f"{dp.name}: {exc}")
+                if errs:
+                    QMessageBox.warning(
+                        self, "Redo Clean Warnings", "\n".join(errs[:10])
+                    )
+                else:
+                    self.statusBar().showMessage(f"Redo: {action.label}", 4000)
+            self._refresh_undo_buttons()
+            return
+
+        if isinstance(action, TrashFilesAction):
+            if is_undo:
+                restored_paths: set[str] = set()
+                errs: list[str] = []
+                for orig_p, trash_p in reversed(action.trashed_pairs):
+                    try:
+                        restore_from_trash(orig_p, trash_p)
+                        restored_paths.add(orig_p)
+                    except Exception as exc:
+                        errs.append(f"{Path(orig_p).name}: {exc}")
+                if restored_paths:
+                    self.model.unmark_trashed_paths(restored_paths)
+                    dup_dlg = getattr(self, "_active_dup_dlg", None)
+                    if dup_dlg is not None:
+                        dup_dlg.unmark_paths_restored_in_tree(restored_paths)
+                    self.table.viewport().update()
+                    self.update_stats()
+                    self._refresh_artwork_panel()
+                if errs:
+                    QMessageBox.warning(
+                        self,
+                        "Restore Warnings",
+                        f"Restored: {len(restored_paths)}  |  Failed: {len(errs)}\n\n"
+                        + "\n".join(errs[:10]),
+                    )
+                else:
+                    self.statusBar().showMessage(
+                        f"Undo: restored {len(restored_paths)} song(s) from Trash.", 4000
+                    )
+            else:
+                tracks_by_p = {t.abs_path: t for t in self.model.all_tracks()}
+                affected = [
+                    tracks_by_p[orig_p]
+                    for orig_p, _ in action.trashed_pairs
+                    if orig_p in tracks_by_p
+                ]
+                self._release_player_if_affected(affected)
+                new_pairs: list[tuple[str, str]] = []
+                retrashed: set[str] = set()
+                errs = []
+                for orig_p, _old_trash_p in action.trashed_pairs:
+                    ok, new_loc = QFile.moveToTrash(orig_p)
+                    if ok:
+                        retrashed.add(orig_p)
+                        loc_str = str(new_loc) if new_loc else ""
+                        if not loc_str or not Path(loc_str).exists():
+                            loc_str = _locate_trashed_file(Path(orig_p))
+                        if loc_str:
+                            new_pairs.append((orig_p, loc_str))
+                    else:
+                        errs.append(f"{Path(orig_p).name}: Could not move back to Trash")
+                if new_pairs:
+                    action.trashed_pairs = new_pairs
+                if retrashed:
+                    self.model.mark_trashed_paths(retrashed)
+                    self.crate_panel.remove_by_paths(retrashed)
+                    dup_dlg = getattr(self, "_active_dup_dlg", None)
+                    if dup_dlg is not None:
+                        dup_dlg._mark_paths_trashed_in_tree(retrashed)
+                    if action.prune_empty:
+                        prune_empty_dirs(
+                            [Path(p).parent for p in retrashed],
+                            protected_roots=[Path(r) for r in action.protected_roots if r],
+                        )
+                    self.table.viewport().update()
+                    self.update_stats()
+                    self._refresh_artwork_panel()
+                if errs:
+                    QMessageBox.warning(
+                        self,
+                        "Redo Trash Warnings",
+                        "\n".join(errs[:10]),
+                    )
+                else:
+                    self.statusBar().showMessage(
+                        f"Redo: moved {len(retrashed)} song(s) back to Trash.", 4000
+                    )
             self._refresh_undo_buttons()
             return
 
@@ -9717,7 +11383,7 @@ class MainWindow(QMainWindow):
                 self, "Busy", "Wait for the current tag or file operation to finish."
             )
             return
-        target = track if track is not None else self.current_or_first_selected_track()
+        target = track if isinstance(track, Track) else self.current_or_first_selected_track()
         if target is None or self.model.is_trashed(target.abs_path):
             QMessageBox.information(self, "No Song Selected", "Select a song first to inspect or edit all tags.")
             return
@@ -10063,17 +11729,33 @@ class MainWindow(QMainWindow):
         if len(tracks) > 6:
             preview_names += f"\n… and {len(tracks) - 6} more"
 
-        ans = QMessageBox.question(
-            self,
-            "Move Songs to Trash",
-            f"Move <b>{len(tracks)}</b> song(s) (<b>{format_size(total_bytes)}</b>) to Trash?\n\n"
-            f"{preview_names}\n\n"
-            "You can restore them manually from your system Trash.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Move Songs to Trash")
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(
+            f"Move <b>{len(tracks)}</b> song(s) (<b>{format_size(total_bytes)}</b>) to Trash?<br><br>"
+            f"{html.escape(preview_names).replace(chr(10), '<br>')}<br><br>"
+            "You can undo this with <b>Ctrl+Z</b> (restores files and any deleted empty folders) "
+            "or restore manually from your system Trash."
         )
-        if ans != QMessageBox.StandardButton.Yes:
+        prune_cb = QCheckBox("Delete parent folders if they become 100% empty")
+        prune_cb.setToolTip(
+            "Strictly removes only 100% empty folders — never touches your library root, "
+            "home folder, mount points, or folders with remaining files."
+        )
+        prune_cb.setChecked(self.settings.value("trash_prune_empty", False, type=bool))
+        box.setCheckBox(prune_cb)
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if box.exec() != QMessageBox.StandardButton.Yes:
             return
+
+        self._pending_trash_prune_empty = prune_cb.isChecked()
+        self.settings.setValue("trash_prune_empty", self._pending_trash_prune_empty)
+        self.settings.sync()
 
         if self.trash_worker and self.trash_worker.isRunning():
             return
@@ -10113,10 +11795,32 @@ class MainWindow(QMainWindow):
             self._trash_prog.deleteLater()
             self._trash_prog = None
 
+        trashed_pairs = (
+            list(self.trash_worker.trashed_pairs) if self.trash_worker is not None else []
+        )
+        prune_empty = bool(getattr(self, "_pending_trash_prune_empty", False))
+        protected = [Path(self.library_root)] if self.library_root else []
+        pruned_dirs: list[Path] = []
         if trashed_paths:
             self._on_tracks_trashed(trashed_paths)
+            if prune_empty:
+                pruned_dirs = prune_empty_dirs(
+                    [Path(p).parent for p in trashed_paths],
+                    protected_roots=protected,
+                )
+            if trashed_pairs:
+                self._record_undo(
+                    TrashFilesAction(
+                        label=f"Move {len(trashed_pairs)} song(s) to Trash",
+                        trashed_pairs=trashed_pairs,
+                        prune_empty=prune_empty,
+                        protected_roots=[str(p) for p in protected],
+                    )
+                )
 
         summary = f"Moved to Trash: {trashed}"
+        if pruned_dirs:
+            summary += f"  |  Removed {len(pruned_dirs)} empty folder(s)"
         if failed:
             summary += f"  |  Failed: {failed}"
         if errors:

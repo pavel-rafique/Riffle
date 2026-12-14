@@ -690,7 +690,7 @@ class TestHeadlessUI4ColGridAndMultiColumnCrate(unittest.TestCase):
                     break
 
             with patch.object(
-                QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
+                QMessageBox, "exec", return_value=QMessageBox.StandardButton.Yes
             ):
                 win.trash_selected_tracks()
                 while win.trash_worker and win.trash_worker.isRunning():
@@ -3715,6 +3715,350 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertAlmostEqual(gain_db, 6.0, places=2)
             self.assertAlmostEqual(pk, 0.8, places=4)
             bar.close()
+            win.close()
+
+    def test_track_and_disc_num_total_edit_undo_redo(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f = root / "track.wav"
+            _write_silent_wav(f, seconds=1)
+            trk0 = atomic_update_track_tags(
+                read_track_metadata(f, root),
+                {"title": "Song", "track_num": "4/10", "disc_num": "1/2"},
+                root,
+            )
+            self.assertEqual(trk0.track_num, 4)
+            self.assertEqual(trk0.track_total, 10)
+            self.assertEqual(trk0.disc_num, 1)
+            self.assertEqual(trk0.disc_total, 2)
+
+            win = MainWindow()
+            win.library_root = str(root)
+            win.model.set_tracks([trk0])
+            app.processEvents()
+
+            # Display & Edit roles both show 4/10 and 1/2
+            self.assertEqual(
+                win.model.data(win.model.index(0, 0), Qt.ItemDataRole.DisplayRole), "4/10"
+            )
+            self.assertEqual(
+                win.model.data(win.model.index(0, 0), Qt.ItemDataRole.EditRole), "4/10"
+            )
+            self.assertEqual(
+                win.model.data(win.model.index(0, 15), Qt.ItemDataRole.DisplayRole), "1/2"
+            )
+
+            # 1. Edit Track # from "4/10" -> "5" (must remove /10, not resurrect it)
+            win._start_metadata_write([trk0], "Saving #", tag_changes={"track_num": "5"})
+            if win.meta_worker is not None:
+                win.meta_worker.wait(5000)
+            app.processEvents()
+            r1 = read_track_metadata(f, root)
+            self.assertEqual((r1.track_num, r1.track_total), (5, None))
+            self.assertEqual(
+                win.model.data(win.model.index(0, 0), Qt.ItemDataRole.DisplayRole), "5"
+            )
+
+            # 2. Undo restores "4/10"
+            win.undo_last_action()
+            if win._undo_meta_worker is not None:
+                win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            r2 = read_track_metadata(f, root)
+            self.assertEqual((r2.track_num, r2.track_total), (4, 10))
+            self.assertEqual(
+                win.model.data(win.model.index(0, 0), Qt.ItemDataRole.DisplayRole), "4/10"
+            )
+
+            # 3. Redo reapplies "5" (without /10)
+            win.redo_last_action()
+            if win._undo_meta_worker is not None:
+                win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            r3 = read_track_metadata(f, root)
+            self.assertEqual((r3.track_num, r3.track_total), (5, None))
+
+            # 4. Edit Disc # from "1/2" -> "2" -> Undo restores "1/2" -> Redo restores "2"
+            win._start_metadata_write([r3], "Saving Disc #", tag_changes={"disc_num": "2"})
+            if win.meta_worker is not None:
+                win.meta_worker.wait(5000)
+            app.processEvents()
+            d1 = read_track_metadata(f, root)
+            self.assertEqual((d1.disc_num, d1.disc_total), (2, None))
+
+            win.undo_last_action()
+            if win._undo_meta_worker is not None:
+                win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            d2 = read_track_metadata(f, root)
+            self.assertEqual((d2.disc_num, d2.disc_total), (1, 2))
+
+            win.redo_last_action()
+            if win._undo_meta_worker is not None:
+                win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            d3 = read_track_metadata(f, root)
+            self.assertEqual((d3.disc_num, d3.disc_total), (2, None))
+            win.close()
+
+    def test_duplicate_finder_modes_quality_ranking_and_dialog(self):
+        from riffle.app import FindDuplicatesDialog
+        from riffle.duplicates import find_duplicates, track_quality_key
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create two byte-identical WAV files and one different WAV file
+            f_a = root / "copy_a.wav"
+            f_b = root / "copy_b.wav"
+            f_c = root / "other.wav"
+            _write_silent_wav(f_a, seconds=1)
+            f_b.write_bytes(f_a.read_bytes())
+            _write_silent_wav(f_c, seconds=2)
+
+            # Synthetic tracks to test all 4 modes & quality ranking cleanly
+            t_hires = Track(
+                abs_path=str(f_a), rel_path="copy_a.wav", title="Time", artist="Pink Floyd",
+                album_artist="", album="DSOTM", composer="", genre="Rock", language="",
+                comment="", year=1973, raw_date="1973", track_num=4, disc_num=1,
+                fmt="FLAC", is_lossless=True, is_hires=True, bitrate=2800,
+                sample_rate=96000, bit_depth=24, duration=413, size=f_a.stat().st_size,
+            )
+            t_mp3 = Track(
+                abs_path=str(f_b), rel_path="copy_b.wav", title="Time", artist="pink  floyd!",
+                album_artist="", album="DSOTM", composer="", genre="Rock", language="",
+                comment="", year=1973, raw_date="1973", track_num=4, disc_num=1,
+                fmt="MP3", is_lossless=False, is_hires=False, bitrate=320,
+                sample_rate=44100, bit_depth=0, duration=415, size=f_b.stat().st_size,
+            )
+            t_live = Track(
+                abs_path=str(f_c), rel_path="other.wav", title="Time", artist="Pink Floyd",
+                album_artist="", album="Pulse Live", composer="", genre="Rock", language="",
+                comment="", year=1995, raw_date="1995", track_num=4, disc_num=1,
+                fmt="FLAC", is_lossless=True, is_hires=False, bitrate=950,
+                sample_rate=44100, bit_depth=16, duration=520, size=f_c.stat().st_size,
+            )
+
+            # 1. Quality ranking: Hi-Res FLAC > 320 MP3
+            self.assertGreater(track_quality_key(t_hires), track_quality_key(t_mp3))
+
+            # 2. artist_title (±3s) matches t_hires & t_mp3 (413s vs 415s), excludes t_live (520s)
+            g_at = find_duplicates([t_mp3, t_live, t_hires], mode="artist_title")
+            self.assertEqual(len(g_at), 1)
+            self.assertEqual(len(g_at[0].tracks), 2)
+            self.assertEqual(g_at[0].best_abs_path, t_hires.abs_path)
+
+            # 3. artist_album_title matches t_hires & t_mp3 (same album DSOTM)
+            g_aat = find_duplicates([t_mp3, t_live, t_hires], mode="artist_album_title")
+            self.assertEqual(len(g_aat), 1)
+            self.assertEqual(len(g_aat[0].tracks), 2)
+
+            # 4. title_duration (±3s) matches t_hires & t_mp3
+            g_td = find_duplicates([t_mp3, t_live, t_hires], mode="title_duration")
+            self.assertEqual(len(g_td), 1)
+
+            # 5. exact_sha256 matches f_a & f_b (byte-identical), excludes f_c
+            g_sha = find_duplicates([t_mp3, t_live, t_hires], mode="exact_sha256")
+            self.assertEqual(len(g_sha), 1)
+            self.assertEqual({t.abs_path for t in g_sha[0].tracks}, {str(f_a), str(f_b)})
+
+            # 6. Headless FindDuplicatesDialog + Auto-Select Lower Quality + Remove from List + Undo
+            win = MainWindow()
+            win.model.set_tracks([t_hires, t_mp3, t_live])
+            settings = QSettings(str(root / "dup.ini"), QSettings.Format.IniFormat)
+            dlg = FindDuplicatesDialog(
+                all_tracks=[t_hires, t_mp3, t_live],
+                filtered_tracks=[t_hires, t_mp3, t_live],
+                settings=settings,
+                parent=win,
+            )
+            dlg.tracks_removed_from_list.connect(win._on_dups_removed_from_list)
+            dlg.mode_combo.setCurrentIndex(dlg.mode_combo.findData("artist_title"))
+            dlg.start_scan()
+            if dlg.scan_worker is not None:
+                dlg.scan_worker.wait(5000)
+            app.processEvents()
+
+            self.assertEqual(dlg.tree.topLevelItemCount(), 1)
+            dlg.auto_select_lower_quality()
+            checked = dlg.checked_tracks()
+            self.assertEqual(len(checked), 1)
+            self.assertEqual(checked[0].abs_path, t_mp3.abs_path)
+
+            # Remove Checked from List updates MainWindow & is undoable
+            dlg.remove_checked_from_list()
+            app.processEvents()
+            self.assertEqual(len(win.model.all_tracks()), 2)
+            self.assertEqual(dlg.tree.topLevelItemCount(), 0)
+            win.undo_last_action()
+            app.processEvents()
+            self.assertEqual(len(win.model.all_tracks()), 3)
+            dlg.close()
+
+            # 7. Verify REAL Trash + Delete empty folders + Ctrl+Z Undo restores folder & file + Ctrl+Y Redo
+            sub_dir = root / "EmptyAfterTrash"
+            sub_dir.mkdir()
+            f_sub = sub_dir / "dup_sub.wav"
+            f_sub.write_bytes(f_a.read_bytes())
+            t_sub = dataclasses.replace(t_mp3, abs_path=str(f_sub), rel_path="EmptyAfterTrash/dup_sub.wav")
+            win.model.set_tracks([t_hires, t_sub])
+            dlg2 = FindDuplicatesDialog(
+                all_tracks=[t_hires, t_sub],
+                filtered_tracks=[t_hires, t_sub],
+                settings=settings,
+                library_root=root,
+                parent=win,
+            )
+            dlg2.tracks_trashed.connect(win._on_dups_trashed)
+            dlg2.prune_empty_cb.setChecked(True)
+            dlg2.start_scan()
+            if dlg2.scan_worker is not None:
+                dlg2.scan_worker.wait(5000)
+            app.processEvents()
+
+            # Run real TrashWorker -> triggers _on_trash_finished
+            dlg2.trash_worker = TrashWorker([t_sub])
+            dlg2.trash_worker.finished_trash.connect(dlg2._on_trash_finished)
+            dlg2.trash_worker.start()
+            dlg2.trash_worker.wait(5000)
+            app.processEvents()
+
+            self.assertFalse(f_sub.exists())
+            self.assertFalse(sub_dir.exists())  # empty folder pruned
+            self.assertTrue(root.exists())      # library root protected
+            self.assertTrue(win.model.is_trashed(str(f_sub)))
+            grp_item = dlg2.tree.topLevelItem(0)
+            trashed_child = grp_item.child(1)
+            self.assertTrue(trashed_child.text(0).startswith("[Moved to Trash] "))
+            dlg2.close()
+
+            # Ctrl+Z Undo recreates deleted empty folder & restores file from Trash
+            win.undo_last_action()
+            app.processEvents()
+            self.assertTrue(sub_dir.exists())
+            self.assertTrue(f_sub.exists())
+            self.assertFalse(win.model.is_trashed(str(f_sub)))
+
+            # Ctrl+Y Redo moves it back to Trash & prunes empty folder again
+            win.redo_last_action()
+            app.processEvents()
+            self.assertFalse(f_sub.exists())
+            self.assertFalse(sub_dir.exists())
+            self.assertTrue(win.model.is_trashed(str(f_sub)))
+
+            # Undo once more so TemporaryDirectory cleans up cleanly with nothing left in OS Trash
+            win.undo_last_action()
+            app.processEvents()
+            self.assertTrue(f_sub.exists())
+            win.close()
+
+    def test_folder_cleaner_categories_safety_and_undo_redo(self):
+        from riffle.app import FolderCleanerDialog
+        from riffle.cleaner import CleanExecuteWorker, scan_for_junk_and_empty
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Valid album folder: audio + cover.jpg + .DS_Store
+            valid_album = root / "Pink Floyd" / "DSOTM"
+            valid_album.mkdir(parents=True)
+            audio_f = valid_album / "01 Time.wav"
+            _write_silent_wav(audio_f, seconds=1)
+            cover_f = valid_album / "cover.jpg"
+            cover_f.write_bytes(b"fakejpg")
+            ds_f = valid_album / ".DS_Store"
+            ds_f.write_bytes(b"junk")
+
+            # 2. Strictly empty nested folder
+            empty_nested = root / "EmptyArtist" / "EmptyAlbum"
+            empty_nested.mkdir(parents=True)
+
+            # 3. Orphan (audio-less) folder with leftover non-audio files
+            orphan_dir = root / "OldMovedAlbum"
+            orphan_dir.mkdir()
+            (orphan_dir / "cover.jpg").write_bytes(b"oldart")
+            (orphan_dir / "album.nfo").write_text("info")
+
+            # Scan and verify strict safety rules
+            cands = scan_for_junk_and_empty(root)
+            by_cat = {}
+            for c in cands:
+                by_cat.setdefault(c.category, []).append(c)
+
+            self.assertEqual(len(by_cat.get("empty_dir", [])), 1)
+            self.assertEqual(by_cat["empty_dir"][0].path, root / "EmptyArtist")
+            self.assertTrue(by_cat["empty_dir"][0].default_checked)
+
+            self.assertEqual(len(by_cat.get("os_junk", [])), 1)
+            self.assertEqual(by_cat["os_junk"][0].path, ds_f)
+            self.assertTrue(by_cat["os_junk"][0].default_checked)
+
+            self.assertEqual(len(by_cat.get("orphan_dir", [])), 1)
+            self.assertEqual(by_cat["orphan_dir"][0].path, orphan_dir)
+            # Orphan folders MUST be unchecked by default for safety
+            self.assertFalse(by_cat["orphan_dir"][0].default_checked)
+
+            # Audio & valid album folder are NEVER flagged
+            flagged_paths = {c.path for c in cands}
+            self.assertNotIn(audio_f, flagged_paths)
+            self.assertNotIn(cover_f, flagged_paths)
+            self.assertNotIn(valid_album, flagged_paths)
+
+            # 4. Headless FolderCleanerDialog + clean safe items + Ctrl+Z Undo & Ctrl+Y Redo
+            win = MainWindow()
+            win.library_root = str(root)
+            settings = QSettings(str(root / "clean.ini"), QSettings.Format.IniFormat)
+            dlg = FolderCleanerDialog(
+                initial_root=str(root),
+                settings=settings,
+                undo_cb=win.undo_last_action,
+                redo_cb=win.redo_last_action,
+                parent=win,
+            )
+            dlg.clean_committed.connect(win._on_folder_clean_committed)
+            dlg.start_scan()
+            if dlg.scan_worker is not None:
+                dlg.scan_worker.wait(5000)
+            app.processEvents()
+
+            # Default checked = EmptyArtist + .DS_Store (NOT orphan_dir)
+            checked = dlg.checked_candidates()
+            self.assertEqual({c.category for c in checked}, {"empty_dir", "os_junk"})
+
+            # Execute clean
+            dlg._last_protected = [root]
+            dlg.exec_worker = CleanExecuteWorker(checked, protected_roots=[root])
+            dlg.exec_worker.finished_clean.connect(dlg._on_clean_finished)
+            dlg.exec_worker.start()
+            dlg.exec_worker.wait(5000)
+            app.processEvents()
+
+            self.assertFalse((root / "EmptyArtist").exists())
+            self.assertFalse(ds_f.exists())
+            # Valid album, audio, cover.jpg, and unchecked orphan_dir stay 100% intact
+            self.assertTrue(audio_f.exists())
+            self.assertTrue(cover_f.exists())
+            self.assertTrue(orphan_dir.exists())
+
+            # Ctrl+Z Undo restores both EmptyArtist/EmptyAlbum and .DS_Store
+            win.undo_last_action()
+            app.processEvents()
+            self.assertTrue(empty_nested.exists())
+            self.assertTrue(ds_f.exists())
+
+            # Ctrl+Y Redo cleans them again
+            win.redo_last_action()
+            app.processEvents()
+            self.assertFalse((root / "EmptyArtist").exists())
+            self.assertFalse(ds_f.exists())
+
+            # Final undo so nothing remains in system Trash
+            win.undo_last_action()
+            app.processEvents()
+            self.assertTrue(ds_f.exists())
+            dlg.close()
             win.close()
 
 

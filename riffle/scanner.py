@@ -80,6 +80,8 @@ class Track:
     rg_track_peak: str = ""
     rg_album_gain: str = ""
     rg_album_peak: str = ""
+    track_total: Optional[int] = None
+    disc_total: Optional[int] = None
 
 
 def _item_to_str(item: Any) -> str:
@@ -132,27 +134,43 @@ def _parse_year(raw_date: str) -> Optional[int]:
     return None
 
 
-def _parse_index_number(val: Any) -> Optional[int]:
+def _parse_index_pair(val: Any) -> tuple[Optional[int], Optional[int]]:
     if val is None:
-        return None
+        return None, None
     # MP4 'trkn' / 'disk' frames are lists of (num, total) tuples
     if isinstance(val, (list, tuple)) and val:
         first = val[0]
         if isinstance(first, (list, tuple)) and first:
             try:
                 num = int(first[0])
-                return num if num > 0 else None
+                tot = int(first[1]) if len(first) > 1 else 0
+                return (num if num > 0 else None), (tot if tot > 0 else None)
             except (TypeError, ValueError):
-                return None
+                return None, None
     text = _value_to_str(val)
     if not text:
-        return None
-    head = text.split("/")[0].split(";")[0].strip()
-    match = re.search(r"(\d+)", head)
-    if match:
-        num = int(match.group(1))
-        return num if num > 0 else None
-    return None
+        return None, None
+    first_item = text.split(";")[0].strip()
+    parts = first_item.split("/", 1)
+    num: Optional[int] = None
+    tot: Optional[int] = None
+    m_num = re.search(r"(\d+)", parts[0])
+    if m_num:
+        n = int(m_num.group(1))
+        if n > 0:
+            num = n
+    if len(parts) > 1:
+        m_tot = re.search(r"(\d+)", parts[1])
+        if m_tot:
+            t = int(m_tot.group(1))
+            if t > 0:
+                tot = t
+    return num, tot
+
+
+def _parse_index_number(val: Any) -> Optional[int]:
+    num, _ = _parse_index_pair(val)
+    return num
 
 
 class _TagReader:
@@ -243,6 +261,33 @@ class _TagReader:
                 if text:
                     return text
         return ""
+
+    def get_num_pair(
+        self,
+        exact_keys: tuple[str, ...] = (),
+        lower_keys: tuple[str, ...] = (),
+        custom_keys: tuple[str, ...] = (),
+    ) -> tuple[Optional[int], Optional[int]]:
+        for k in exact_keys:
+            if k in self.exact:
+                num, tot = _parse_index_pair(self.exact[k])
+                if num is not None:
+                    return num, tot
+        for k in lower_keys:
+            if k in self.lower:
+                num, tot = _parse_index_pair(self.lower[k])
+                if num is not None:
+                    return num, tot
+        for k in custom_keys:
+            if k in self.txxx:
+                num, tot = _parse_index_pair(self.txxx[k])
+                if num is not None:
+                    return num, tot
+            if k in self.mp4_freeform:
+                num, tot = _parse_index_pair(self.mp4_freeform[k])
+                if num is not None:
+                    return num, tot
+        return None, None
 
     def get_num(
         self,
@@ -417,7 +462,9 @@ def read_track_metadata(filepath: Path, library_root: Path) -> Track:
     comment = ""
     raw_date = ""
     track_num: Optional[int] = None
+    track_total: Optional[int] = None
     disc_num: Optional[int] = None
+    disc_total: Optional[int] = None
     rg_track_gain = ""
     rg_track_peak = ""
     rg_album_gain = ""
@@ -530,16 +577,26 @@ def read_track_metadata(filepath: Path, library_root: Path) -> Track:
                     if cand and cand.strip("0 -/."):
                         raw_date = cand.strip()
                         break
-            track_num = reader.get_num(
+            track_num, track_total = reader.get_num_pair(
                 exact_keys=("TRCK", "trkn", "WM/TrackNumber", "ITRK", "IPRT"),
                 lower_keys=("tracknumber", "track"),
                 custom_keys=("tracknumber", "track"),
             )
-            disc_num = reader.get_num(
+            if track_total is None:
+                track_total = reader.get_num(
+                    lower_keys=("tracktotal", "totaltracks"),
+                    custom_keys=("tracktotal", "totaltracks"),
+                )
+            disc_num, disc_total = reader.get_num_pair(
                 exact_keys=("TPOS", "disk", "WM/PartOfSet"),
                 lower_keys=("discnumber", "disc"),
                 custom_keys=("discnumber", "disc"),
             )
+            if disc_total is None:
+                disc_total = reader.get_num(
+                    lower_keys=("disctotal", "totaldiscs"),
+                    custom_keys=("disctotal", "totaldiscs"),
+                )
             has_cover = reader.has_cover()
             rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak = (
                 reader.get_replaygain(ext)
@@ -583,6 +640,8 @@ def read_track_metadata(filepath: Path, library_root: Path) -> Track:
         rg_track_peak=rg_track_peak,
         rg_album_gain=rg_album_gain,
         rg_album_peak=rg_album_peak,
+        track_total=track_total,
+        disc_total=disc_total,
     )
 
 

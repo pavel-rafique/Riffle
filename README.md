@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, Tag → File organizer, drag-and-drop Crate workbench, and cross-device playlist tool</b><br>
-  Built with Python, PyQt6, and Mutagen · <b>v1.4.0</b>
+  Built with Python, PyQt6, and Mutagen · <b>v1.5.0</b>
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.4.0 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.5.0 Main Window" width="960" />
 </p>
 
 ---
@@ -30,7 +30,7 @@
 - **Crate-Digging Search & 15+ Filters**
   - Instant search across Title, Artist, Album Artist, Album, Composer, Genre, Language, Comment, Year/Release Date, Format, and Folder Path — with `"exact phrase"` and `-exclude` support (e.g. `jazz -live`).
   - Dedicated dropdowns for **Language**, **Genre**, and **Format** (including `<Untagged>` detection) and toggleable **Decade** chips (`≤50s` through `2020s`).
-  - Collapsible **More Filters** panel for **Title**, **Folder**, **Composer**, **Length**, **Quality** (`Lossless Only`, `Hi-Res / DSD Only`, `Lossy Only`, `DSD`, `24-bit+`, `16-bit`, `88.2+ kHz`, `48 kHz`, `44.1 kHz`), **Bitrate** (`Min–Max kbps`), **Comment**, and **Audit** (`Edited This Session` with amber cell highlights & `Was / Now` hover tooltips, `Missing Year`, `Missing Language`, `Missing Genre`, `Missing Cover Art`, `Missing ReplayGain`, `Has ReplayGain`, etc.).
+  - Collapsible **More Filters** panel for **Title**, **Folder**, **Composer**, **Length**, **Quality** (`Lossless Only`, `Hi-Res / DSD Only`, `Lossy Only`, `DSD`, `32-bit`, `24-bit+`, `24-bit`, `16-bit`, `352.8+ kHz (DXD)` down to `44.1 kHz`), **Bitrate** (`Min–Max kbps`), **Comment**, and **Audit** (`Edited This Session` with amber cell highlights & `Was / Now` hover tooltips, `Missing Year`, `Missing Language`, `Missing Genre`, `Missing Cover Art`, `Missing ReplayGain`, `Has ReplayGain`, etc.).
 
 - **Always-Visible Built-in Audio Preview (with Live ReplayGain Toggle)**
   - Compact inline audio player right in the top bar (`PyQt6.QtMultimedia`) with **Play/Pause**, **Previous/Next**, **Stop**, clickable seek slider with timecode, live **`RG`** toggle (applies Track/Album ReplayGain with peak clipping prevention in real time), **Auto-Next**, and remembered volume.
@@ -41,7 +41,7 @@
   - Four optional right-aligned main-table columns (**Track Gain**, **Track Peak**, **Album Gain**, **Album Peak**) with numeric sorting and hover summaries (right-click any header to enable).
 
 - **Atomic Tag Editing (`F2` / Double-Click / `Ctrl+E`) & Cover Artwork Editor**
-  - Press `F2`, **double-click**, or paste directly with **`Ctrl+V`** on any editable cell (`Title`, `Artist`, `Album`, `Year`, `Genre`, `Language`, `Composer`, `Comment`, `Track #`) to edit metadata inline — with multi-select batch apply and live autocomplete across 120+ languages.
+  - Press `F2`, **double-click**, or paste directly with **`Ctrl+V`** on any editable cell (`Title`, `Artist`, `Album`, `Year`, `Genre`, `Language`, `Composer`, `Comment`, `Track #`, `Disc #`) to edit metadata inline — including full `num/total` track & disc numbers (`4/10`, `1/2`), multi-select batch apply, and live autocomplete across 120+ languages.
   - **View / Edit All Tags (`Ctrl+E`):** format-aware extended tag inspector & editor for FLAC/Vorbis, Opus, ID3, MP4/M4A, APEv2, and WMA with validated **Add Tag...**, delete/restore, **Prev / Next** song navigation (`Alt+Left` / `Alt+Right`), and strict read-only protection for binary/artwork frames.
   - **Cover Artwork Panel** with drag-and-drop image replacement, clipboard paste (**Paste** / `Ctrl+V` / context menu), set/remove/export actions, a framed album-art thumbnail in the filter bar (click to toggle the panel), and visual warnings for missing, low-resolution, or non-square artwork.
   - **Atomic safety:** every tag and cover-art write uses a temp copy → Mutagen write → `fsync` → duration verification → `os.replace`, so your audio files are never corrupted if something goes wrong.
@@ -49,7 +49,15 @@
 - **Puddletag-Compatible Tag → File Organizer (`Ctrl+R` / `Ctrl+Shift+T`)**
   - Organize and rename files & folder structures from tags using Puddletag/Mp3tag formulas (e.g. `%artist%/%album%/$num(%track%,2) - %title% - %artist%`, `$if2()`, `$lower()`, optional `[...]` blocks) with separate **Library Folder** + **Naming Pattern** presets, clickable tag chips, and live Before → After preview.
   - **1-click Quick Tag → File** (`Tag → File` button / `Ctrl+Shift+T`, with optional **Always show preview first** toggle) automatically pauses for review if any track has missing tags or filename conflicts.
-  - Moves companion album files (`cover.jpg`, `.lrc`, `.cue`, `.log`, etc.) when a folder empties, strictly prunes only 100% empty folders (respecting protected roots & mount points), uses instant same-drive rename or SHA-256 verified cross-drive move, and supports full **`Ctrl+Z` / `Ctrl+Y` Undo/Redo**.
+  - Moves companion album files (`cover.jpg`, `.lrc`, `.cue`, `.log`, etc.) when a folder empties, sends 100% empty folders to **OS System Trash** (respecting protected roots, symlinks & mount points), uses instant same-drive rename or SHA-256 verified cross-drive move, and supports full **`Ctrl+Z` / `Ctrl+Y` Undo/Redo**.
+
+- **Duplicate Finder (`Ctrl+Shift+D`)**
+  - Find duplicate tracks across your scanned library using 4 detection modes: **Same Artist + Title (±3s)**, **Same Artist + Album + Title**, **Same Title (±3s)**, and 3-stage **Exact Identical Files (SHA-256)**.
+  - Automatic quality ranking (**`★ Best`** badge), **Auto-Select Lower Quality**, built-in **Preview** + **Stop**, Right-Click actions (**Keep Only This Copy**, **Open Containing Folder**), red **`[Moved to Trash]`** marking, optional empty-folder cleanup to System Trash, and live **`Ctrl+Z` / `Ctrl+Y` Undo/Redo** right inside the window.
+
+- **Safety-First Junk & Empty Folder Cleaner (`Ctrl+Shift+K`)**
+  - Scan your library for **Empty Folders** (default checked), **OS / Temp Junk Files** (`Thumbs.db`, `.DS_Store`, `desktop.ini`, `.tmp`, `.bak`, etc. — never touching `cover.jpg` or `.lrc`), and **Orphan / Audio-less Folders** (default unchecked for safety).
+  - Every cleaned file and folder is moved to **OS System Trash** (never permanently deleted) with protected-root & symlink guards and full **`Ctrl+Z` / `Ctrl+Y` Undo/Redo**.
 
 - **The Crate (Standalone Playlist Editor & Staging Panel)**
   - Collect songs across searches with `Ctrl+D` or by **dragging selected rows directly from the main table into The Crate** (duplicates supported), reorder by drag-and-drop or arrow buttons, and toggle optional columns including `Path` (right-click the Crate header).
@@ -72,11 +80,12 @@
   - **Searchable Shortcuts Cheatsheet (`F1` or `?` button):** instant searchable reference for every keyboard shortcut and mouse gesture.
 
 - **Multi-Step Undo / Redo (`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`)**
-  - Up to 50 undoable steps across main-list drops and clears, Crate edits, inline & All-Tags edits, ReplayGain updates/removals, cover artwork edits, **Tag → File** file/companion moves, and playlist overwrites — with top-left Undo/Redo buttons and descriptive tooltips.
+  - Up to 50 undoable steps across main-list drops and clears, Crate edits, inline & All-Tags edits, ReplayGain updates/removals, cover artwork edits, **Tag → File** moves, **System Trash** deletions & empty-folder cleanups (Main Table, Duplicate Finder, Folder Cleaner), and playlist overwrites — with top-left Undo/Redo buttons and descriptive tooltips.
 
 - **Safe File Operations & Customizable Layout**
-  - **Copy**, **SHA-256 Verified Move**, **Remove from list only (`Del`)**, **OS Restorable Trash (`Ctrl+Del`)**, and **Open Containing Folder** (opens your file manager with the song file highlighted).
-  - Drag column headers to reorder columns, right-click headers to show/hide optional columns (`Composer`, `Sample Rate`, `Comment`, `Path`, etc.), and resize panes freely — window size, splitters, and column layouts are saved automatically.
+  - **Copy**, **SHA-256 Verified Move**, **Remove from list only (`Del`)**, **OS Restorable Trash (`Ctrl+Del`)** with optional empty-parent-folder cleanup to System Trash & full Undo/Redo, and **Open Containing Folder** (opens your file manager with the song file highlighted).
+  - Drag column headers to reorder columns, right-click headers to show/hide optional columns (`Composer`, `Sample Rate`, `Comment`, `Path`, etc.), and resize panes & columns freely — window size, splitters, and column layouts are saved automatically.
+  - Full plain-language PDF guide included at [docs/Riffle_User_Manual.pdf](docs/Riffle_User_Manual.pdf).
 
 ---
 
@@ -145,11 +154,13 @@ Riffle/
 ├── assets/
 │   ├── Riffle_Icon.png      # Application icon
 │   └── screenshot.png       # Main UI preview screenshot
-├── docs/                    # Additional UI screenshots for README
+├── docs/                    # Additional UI screenshots & PDF User Manual
 ├── riffle/
 │   ├── __init__.py          # Package metadata & version
 │   ├── app.py               # Main PyQt6 window, filters, Crate, Artwork & dialogs
-│   ├── file_ops.py          # Chunked copy, SHA-256 verified move & system Trash workers
+│   ├── cleaner.py           # Safety-first junk file, empty & orphan folder scanner
+│   ├── duplicates.py        # Metadata & 3-stage SHA-256 duplicate finder with quality ranking
+│   ├── file_ops.py          # Chunked copy, SHA-256 verified move, FreeDesktop Trash & restore
 │   ├── organizer.py         # Puddletag-compatible Tag -> File pattern engine & safe move/copy worker
 │   ├── player.py            # Built-in QtMultimedia audio preview bar (with live ReplayGain toggle)
 │   ├── playlist.py          # Cross-device .m3u/.m3u8 builder, sync updater, loader & path rewriter
@@ -177,10 +188,12 @@ Riffle/
 | :--- | :--- |
 | `F2` / `Double-Click` | Edit tag cell inline (supports multi-select batch edit & live language autocomplete) |
 | `Ctrl+E` | Open **View / Edit All Tags** inspector (`Alt+Left` / `Alt+Right` for Prev / Next song) |
+| `Ctrl+Shift+D` | Open **Find Duplicates** (metadata & SHA-256 duplicate finder with quality ranking) |
+| `Ctrl+Shift+K` | Open **Clean Folders** (safety-first junk file, empty & orphan folder cleaner) |
 | `Ctrl+Shift+R` | Open **ReplayGain Scanner** (scan, review, update, or remove Gain/Peak tags) |
 | `Ctrl+R` | Open **Tag → File** preview & naming pattern editor |
 | `Ctrl+Shift+T` | Run **Quick Tag → File** using saved pattern (pauses on warnings or if *Always show preview first* is enabled) |
-| `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Multi-step Undo / Redo (main list, Crate, inline & All-Tags edits, ReplayGain, artwork edits, Tag → File moves, playlist overwrites) |
+| `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Multi-step Undo / Redo (main list, Crate, tags, ReplayGain, artwork, Tag → File, System Trash & Folder Cleaner, playlist overwrites) |
 | `Space` | Play / Pause selected track in the built-in preview bar |
 | `Drag unselected row` | Sweep-select multiple tracks in the main table |
 | `Ctrl+D` / `Drag selected row → Crate` | Add selected tracks to **The Crate** |

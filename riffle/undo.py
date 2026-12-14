@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
@@ -71,6 +71,22 @@ class RawTagEditAction:
     after_delete: list[str]
 
 
+@dataclass
+class TrashFilesAction:
+    label: str
+    trashed_pairs: list[tuple[str, str]]  # [(orig_abs_path, trash_loc_path)]
+    prune_empty: bool = False
+    protected_roots: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FolderCleanAction:
+    label: str
+    trashed_pairs: list[tuple[str, str]]  # [(orig_path, trash_loc)] for OS junk & orphan dirs
+    removed_empty_dirs: list[str]         # strictly empty dirs removed via rmdir
+    protected_roots: list[str] = field(default_factory=list)
+
+
 UndoAction = Union[
     CrateSnapshotAction,
     MainListSnapshotAction,
@@ -79,6 +95,8 @@ UndoAction = Union[
     PlaylistFileAction,
     FileOrganizeAction,
     RawTagEditAction,
+    TrashFilesAction,
+    FolderCleanAction,
 ]
 
 

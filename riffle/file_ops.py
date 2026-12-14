@@ -1,8 +1,11 @@
+import datetime
+import errno
 import hashlib
 import os
 import shutil
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Callable
 
@@ -337,6 +340,7 @@ class TrashWorker(QThread):
     def __init__(self, tracks: list[Track]):
         super().__init__()
         self.tracks = tracks
+        self.trashed_pairs: list[tuple[str, str]] = []
         self._cancelled = False
 
     def cancel(self):
@@ -347,6 +351,7 @@ class TrashWorker(QThread):
         failed = 0
         errors: list[str] = []
         trashed_paths: list[str] = []
+        self.trashed_pairs = []
         total = len(self.tracks)
 
         for idx, track in enumerate(self.tracks, start=1):
@@ -361,15 +366,251 @@ class TrashWorker(QThread):
                 errors.append(f"{src.name}: File not found")
                 continue
 
-            ok, _trash_loc = QFile.moveToTrash(str(src))
+            ok, trash_loc = QFile.moveToTrash(str(src))
             if ok:
                 trashed += 1
                 trashed_paths.append(track.abs_path)
+                loc_str = str(trash_loc) if trash_loc else ""
+                if not loc_str or not Path(loc_str).exists():
+                    loc_str = _locate_trashed_file(src)
+                if loc_str:
+                    self.trashed_pairs.append((track.abs_path, loc_str))
             else:
                 failed += 1
                 errors.append(f"{src.name}: System Trash rejected file (check permissions/mount)")
 
         self.finished_trash.emit(trashed, failed, errors, trashed_paths)
+
+
+def _locate_trashed_file(orig_path: Path) -> str:
+    """Fallback lookup in FreeDesktop Trash dirs if QFile.moveToTrash returns an empty path."""
+    if not sys.platform.startswith("linux"):
+        return ""
+    candidates: list[tuple[Path, Path | None]] = []
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    home_trash = (Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")) / "Trash"
+    candidates.append((home_trash, None))
+
+    # Also check mount-point .Trash-<uid> / .Trash/<uid>
+    try:
+        uid = os.getuid()
+        probe = orig_path.parent
+        while probe != probe.parent:
+            if os.path.ismount(str(probe)):
+                candidates.append((probe / f".Trash-{uid}", probe))
+                candidates.append((probe / ".Trash" / str(uid), probe))
+                break
+            probe = probe.parent
+    except OSError:
+        pass
+
+    orig_str = str(orig_path)
+    try:
+        orig_resolved = str(orig_path.resolve())
+    except OSError:
+        orig_resolved = orig_str
+
+    for trash_root, mount_root in candidates:
+        info_dir = trash_root / "info"
+        files_dir = trash_root / "files"
+        if not info_dir.is_dir() or not files_dir.is_dir():
+            continue
+        try:
+            info_files = sorted(
+                info_dir.glob("*.trashinfo"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            continue
+        for inf in info_files[:200]:
+            try:
+                text = inf.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                if not line.startswith("Path="):
+                    continue
+                raw_p = urllib.parse.unquote(line[5:].strip())
+                matched = raw_p in (orig_str, orig_resolved)
+                if not matched and mount_root is not None and not raw_p.startswith("/"):
+                    cand_abs = str((mount_root / raw_p))
+                    matched = cand_abs in (orig_str, orig_resolved)
+                if matched:
+                    trashed_file = files_dir / inf.name[: -len(".trashinfo")]
+                    if trashed_file.exists():
+                        return str(trashed_file)
+                break
+    return ""
+
+
+def _freedesktop_move_to_trash(target: Path) -> tuple[bool, str]:
+    """Move a file or directory to FreeDesktop Trash (works for empty & non-empty folders too)."""
+    if not sys.platform.startswith("linux") or not target.exists():
+        return False, ""
+    try:
+        src_stat = os.lstat(target)
+    except OSError:
+        return False, ""
+
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    home_base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
+    home_trash = home_base / "Trash"
+
+    trash_root: Path | None = None
+    mount_root: Path | None = None
+    try:
+        home_dev = os.stat(home_base if home_base.exists() else Path.home()).st_dev
+    except OSError:
+        home_dev = -1
+
+    if src_stat.st_dev == home_dev:
+        trash_root = home_trash
+    else:
+        try:
+            uid = os.getuid()
+            probe = target.parent
+            while probe != probe.parent:
+                if os.path.ismount(str(probe)):
+                    mount_root = probe
+                    trash_root = probe / f".Trash-{uid}"
+                    break
+                probe = probe.parent
+        except OSError:
+            trash_root = None
+
+    if trash_root is None:
+        return False, ""
+
+    files_dir = trash_root / "files"
+    info_dir = trash_root / "info"
+    try:
+        files_dir.mkdir(parents=True, exist_ok=True)
+        info_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False, ""
+
+    if mount_root is not None:
+        try:
+            rel_str = str(target.resolve().relative_to(mount_root.resolve()))
+        except (OSError, ValueError):
+            rel_str = str(target)
+        encoded_path = urllib.parse.quote(rel_str, safe="/")
+    else:
+        encoded_path = urllib.parse.quote(str(target), safe="/")
+
+    deletion_date = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    info_body = f"[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n"
+
+    base_name = target.name
+    stem = target.stem if target.is_file() else base_name
+    suffix = target.suffix if target.is_file() else ""
+
+    for counter in range(0, 10000):
+        cand_name = base_name if counter == 0 else f"{stem}.{counter}{suffix}"
+        info_path = info_dir / f"{cand_name}.trashinfo"
+        dest_path = files_dir / cand_name
+        if dest_path.exists() or dest_path.is_symlink():
+            continue
+        try:
+            fd = os.open(str(info_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        except OSError:
+            return False, ""
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(info_body)
+            os.replace(str(target), str(dest_path))
+            return True, str(dest_path)
+        except OSError:
+            info_path.unlink(missing_ok=True)
+            return False, ""
+    return False, ""
+
+
+def move_path_to_trash(path: str | Path) -> tuple[bool, str]:
+    """Move a file or directory (empty or non-empty) to OS System Trash and return (ok, trash_loc)."""
+    target = Path(path)
+    if not target.exists() and not target.is_symlink():
+        return False, ""
+
+    # Regular files: try Qt's native QFile.moveToTrash first
+    if not target.is_dir():
+        ok, trash_loc = QFile.moveToTrash(str(target))
+        if ok:
+            loc_str = str(trash_loc) if trash_loc else ""
+            if not loc_str or not Path(loc_str).exists():
+                loc_str = _locate_trashed_file(target)
+            return True, loc_str
+
+    # Directories (and Linux fallback for files): FreeDesktop Trash spec directly
+    if sys.platform.startswith("linux"):
+        ok, loc_str = _freedesktop_move_to_trash(target)
+        if ok:
+            return True, loc_str
+        gio = shutil.which("gio")
+        if gio:
+            try:
+                res = subprocess.run(
+                    [gio, "trash", str(target)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+                if res.returncode == 0 and not target.exists():
+                    return True, _locate_trashed_file(target)
+            except Exception:
+                pass
+        return False, ""
+
+    # Non-Linux fallback for directories
+    ok, trash_loc = QFile.moveToTrash(str(target))
+    return bool(ok), (str(trash_loc) if ok and trash_loc else "")
+
+
+def restore_from_trash(orig_path: str | Path, trash_path: str | Path) -> None:
+    """Restore a trashed file back to orig_path, recreating missing parent folders safely."""
+    orig = Path(orig_path)
+    trashed = Path(trash_path)
+    if not trashed.exists():
+        raise FileNotFoundError(f"Trashed file is no longer in Trash: {trashed}")
+    if orig.exists():
+        raise FileExistsError(f"A file already exists at the original path: {orig}")
+
+    orig.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(str(trashed), str(orig))
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        if trashed.is_dir():
+            shutil.copytree(str(trashed), str(orig))
+            shutil.rmtree(str(trashed))
+        else:
+            # Cross-device fallback: SHA-256 verified copy + delete
+            tmp = orig.parent / f".{orig.name}.riffle_restore_tmp"
+            try:
+                src_hash = sha256_file(trashed)
+                shutil.copy2(str(trashed), str(tmp))
+                with open(tmp, "rb+") as fh:
+                    os.fsync(fh.fileno())
+                if sha256_file(tmp) != src_hash:
+                    raise IOError("SHA-256 mismatch while restoring from Trash")
+                os.replace(str(tmp), str(orig))
+                trashed.unlink(missing_ok=True)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
+
+    # Clean up FreeDesktop .trashinfo metadata if present
+    try:
+        info_file = trashed.parent.parent / "info" / f"{trashed.name}.trashinfo"
+        if info_file.is_file():
+            info_file.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def reveal_file_in_file_manager(file_path: str | Path) -> bool:

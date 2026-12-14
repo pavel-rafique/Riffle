@@ -13,7 +13,7 @@ from typing import Callable, Iterable, Optional
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from riffle.file_ops import COPY_CHUNK_SIZE, check_disk_space, is_inside_folder, sha256_file
+from riffle.file_ops import COPY_CHUNK_SIZE, check_disk_space, is_inside_folder, move_path_to_trash, sha256_file
 from riffle.scanner import SUPPORTED_EXTENSIONS, Track
 
 DEFAULT_PATTERNS: list[str] = [
@@ -844,8 +844,18 @@ def prune_empty_dirs(
     protected_roots: Iterable[Path] = (),
 ) -> list[Path]:
     """Recursively removes strictly empty directories upward, never touching protected roots."""
+    home = Path.home()
+    default_protected = (
+        home,
+        home / "Music",
+        home / "Downloads",
+        home / "Desktop",
+        home / "Documents",
+        home / "Videos",
+        home / "Pictures",
+    )
     protected: list[Path] = []
-    for root in (Path.home(), *protected_roots):
+    for root in (*default_protected, *protected_roots):
         if root is None:
             continue
         try:
@@ -887,13 +897,15 @@ def prune_empty_dirs(
     for start_dir in uniq:
         cur = start_dir
         while cur.exists() and cur.is_dir():
-            if _is_protected(cur):
+            if cur.is_symlink() or _is_protected(cur):
                 break
             try:
-                # Strictly empty check: do not delete if ANY entry remains
+                # Strictly empty check: do not remove if ANY entry remains
                 if next(cur.iterdir(), None) is not None:
                     break
-                cur.rmdir()
+                ok, _trash_loc = move_path_to_trash(cur)
+                if not ok:
+                    cur.rmdir()
                 pruned.append(cur)
                 cur = cur.parent
             except OSError:
