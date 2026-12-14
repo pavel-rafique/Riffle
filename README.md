@@ -48,7 +48,7 @@
   - Moves companion album files (`cover.jpg`, `.lrc`, `.cue`, `.log`, etc.) when a folder empties, strictly prunes only 100% empty folders (respecting protected roots & mount points), uses instant same-drive rename or SHA-256 verified cross-drive move, and supports full **`Ctrl+Z` / `Ctrl+Y` Undo/Redo**.
 
 - **The Crate (Standalone Playlist Editor & Staging Panel)**
-  - Collect songs across searches with `Ctrl+D` or by **dragging rows directly from the main table into The Crate** (duplicates supported), reorder by drag-and-drop or arrow buttons, and toggle optional columns including `Path` (right-click the Crate header).
+  - Collect songs across searches with `Ctrl+D` or by **dragging selected rows directly from the main table into The Crate** (duplicates supported), reorder by drag-and-drop or arrow buttons, and toggle optional columns including `Path` (right-click the Crate header).
   - Live track numbering, total duration, and total file size at the bottom of the Crate, plus a unified **Crate Actions** menu (`Load .m3u / .m3u8 File...`, `Import Spotify Playlist Link...`, `Save Playlist...`, `Update Playlist...`, `Copy Crate...`, `Move Crate...`).
   - **Independent Playlist Loading:** open and edit any `.m3u` / `.m3u8` file directly in The Crate even without scanning a music folder first.
 
@@ -57,8 +57,8 @@
   - Smart local library matcher (exact + fuzzy matching with lossless/hi-res tie-breaking) gives you an interactive **Exact / Fuzzy / Missing** review table with candidate swapping, **Load Matched into Crate**, **Create Playlist (`.m3u8`)...**, and **Export Missing...** (`.txt` / `.csv`).
 
 - **Cross-Device `.m3u` / `.m3u8` Playlist Builder, Sync Updater & Path Editor**
-  - Accessible from the bottom-bar **Playlist** dropdown (`New Playlist...`, `Update Playlist...`, `Edit Playlist Path...`) or **Crate Actions**.
-  - Export playlists with custom device path prefixes (e.g. Android `/storage/9C33-6BBD/Music` or Windows/DAP `F:\Music`), `/` or `\` separators, `#EXTINF` headers, CRLF/LF line endings, overwrite confirmation, remembered options, and live preview.
+  - Accessible from the bottom-bar **Actions** dropdown (`New Playlist...`, `Update Playlist...`, `Edit Playlist Path...`, alongside `View / Edit All Tags...`, `Copy Selected...`, `Move Selected...`, and `Clear Edit Markings`) or **Crate Actions**.
+  - Export playlists with saved custom device path prefixes (up to 100 presets with **Save** / **Remove** plus `"Leave EMPTY for relative path"`, e.g. Android `/storage/9C33-6BBD/Music` or Windows/DAP `F:\Music`), `/` or `\` separators, `#EXTINF` headers, CRLF/LF line endings, overwrite confirmation, remembered options, and live preview.
   - **Dual-Mode Update Playlist:** **Sync Full List** (default from The Crate — saves additions, removals, and reordering while preserving original paths 1-to-1 for existing songs) and **Append New Songs Only** (default from the main table).
   - Standalone **Edit Playlist Path...** tool to rewrite, strip, or prepend base path prefixes, convert `/` vs `\` separators, and toggle CRLF/LF on any `.m3u` / `.m3u8` file with live Before → After preview and atomic save.
 
@@ -67,7 +67,7 @@
   - **Customizable Google Search (`Ctrl+G` / `Ctrl+Shift+G`):** build custom `%tag%` + free-text search formulas with live preview and 1-click saved presets.
   - **Searchable Shortcuts Cheatsheet (`F1` or `?` button):** instant searchable reference for every keyboard shortcut and mouse gesture.
 
-- **Multi-Step Undo / Redo (`Ctrl+Z` / `Ctrl+Shift+Z`)**
+- **Multi-Step Undo / Redo (`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`)**
   - Up to 50 undoable steps across main-list drops and clears, Crate edits, inline & All-Tags edits, cover artwork edits, **Tag → File** file/companion moves, and playlist overwrites — with top-left Undo/Redo buttons and descriptive tooltips.
 
 - **Safe File Operations & Customizable Layout**
@@ -88,6 +88,8 @@
 ## Supported Audio Formats
 
 `FLAC` · `DSF / DFF (DSD)` · `ALAC (.m4a)` · `WAV` · `AIFF` · `WavPack (.wv)` · `Monkey's Audio (.ape)` · `MP3` · `Opus` · `OGG / OGA` · `AAC (.m4a / .m4b / .aac)` · `Musepack (.mpc)` · `WMA`
+
+*(Note: raw `.aac` and `.dff` files are scanned and playable, but are read-only for tag/artwork editing.)*
 
 ---
 
@@ -143,11 +145,12 @@ Riffle/
 │   ├── __init__.py          # Package metadata & version
 │   ├── app.py               # Main PyQt6 window, filters, Crate, Artwork & dialogs
 │   ├── file_ops.py          # Chunked copy, SHA-256 verified move & system Trash workers
+│   ├── organizer.py         # Puddletag-compatible Tag -> File pattern engine & safe move/copy worker
 │   ├── player.py            # Built-in QtMultimedia audio preview bar
 │   ├── playlist.py          # Cross-device .m3u/.m3u8 builder, sync updater, loader & path rewriter
 │   ├── scanner.py           # Multi-format Mutagen metadata & audio spec reader
 │   ├── spotify.py           # Zero-dependency Spotify playlist & Exportify CSV matcher
-│   ├── tag_editor.py        # Atomic tag & cover-art writer with rollback verification
+│   ├── tag_editor.py        # Atomic inline, All-Tags & cover-art writer with rollback verification
 │   └── undo.py              # Multi-step Undo/Redo command stack
 ├── scripts/
 │   ├── install_desktop.sh   # Portable Linux .desktop launcher installer
@@ -166,16 +169,23 @@ Riffle/
 
 | Shortcut | Action |
 | :--- | :--- |
-| `F2` | Edit tag cell inline (supports multi-select batch edit & live language autocomplete) |
-| `Ctrl+Z` / `Ctrl+Shift+Z` | Multi-step Undo / Redo (main list, Crate, tag edits, artwork edits, playlist overwrites) |
-| `Double-Click` / `Space` | Play / Pause track in built-in preview bar |
-| `Ctrl+D` / `Drag → Crate` | Add selected tracks to **The Crate** |
-| `Ctrl+G` | Search Google for `"<Artist> - <Album> full release date"` |
+| `F2` / `Double-Click` | Edit tag cell inline (supports multi-select batch edit & live language autocomplete) |
+| `Ctrl+E` | Open **View / Edit All Tags** inspector (`Alt+Left` / `Alt+Right` for Prev / Next song) |
+| `Ctrl+R` | Open **Tag → File** preview & naming pattern editor |
+| `Ctrl+Shift+R` | Run **Quick Tag → File** using saved pattern (pauses on warnings or if *Always show preview first* is enabled) |
+| `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Multi-step Undo / Redo (main list, Crate, inline & All-Tags edits, artwork edits, Tag → File moves, playlist overwrites) |
+| `Space` | Play / Pause selected track in the built-in preview bar |
+| `Drag unselected row` | Sweep-select multiple tracks in the main table |
+| `Ctrl+D` / `Drag selected row → Crate` | Add selected tracks to **The Crate** |
+| `Ctrl+Shift+A` / `Alt+Click Select All` | Deselect all tracks (button label swaps to *Deselect All* while `Alt` is held) |
+| `Ctrl+G` | Search Google using your active custom search template |
+| `Ctrl+Shift+G` | Customize Google Search template & saved presets |
 | `Ctrl+Shift+C` | Copy `"Artist - Album"` to clipboard |
 | `Ctrl+C` | Copy current table cell text |
-| `Ctrl+V` | Paste cover artwork from clipboard when the Cover Artwork panel is open |
+| `Ctrl+V` | Paste text directly into focused tag cell, or paste cover artwork from clipboard |
 | `Ctrl+Del` | Move selected tracks in the main table to system Trash |
 | `Del` | Remove selected tracks from the main list (files untouched) or from **The Crate** |
+| `F1` | Open the searchable **Keyboard Shortcuts** cheatsheet |
 | `Right-Click Header` | Show or hide optional columns (`Composer`, `Sample Rate`, `Comment`, `Absolute Path`, Crate `Path`, etc.) |
 
 ---
