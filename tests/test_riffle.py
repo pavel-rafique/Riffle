@@ -1321,11 +1321,14 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             win = MainWindow(settings=settings)
 
             self.assertEqual(win.add_crate_btn.text(), "Crate →")
-            self.assertEqual(win.copy_files_btn.text(), "Copy...")
-            self.assertEqual(win.move_files_btn.text(), "Move...")
+            self.assertFalse(hasattr(win, "copy_files_btn"))
+            self.assertFalse(hasattr(win, "move_files_btn"))
+            self.assertFalse(hasattr(win, "playlist_menu_btn"))
             self.assertFalse(hasattr(win, "trash_files_btn"))
-            self.assertEqual(win.playlist_menu_btn.text(), "Playlist")
-            self.assertIsNotNone(win.playlist_menu_btn.menu())
+            self.assertEqual(win.actions_menu_btn.text(), "Actions")
+            self.assertIsNotNone(win.actions_menu_btn.menu())
+            self.assertEqual(win.copy_files_act.text(), "Copy Selected...")
+            self.assertEqual(win.move_files_act.text(), "Move Selected...")
             self.assertEqual(win.create_pl_act.text(), "New Playlist...")
             self.assertEqual(win.update_pl_act.text(), "Update Playlist...")
             self.assertEqual(win.edit_pl_paths_act.text(), "Edit Playlist Path...")
@@ -3039,6 +3042,133 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
                 win.table.mouseReleaseEvent(_mouse(QEvent.Type.MouseButtonRelease, p2, Qt.MouseButton.NoButton))
                 mock_drag.assert_not_called()
             self.assertEqual([t.title for t in win.selected_tracks()], [expected_row2])
+
+            # 4. Double-clicking an editable tag cell (Title col 1) opens inline editor (like F2)
+            from PyQt6.QtWidgets import QAbstractItemView
+            win.table.mouseDoubleClickEvent(_mouse(QEvent.Type.MouseButtonDblClick, p2, Qt.MouseButton.LeftButton))
+            app.processEvents()
+            self.assertEqual(win.table.state(), QAbstractItemView.State.EditingState)
+            win.close()
+
+    def test_audit_edited_this_session_filter_cell_highlight_undo_and_move(self):
+        from riffle.scanner import read_track_metadata
+        from riffle.tag_editor import atomic_update_track_tags, prepare_artwork_payload_from_image
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Library"
+            alb = lib / "OldArtist" / "Album1"
+            alb.mkdir(parents=True)
+            f1 = alb / "01 - One.wav"
+            f2 = alb / "02 - Two.wav"
+            _write_silent_wav(f1, seconds=1)
+            _write_silent_wav(f2, seconds=1)
+
+            t1 = atomic_update_track_tags(
+                read_track_metadata(f1, lib),
+                {"artist": "OldArtist", "album": "Album1", "title": "One", "track_num": "1"},
+                lib,
+            )
+            t2 = atomic_update_track_tags(
+                read_track_metadata(f2, lib),
+                {"artist": "OtherArtist", "album": "Album1", "title": "Two", "track_num": "2"},
+                lib,
+            )
+
+            settings = QSettings(str(root / "audit_sess.ini"), QSettings.Format.IniFormat)
+            settings.setValue("organize_base_dir", str(lib))
+            settings.setValue("organize_pattern", "%artist%/%album%/$num(%track%,2) - %title%")
+
+            win = MainWindow(settings=settings)
+            win.library_root = str(lib)
+            win.model.set_tracks([t1, t2])
+            win.apply_filters()
+
+            # Initially Edited This Session returns 0 tracks
+            win.audit_combo.setCurrentText("Edited This Session")
+            win.apply_filters()
+            self.assertEqual(win.proxy.rowCount(), 0)
+
+            # Edit Artist on t1 -> t1 appears in Edited This Session with cell highlight + tooltip
+            win.audit_combo.setCurrentText("ALL")
+            win.apply_filters()
+            win._start_metadata_write([t1], "Edit Artist", tag_changes={"artist": "NewArtist"})
+            win.meta_worker.wait(5000)
+            app.processEvents()
+
+            win.audit_combo.setCurrentText("Edited This Session")
+            win.apply_filters()
+            self.assertEqual(win.proxy.rowCount(), 1)
+            self.assertEqual(win._track_from_proxy_index(win.proxy.index(0, 0)).title, "One")
+
+            # Artist cell (col 2) has background highlight and Was/Now tooltip (non-bold); Title cell (col 1) does not
+            art_idx = win.proxy.index(0, 2)
+            title_idx = win.proxy.index(0, 1)
+            self.assertIsNotNone(win.proxy.data(art_idx, Qt.ItemDataRole.BackgroundRole))
+            self.assertIsNone(win.proxy.data(art_idx, Qt.ItemDataRole.FontRole))
+            tip = win.proxy.data(art_idx, Qt.ItemDataRole.ToolTipRole)
+            self.assertIn('Was: "OldArtist"', tip)
+            self.assertIn('Now: "NewArtist"', tip)
+            self.assertIsNone(win.proxy.data(title_idx, Qt.ItemDataRole.BackgroundRole))
+
+            # Move t1 via Tag -> File -> stays in Edited This Session under new path!
+            win.table.selectRow(0)
+            win.run_quick_tag_to_file()
+            win.organize_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.proxy.rowCount(), 1)
+            self.assertIn("NewArtist", win._track_from_proxy_index(win.proxy.index(0, 0)).abs_path)
+            self.assertIsNotNone(win.proxy.data(win.proxy.index(0, 2), Qt.ItemDataRole.BackgroundRole))
+
+            # Undo Tag -> File, then Undo Edit Artist -> t1 drops out of Edited This Session
+            win.undo_last_action()
+            win.undo_last_action()
+            for _ in range(20):
+                if win._undo_organize_worker is not None:
+                    win._undo_organize_worker.wait(5000)
+                if win._undo_meta_worker is not None:
+                    win._undo_meta_worker.wait(5000)
+                app.processEvents()
+                if not win._is_undo_worker_busy() and not win._pending_undo_ops:
+                    break
+            self.assertEqual(win.proxy.rowCount(), 0)
+
+            # Redo Edit Artist -> t1 reappears in Edited This Session
+            win.redo_last_action()
+            if win._undo_meta_worker is not None:
+                win._undo_meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.proxy.rowCount(), 1)
+
+            # Cover Artwork edit on t2 must NOT add t2 to Edited This Session
+            img = QImage(16, 16, QImage.Format.Format_RGB32)
+            img.fill(QColor(80, 140, 220))
+            payload = prepare_artwork_payload_from_image(img)
+            win._start_metadata_write(
+                [t2], "Set Cover Artwork", artwork_mode="set", artwork_payload=payload
+            )
+            win.meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.proxy.rowCount(), 1)
+            self.assertFalse(win.model.is_session_edited(t2.abs_path))
+
+            # Re-scanning the SAME folder keeps session edit markers; scanning a DIFFERENT folder clears them (Undo stays intact)
+            win._last_scanned_root = lib.resolve()
+            win.folder_edit.setText(str(lib))
+            win.start_scan()
+            win.scan_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.proxy.rowCount(), 1)
+
+            other_dir = root / "OtherLibrary"
+            other_dir.mkdir()
+            win.folder_edit.setText(str(other_dir))
+            win.start_scan()
+            win.scan_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.model._session_edits, {})
+            self.assertTrue(win.undo_manager.can_undo())
             win.close()
 
 

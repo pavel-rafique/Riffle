@@ -701,6 +701,58 @@ class TrackTableModel(QAbstractTableModel):
         super().__init__()
         self._tracks: list[Track] = []
         self._trashed_paths: set[str] = set()
+        self._session_edits: dict[str, dict[str, str]] = {}  # abs_path -> {field: original_val}
+
+    @staticmethod
+    def _field_value_for_track(track: Track, field_name: str) -> str:
+        if field_name in ("date", "year"):
+            return track.raw_date or (str(track.year) if track.year is not None else "")
+        if field_name == "track_num":
+            return str(track.track_num) if track.track_num is not None else ""
+        if field_name == "disc_num":
+            return str(track.disc_num) if track.disc_num is not None else ""
+        return str(getattr(track, field_name, "") or "")
+
+    def record_session_tag_edits(
+        self,
+        before_by_path: dict[str, dict[str, str]],
+        updated_pairs: list[tuple[str, Track]],
+    ):
+        for old_abs, new_trk in updated_pairs:
+            prev_fields = before_by_path.get(old_abs)
+            if not prev_fields:
+                try:
+                    prev_fields = before_by_path.get(str(Path(old_abs).resolve()))
+                except OSError:
+                    prev_fields = None
+            if not prev_fields:
+                continue
+            entry = self._session_edits.setdefault(new_trk.abs_path, {})
+            for field_name, before_val in prev_fields.items():
+                baseline = entry.setdefault(field_name, before_val)
+                current_val = self._field_value_for_track(new_trk, field_name)
+                if current_val == baseline:
+                    entry.pop(field_name, None)
+            if not entry:
+                self._session_edits.pop(new_trk.abs_path, None)
+
+    def clear_session_edits(self):
+        if self._session_edits:
+            self._session_edits.clear()
+            if self._tracks:
+                self.dataChanged.emit(
+                    self.index(0, 0),
+                    self.index(len(self._tracks) - 1, len(self.COLUMNS) - 1),
+                )
+
+    def is_session_edited(self, abs_path: str) -> bool:
+        return bool(self._session_edits.get(abs_path))
+
+    def session_edit_original(self, abs_path: str, field_name: str) -> Optional[str]:
+        entry = self._session_edits.get(abs_path)
+        if entry is None or field_name not in entry:
+            return None
+        return entry[field_name]
 
     def set_tracks(self, tracks: list[Track]):
         self.beginResetModel()
@@ -794,10 +846,13 @@ class TrackTableModel(QAbstractTableModel):
                 updated.append(t)
                 continue
             resolved_dst = new_dst.resolve() if new_dst.exists() else new_dst
+            new_abs = str(resolved_dst)
+            if t.abs_path in self._session_edits and new_abs != t.abs_path:
+                self._session_edits[new_abs] = self._session_edits.pop(t.abs_path)
             if lib_resolved is not None and is_inside_folder(resolved_dst, lib_resolved):
                 rel = resolved_dst.relative_to(lib_resolved).as_posix()
                 updated.append(
-                    dataclasses.replace(t, abs_path=str(resolved_dst), rel_path=rel)
+                    dataclasses.replace(t, abs_path=new_abs, rel_path=rel)
                 )
             elif keep_outside_root:
                 if fb_resolved is not None and is_inside_folder(resolved_dst, fb_resolved):
@@ -805,7 +860,7 @@ class TrackTableModel(QAbstractTableModel):
                 else:
                     rel = resolved_dst.name
                 updated.append(
-                    dataclasses.replace(t, abs_path=str(resolved_dst), rel_path=rel)
+                    dataclasses.replace(t, abs_path=new_abs, rel_path=rel)
                 )
             # Else moved outside current library folder: omit from table
         self._tracks = updated
@@ -951,11 +1006,24 @@ class TrackTableModel(QAbstractTableModel):
                 return track.abs_path
 
         is_del = track.abs_path in self._trashed_paths
+        tag_field = self.COLUMN_TO_TAG_FIELD.get(col)
+        edited_orig = (
+            self.session_edit_original(track.abs_path, tag_field)
+            if (tag_field and not is_del)
+            else None
+        )
 
-        if role == Qt.ItemDataRole.BackgroundRole and is_del:
-            base_lightness = QApplication.palette().color(QPalette.ColorRole.Base).lightness()
-            bg_color = QColor(96, 30, 36) if base_lightness < 128 else QColor(255, 210, 214)
-            return QBrush(bg_color)
+        if role == Qt.ItemDataRole.BackgroundRole:
+            if is_del:
+                base_lightness = QApplication.palette().color(QPalette.ColorRole.Base).lightness()
+                bg_color = QColor(96, 30, 36) if base_lightness < 128 else QColor(255, 210, 214)
+                return QBrush(bg_color)
+            if edited_orig is not None:
+                base_lightness = QApplication.palette().color(QPalette.ColorRole.Base).lightness()
+                bg_color = (
+                    QColor(217, 119, 6, 55) if base_lightness < 128 else QColor(254, 240, 138, 140)
+                )
+                return QBrush(bg_color)
 
         if role == Qt.ItemDataRole.ForegroundRole and is_del:
             base_lightness = QApplication.palette().color(QPalette.ColorRole.Base).lightness()
@@ -976,6 +1044,10 @@ class TrackTableModel(QAbstractTableModel):
                 return prefix + body
             if col in (0, 1, 2, 3, 4, 5, 6, 11, 13, 14, 15, 17):
                 val = str(self.data(index, Qt.ItemDataRole.DisplayRole) or "")
+                if edited_orig is not None:
+                    was_disp = f'"{edited_orig}"' if edited_orig else "(empty)"
+                    now_disp = f'"{val}"' if val else "(empty)"
+                    return f"Edited this session\nWas: {was_disp}\nNow: {now_disp}"
                 text = (prefix + val + edit_hint).strip()
                 return text if text else None
             if is_del:
@@ -1082,7 +1154,9 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
 
         # 8. Missing Tag / Library Audit
         if c.audit != "ALL":
-            if c.audit == "Missing Year" and track.year is not None:
+            if c.audit == "Edited This Session" and not model.is_session_edited(track.abs_path):
+                return False
+            elif c.audit == "Missing Year" and track.year is not None:
                 return False
             elif c.audit == "Missing Language" and track.language.strip():
                 return False
@@ -5016,6 +5090,21 @@ class TrackTableView(QTableView):
             self._last_drag_pos = None
         super().mouseReleaseEvent(event)
 
+    def mouseDoubleClickEvent(self, event: QMouseEvent):
+        self._autoscroll_timer.stop()
+        self._drag_mode = ""
+        self._press_pos = None
+        self._pending_collapse_on_release = False
+        self._last_drag_pos = None
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx = self.indexAt(event.position().toPoint())
+            if idx.isValid() and (idx.flags() & Qt.ItemFlag.ItemIsEditable):
+                self.setCurrentIndex(idx)
+                self.edit(idx)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
     def startDrag(self, supportedActions):
         if self._selected_paths_provider is None:
             return
@@ -5084,12 +5173,13 @@ class MainWindow(QMainWindow):
 
     def __init__(self, settings: Optional[QSettings] = None):
         super().__init__()
-        self.setWindowTitle("Riffle 1.3.0")
+        self.setWindowTitle("Riffle 1.3.1")
         self._restoring_ui = True
         self.resize(1380, 800)
 
         self.settings = settings if settings is not None else init_app_settings()
         self.library_root = ""
+        self._last_scanned_root: Optional[Path] = None
         self.scan_worker: Optional[ScanWorker] = None
         self.drop_worker: Optional[DropScanWorker] = None
         self.trash_worker: Optional[TrashWorker] = None
@@ -5427,6 +5517,7 @@ class MainWindow(QMainWindow):
         self.audit_combo.addItems(
             [
                 "ALL",
+                "Edited This Session",
                 "Missing Year",
                 "Missing Language",
                 "Missing Genre",
@@ -5552,14 +5643,16 @@ class MainWindow(QMainWindow):
         self.table.setSortingEnabled(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.EditKeyPressed)
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.EditKeyPressed
+            | QAbstractItemView.EditTrigger.DoubleClicked
+        )
         self.table.setItemDelegate(
             TagItemDelegate(self._tag_suggestions_for_column, self.table)
         )
         self.table.setAlternatingRowColors(True)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_context_menu)
-        self.table.doubleClicked.connect(self.preview_proxy_index)
         self.table.selectionModel().selectionChanged.connect(
             lambda *_: self._mark_active_list("table")
         )
@@ -5678,16 +5771,6 @@ class MainWindow(QMainWindow):
         self.add_crate_btn.setToolTip("Add selected songs to The Crate (Ctrl+D)")
         self.add_crate_btn.clicked.connect(self.add_selected_to_crate)
 
-        self.copy_files_btn = QPushButton("Copy...")
-        self.copy_files_btn.setIcon(ui_icon("edit-copy", QStyle.StandardPixmap.SP_DirLinkIcon))
-        self.copy_files_btn.setToolTip("Copy selected songs to another folder")
-        self.copy_files_btn.clicked.connect(lambda: self.open_transfer_dialog("copy"))
-
-        self.move_files_btn = QPushButton("Move...")
-        self.move_files_btn.setIcon(make_move_icon())
-        self.move_files_btn.setToolTip("Move selected songs (SHA-256 verified)")
-        self.move_files_btn.clicked.connect(lambda: self.open_transfer_dialog("move"))
-
         self.tag_to_file_btn = QToolButton()
         self.tag_to_file_btn.setText("Tag → File")
         self.tag_to_file_btn.setIcon(
@@ -5706,59 +5789,79 @@ class MainWindow(QMainWindow):
         self.tag_to_file_btn.clicked.connect(self.run_quick_tag_to_file)
 
         ttf_menu = QMenu(self.tag_to_file_btn)
-        self.ttf_preview_act = QAction("Tag → File (Preview & Pattern)...\tCtrl+R", ttf_menu)
+        self.ttf_preview_act = QAction("Preview && Edit Pattern...\tCtrl+R", ttf_menu)
         self.ttf_preview_act.setIcon(
             ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
         )
         self.ttf_preview_act.triggered.connect(lambda: self.open_tag_to_file_dialog())
-        self.ttf_quick_act = QAction(
-            "Quick Tag → File (Use Saved Pattern)\tCtrl+Shift+R", ttf_menu
-        )
-        self.ttf_quick_act.setIcon(make_move_icon())
-        self.ttf_quick_act.triggered.connect(self.run_quick_tag_to_file)
         ttf_menu.addAction(self.ttf_preview_act)
-        ttf_menu.addAction(self.ttf_quick_act)
+        ttf_menu.addSeparator()
+
+        self.ttf_always_preview_act = QAction("Always show preview first", ttf_menu)
+        self.ttf_always_preview_act.setCheckable(True)
+        self.ttf_always_preview_act.setChecked(
+            self.settings.value("organize_always_preview", False, type=bool)
+        )
+        self.ttf_always_preview_act.toggled.connect(
+            lambda v: self.settings.setValue("organize_always_preview", bool(v))
+        )
+        ttf_menu.addAction(self.ttf_always_preview_act)
         self.tag_to_file_btn.setMenu(ttf_menu)
 
-        self.playlist_menu_btn = QPushButton("Playlist")
-        self.playlist_menu_btn.setIcon(
-            ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton)
+        self.actions_menu_btn = QPushButton("Actions")
+        self.actions_menu_btn.setIcon(
+            ui_icon("application-menu", QStyle.StandardPixmap.SP_FileDialogDetailedView)
         )
-        self.playlist_menu_btn.setToolTip(
-            "Create a new playlist, update an existing playlist, or edit playlist paths"
+        self.actions_menu_btn.setToolTip(
+            "Copy or move selected files, create/update playlists, or edit playlist paths"
         )
-        pl_menu = QMenu(self.playlist_menu_btn)
+        actions_menu = QMenu(self.actions_menu_btn)
 
-        self.create_pl_act = QAction("New Playlist...", pl_menu)
+        self.copy_files_act = QAction("Copy Selected...", actions_menu)
+        self.copy_files_act.setIcon(ui_icon("edit-copy", QStyle.StandardPixmap.SP_DirLinkIcon))
+        self.copy_files_act.triggered.connect(lambda: self.open_transfer_dialog("copy"))
+
+        self.move_files_act = QAction("Move Selected...", actions_menu)
+        self.move_files_act.setIcon(make_move_icon())
+        self.move_files_act.triggered.connect(lambda: self.open_transfer_dialog("move"))
+
+        self.create_pl_act = QAction("New Playlist...", actions_menu)
         self.create_pl_act.setIcon(
             ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton)
         )
         self.create_pl_act.triggered.connect(lambda: self.open_playlist_dialog("create"))
 
-        self.update_pl_act = QAction("Update Playlist...", pl_menu)
+        self.update_pl_act = QAction("Update Playlist...", actions_menu)
         self.update_pl_act.setIcon(
             ui_icon("view-refresh", QStyle.StandardPixmap.SP_BrowserReload)
         )
         self.update_pl_act.triggered.connect(lambda: self.open_playlist_dialog("update"))
 
-        self.edit_pl_paths_act = QAction("Edit Playlist Path...", pl_menu)
+        self.edit_pl_paths_act = QAction("Edit Playlist Path...", actions_menu)
         self.edit_pl_paths_act.setIcon(
             ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
         )
         self.edit_pl_paths_act.triggered.connect(self.open_playlist_path_editor)
 
-        pl_menu.addAction(self.create_pl_act)
-        pl_menu.addAction(self.update_pl_act)
-        pl_menu.addSeparator()
-        pl_menu.addAction(self.edit_pl_paths_act)
-        self.playlist_menu_btn.setMenu(pl_menu)
+        self.clear_edit_marks_act = QAction("Clear Edit Markings", actions_menu)
+        self.clear_edit_marks_act.setIcon(make_clear_list_icon())
+        self.clear_edit_marks_act.triggered.connect(self.clear_session_edit_markings)
+
+        actions_menu.addAction(self.copy_files_act)
+        actions_menu.addAction(self.move_files_act)
+        actions_menu.addSeparator()
+        actions_menu.addAction(self.create_pl_act)
+        actions_menu.addAction(self.update_pl_act)
+        actions_menu.addSeparator()
+        actions_menu.addAction(self.edit_pl_paths_act)
+        actions_menu.addSeparator()
+        actions_menu.addAction(self.clear_edit_marks_act)
+        self.actions_menu_btn.setMenu(actions_menu)
 
         bottom_row.addWidget(self.select_all_btn)
         bottom_row.addWidget(self.add_crate_btn)
-        bottom_row.addWidget(self.copy_files_btn)
-        bottom_row.addWidget(self.move_files_btn)
         bottom_row.addWidget(self.tag_to_file_btn)
-        bottom_row.addWidget(self.playlist_menu_btn)
+        bottom_row.addWidget(self.actions_menu_btn)
         bottom_row.addStretch(1)
 
         left_pane = QWidget()
@@ -6226,6 +6329,11 @@ class MainWindow(QMainWindow):
 
         if self.scan_worker and self.scan_worker.isRunning():
             return
+
+        new_root = Path(resolved_str).resolve()
+        if self._last_scanned_root is not None and self._last_scanned_root != new_root:
+            self.model.clear_session_edits()
+        self._last_scanned_root = new_root
 
         if resolved_str != self.library_root:
             self.model.set_tracks([])
@@ -6839,7 +6947,7 @@ class MainWindow(QMainWindow):
                 menu.addAction(paste_cell_act)
             menu.addSeparator()
 
-        preview_act = QAction("Preview in Riffle (Double-Click / Space)", self)
+        preview_act = QAction("Preview in Riffle\tSpace", self)
         preview_act.setIcon(ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay))
         preview_act.triggered.connect(lambda: self._play_track_in_preview(track))
         menu.addAction(preview_act)
@@ -7434,6 +7542,7 @@ class MainWindow(QMainWindow):
                     act.before_tags = {k: v for k, v in act.before_tags.items() if k in succeeded}
                     act.after_tags = {k: v for k, v in act.after_tags.items() if k in succeeded}
                     if act.before_tags:
+                        self.model.record_session_tag_edits(act.before_tags, updated_pairs)
                         self._record_undo(act)
                 elif isinstance(act, ArtworkEditAction):
                     act.before_art = {k: v for k, v in act.before_art.items() if k in succeeded}
@@ -7497,6 +7606,12 @@ class MainWindow(QMainWindow):
         if skipped:
             msg += f" ({skipped} already in Crate)"
         self.statusBar().showMessage(msg, 3000)
+
+    def clear_session_edit_markings(self):
+        self.model.clear_session_edits()
+        self.proxy.invalidate()
+        self.update_stats()
+        self.statusBar().showMessage("Cleared session edit markings.", 2500)
 
     def clear_scan(self):
         if self.scan_worker and self.scan_worker.isRunning():
@@ -7666,10 +7781,11 @@ class MainWindow(QMainWindow):
                 self.paste_artwork_from_clipboard()
             return
 
-        # 2. Plain text in clipboard + song table cell selected -> paste directly into tag cell
+        # 2. Plain text in clipboard + song table focused & cell selected -> paste directly into tag cell
         clipboard = QApplication.clipboard()
         clip_text = (clipboard.text() if clipboard is not None else "").strip()
-        if clip_text and self.table.currentIndex().isValid():
+        table_focused = fw is self.table or fw is self.table.viewport()
+        if clip_text and table_focused and self.table.currentIndex().isValid():
             self.paste_text_into_current_tag_cell()
             return
 
@@ -7770,6 +7886,7 @@ class MainWindow(QMainWindow):
             affected = [tracks_by_path[p] for p in tag_map if p in tracks_by_path]
             self._release_player_if_affected(affected)
             self._undo_meta_label = f"{verb}: {action.label}"
+            self._undo_meta_before_tags = action.before_tags
             self._undo_meta_worker = UndoMetadataWorker(
                 tracks_by_path=tracks_by_path,
                 library_root=lib_path,
@@ -7780,6 +7897,7 @@ class MainWindow(QMainWindow):
             affected = [tracks_by_path[p] for p in art_map if p in tracks_by_path]
             self._release_player_if_affected(affected)
             self._undo_meta_label = f"{verb}: {action.label}"
+            self._undo_meta_before_tags = None
             self._undo_meta_worker = UndoMetadataWorker(
                 tracks_by_path=tracks_by_path,
                 library_root=lib_path,
@@ -7799,6 +7917,10 @@ class MainWindow(QMainWindow):
             worker.wait(3000)
             worker.deleteLater()
         if updated_pairs:
+            before_tags = getattr(self, "_undo_meta_before_tags", None)
+            self._undo_meta_before_tags = None
+            if before_tags:
+                self.model.record_session_tag_edits(before_tags, updated_pairs)
             self.model.apply_updated_tracks(updated_pairs)
             self.crate_panel.apply_updated_tracks(updated_pairs)
             self._refresh_filter_combos_from_model()
@@ -8089,6 +8211,10 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "Busy", "Wait for the current tag or file operation to finish."
             )
+            return
+
+        if self.settings.value("organize_always_preview", False, type=bool):
+            self.open_tag_to_file_dialog()
             return
 
         pattern = self.settings.value("organize_pattern", "", type=str).strip()
