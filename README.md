@@ -5,7 +5,7 @@
 <h1 align="center">Riffle</h1>
 
 <p align="center">
-  <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, Puddletag-style Tag → File organizer, drag-and-drop Crate workbench, and cross-device playlist tool</b><br>
+  <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, Tag → File organizer, drag-and-drop Crate workbench, and cross-device playlist tool</b><br>
   Built with Python, PyQt6, and Mutagen · <b>v1.3.2</b>
 </p>
 
