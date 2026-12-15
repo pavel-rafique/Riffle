@@ -4176,6 +4176,14 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
                 def setPosition(self, pos_ms: int):
                     self._pos = pos_ms
 
+                def playbackState(self):
+                    from PyQt6.QtMultimedia import QMediaPlayer
+                    return getattr(self, "_state", QMediaPlayer.PlaybackState.PausedState)
+
+                def pause(self):
+                    from PyQt6.QtMultimedia import QMediaPlayer
+                    self._state = QMediaPlayer.PlaybackState.PausedState
+
             fake = _FakePlayer(3000)
             win.player_bar.player = fake
             win.player_bar.current_track = _make_track(duration=10)
@@ -4209,6 +4217,39 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             if QApplication.focusWidget() is win.search_edit:
                 self.assertEqual(fake.position(), 4000)
                 self.assertGreater(win.search_edit.cursorPosition(), 0)
+
+            # 6. Verify FindDuplicatesDialog slim seekbar & matching transport shortcuts
+            from PyQt6.QtWidgets import QToolButton
+            from riffle.app import FindDuplicatesDialog
+
+            with tempfile.TemporaryDirectory() as tmp:
+                dup_dlg = FindDuplicatesDialog(
+                    all_tracks=[win.player_bar.current_track],
+                    filtered_tracks=[win.player_bar.current_track],
+                    settings=QSettings(str(Path(tmp) / "dup_seek.ini"), QSettings.Format.IniFormat),
+                    player_bar=win.player_bar,
+                    parent=win,
+                )
+                try:
+                    self.assertIsInstance(dup_dlg.preview_btn, QToolButton)
+                    self.assertIsInstance(dup_dlg.stop_preview_btn, QToolButton)
+                    dup_keys = {s.key().toString() for s in dup_dlg.findChildren(QShortcut)}
+                    for seq in ("Space", "Ctrl+Left", "Ctrl+Right", "Ctrl+Shift+Left", "Ctrl+Shift+Right"):
+                        self.assertIn(QKeySequence(seq).toString(), dup_keys)
+                    dup_dlg._seek_preview(2000)
+                    self.assertEqual(fake.position(), 6000)
+                    self.assertEqual(dup_dlg.dup_seek_slider.value(), 6000)
+                    dup_dlg._seek_preview(-5000)
+                    self.assertEqual(fake.position(), 1000)
+                    self.assertEqual(dup_dlg.dup_seek_slider.value(), 1000)
+                    # Playing inside Duplicate Finder auto-pauses when the dialog closes
+                    from PyQt6.QtMultimedia import QMediaPlayer
+                    fake._state = QMediaPlayer.PlaybackState.PlayingState
+                    dup_dlg._played_in_dialog = True
+                    dup_dlg._on_dialog_finished()
+                    self.assertEqual(fake.playbackState(), QMediaPlayer.PlaybackState.PausedState)
+                finally:
+                    dup_dlg.close()
         finally:
             win.player_bar.player = None
             win.player_bar.current_track = None

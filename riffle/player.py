@@ -42,20 +42,54 @@ def _fmt_ms(ms: int) -> str:
 
 
 class SeekSlider(QSlider):
-    """Horizontal slider that jumps directly to the clicked position."""
+    """Horizontal slider that jumps directly on click and supports smooth click-and-drag scrubbing."""
 
     seek_requested = pyqtSignal(int)
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._dragging = False
+
+    def _value_for_x(self, x: float) -> int:
+        width = max(1, self.width())
+        ratio = max(0.0, min(1.0, x / width))
+        return self.minimum() + round(ratio * (self.maximum() - self.minimum()))
+
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton and self.maximum() > self.minimum():
-            width = max(1, self.width())
-            ratio = max(0.0, min(1.0, event.position().x() / width))
-            val = self.minimum() + round(ratio * (self.maximum() - self.minimum()))
+            self._dragging = True
+            self.setSliderDown(True)
+            val = self._value_for_x(event.position().x())
             self.setValue(val)
-            self.seek_requested.emit(val)
+            self.sliderPressed.emit()
+            self.sliderMoved.emit(val)
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent):
+        if (
+            self._dragging
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and self.maximum() > self.minimum()
+        ):
+            val = self._value_for_x(event.position().x())
+            self.setValue(val)
+            self.sliderMoved.emit(val)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent):
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.setSliderDown(False)
+            val = self._value_for_x(event.position().x())
+            self.setValue(val)
+            self.sliderReleased.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class ElidedLabel(QLabel):

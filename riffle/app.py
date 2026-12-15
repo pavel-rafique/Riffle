@@ -144,7 +144,7 @@ from riffle.organizer import (
     is_absolute_pattern,
     prune_empty_dirs,
 )
-from riffle.player import ElidedLabel, PreviewPlayerBar
+from riffle.player import ElidedLabel, PreviewPlayerBar, SeekSlider, _fmt_ms
 from riffle.replaygain import (
     RG_DEFAULT_TARGET_LUFS,
     ReplayGainResult,
@@ -4164,6 +4164,7 @@ class FindDuplicatesDialog(QDialog):
         release_player_cb=None,
         undo_cb=None,
         redo_cb=None,
+        player_bar: Optional[PreviewPlayerBar] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -4176,6 +4177,9 @@ class FindDuplicatesDialog(QDialog):
         self._release_player_cb = release_player_cb
         self._undo_cb = undo_cb
         self._redo_cb = redo_cb
+        self._player_bar: Optional[PreviewPlayerBar] = player_bar
+        self._dup_scrubbing = False
+        self._played_in_dialog = False
         self._trashed_paths: set[str] = set()
         self.scan_worker: Optional[DuplicateScanWorker] = None
         self.trash_worker: Optional[TrashWorker] = None
@@ -4286,6 +4290,67 @@ class FindDuplicatesDialog(QDialog):
         hdr.sectionResized.connect(lambda *_: self._save_options())
         layout.addWidget(self.tree, 1)
 
+        # --- Slim Inline Preview Seekbar (icon-only Play/Pause + Stop + clickable SeekSlider) ---
+        preview_row = QHBoxLayout()
+        preview_row.setContentsMargins(0, 0, 0, 0)
+        preview_row.setSpacing(6)
+
+        self.preview_btn = QToolButton()
+        self.preview_btn.setIcon(
+            ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay)
+        )
+        self.preview_btn.setToolTip("Play / Pause preview (Space)")
+        self.preview_btn.setEnabled(False)
+        self.preview_btn.clicked.connect(self._toggle_or_preview_current_item)
+        preview_row.addWidget(self.preview_btn)
+
+        self.stop_preview_btn = QToolButton()
+        self.stop_preview_btn.setIcon(
+            ui_icon("media-playback-stop", QStyle.StandardPixmap.SP_MediaStop)
+        )
+        self.stop_preview_btn.setToolTip("Stop preview playback")
+        self.stop_preview_btn.setEnabled(self._stop_player_cb is not None)
+        self.stop_preview_btn.clicked.connect(self._stop_preview)
+        preview_row.addWidget(self.stop_preview_btn)
+
+        self.dup_seek_slider = SeekSlider(Qt.Orientation.Horizontal)
+        self.dup_seek_slider.setRange(0, 0)
+        self.dup_seek_slider.setFixedHeight(14)
+        self.dup_seek_slider.setToolTip(
+            "Seek (Ctrl+Left/Right: ±2s, Ctrl+Shift+Left/Right: ±5s)"
+        )
+        self.dup_seek_slider.setStyleSheet(
+            "QSlider::groove:horizontal { height: 4px; border-radius: 2px; background: rgba(128,128,128,0.35); }"
+            "QSlider::sub-page:horizontal { height: 4px; border-radius: 2px; background: palette(highlight); }"
+            "QSlider::handle:horizontal { width: 10px; height: 10px; margin: -3px 0; border-radius: 5px; background: palette(highlight); }"
+        )
+        self.dup_seek_slider.sliderPressed.connect(self._on_dup_slider_pressed)
+        self.dup_seek_slider.sliderMoved.connect(self._on_dup_slider_moved)
+        self.dup_seek_slider.sliderReleased.connect(self._on_dup_slider_released)
+        self.dup_seek_slider.seek_requested.connect(self._on_dup_seek_to)
+        preview_row.addWidget(self.dup_seek_slider, 2)
+
+        self.dup_time_lbl = QLabel("0:00 / 0:00")
+        self.dup_time_lbl.setMinimumWidth(82)
+        self.dup_time_lbl.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+        )
+        self.dup_time_lbl.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.dup_time_lbl.setStyleSheet("color: #6b7280; font-size: 11px;")
+        preview_row.addWidget(self.dup_time_lbl)
+
+        self.dup_now_lbl = ElidedLabel("")
+        self.dup_now_lbl.setMinimumWidth(140)
+        self.dup_now_lbl.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.dup_now_lbl.setStyleSheet("color: #6b7280; font-size: 11px;")
+        preview_row.addWidget(self.dup_now_lbl, 1)
+
+        layout.addLayout(preview_row)
+
         # --- Bottom Action Bar ---
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
@@ -4304,25 +4369,6 @@ class FindDuplicatesDialog(QDialog):
         self.uncheck_btn.setEnabled(False)
         self.uncheck_btn.clicked.connect(self.uncheck_all)
         btn_row.addWidget(self.uncheck_btn)
-
-        self.preview_btn = QPushButton("Preview")
-        self.preview_btn.setAutoDefault(False)
-        self.preview_btn.setIcon(
-            ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay)
-        )
-        self.preview_btn.setEnabled(False)
-        self.preview_btn.clicked.connect(self._preview_current_item)
-        btn_row.addWidget(self.preview_btn)
-
-        self.stop_preview_btn = QPushButton("Stop")
-        self.stop_preview_btn.setAutoDefault(False)
-        self.stop_preview_btn.setIcon(
-            ui_icon("media-playback-stop", QStyle.StandardPixmap.SP_MediaStop)
-        )
-        self.stop_preview_btn.setToolTip("Stop preview playback")
-        self.stop_preview_btn.setEnabled(self._stop_player_cb is not None)
-        self.stop_preview_btn.clicked.connect(self._stop_preview)
-        btn_row.addWidget(self.stop_preview_btn)
 
         btn_row.addStretch(1)
 
@@ -4355,6 +4401,31 @@ class FindDuplicatesDialog(QDialog):
         if self._redo_cb is not None:
             QShortcut(QKeySequence("Ctrl+Y"), self).activated.connect(self._redo_cb)
             QShortcut(QKeySequence("Ctrl+Shift+Z"), self).activated.connect(self._redo_cb)
+
+        # Matching media transport shortcuts inside Duplicate Finder
+        QShortcut(QKeySequence(Qt.Key.Key_Space), self).activated.connect(
+            self._toggle_or_preview_current_item
+        )
+        QShortcut(QKeySequence("Ctrl+Left"), self).activated.connect(
+            lambda: self._seek_preview(-2000)
+        )
+        QShortcut(QKeySequence("Ctrl+Right"), self).activated.connect(
+            lambda: self._seek_preview(2000)
+        )
+        QShortcut(QKeySequence("Ctrl+Shift+Left"), self).activated.connect(
+            lambda: self._seek_preview(-5000)
+        )
+        QShortcut(QKeySequence("Ctrl+Shift+Right"), self).activated.connect(
+            lambda: self._seek_preview(5000)
+        )
+
+        self._preview_sync_timer = QTimer(self)
+        self._preview_sync_timer.setInterval(150)
+        self._preview_sync_timer.timeout.connect(self._sync_preview_bar)
+        self.finished.connect(self._on_dialog_finished)
+        if self._player_bar is not None:
+            self._preview_sync_timer.start()
+            self._sync_preview_bar()
 
     def _save_options(self):
         self.settings.setValue("dup_match_mode", self.mode_combo.currentData())
@@ -4592,8 +4663,12 @@ class FindDuplicatesDialog(QDialog):
         cur = self.tree.currentItem()
         cur_trk = self._item_to_track.get(id(cur)) if cur is not None else None
         is_cur_trashed = cur_trk is not None and cur_trk.abs_path in self._trashed_paths
+        has_active_preview = (
+            self._player_bar is not None and self._player_bar.current_track is not None
+        )
         self.preview_btn.setEnabled(
-            cur_trk is not None and not is_cur_trashed and self._play_track_cb is not None
+            (cur_trk is not None and not is_cur_trashed and self._play_track_cb is not None)
+            or has_active_preview
         )
         self.remove_list_btn.setEnabled(bool(checked) and not busy)
         self.trash_btn.setEnabled(bool(checked) and not busy)
@@ -4610,16 +4685,112 @@ class FindDuplicatesDialog(QDialog):
             and trk.abs_path not in self._trashed_paths
             and self._play_track_cb is not None
         ):
+            self._played_in_dialog = True
             self._play_track_cb(trk)
 
     def _preview_current_item(self):
         cur = self.tree.currentItem()
         if cur is not None:
             self._on_item_double_clicked(cur, 0)
+            self._sync_preview_bar()
+
+    def _toggle_or_preview_current_item(self):
+        cur = self.tree.currentItem()
+        cur_trk = self._item_to_track.get(id(cur)) if cur is not None else None
+        pb = self._player_bar
+        if pb is not None and pb.current_track is not None:
+            if cur_trk is None or pb.current_track.abs_path == cur_trk.abs_path:
+                self._played_in_dialog = True
+                pb.toggle_play_pause()
+                self._sync_preview_bar()
+                return
+        if cur_trk is not None and cur_trk.abs_path not in self._trashed_paths:
+            self._preview_current_item()
+
+    def _seek_preview(self, delta_ms: int):
+        if self._player_bar is not None:
+            if self._player_bar.seek_relative(delta_ms):
+                self._sync_preview_bar()
+
+    def _on_dup_slider_pressed(self):
+        self._dup_scrubbing = True
+
+    def _on_dup_slider_moved(self, pos_ms: int):
+        dur = self.dup_seek_slider.maximum()
+        self.dup_time_lbl.setText(f"{_fmt_ms(pos_ms)} / {_fmt_ms(dur)}")
+
+    def _on_dup_slider_released(self):
+        self._dup_scrubbing = False
+        self._on_dup_seek_to(self.dup_seek_slider.value())
+
+    def _on_dup_seek_to(self, pos_ms: int):
+        if self._player_bar is not None and self._player_bar.current_track is not None:
+            self._player_bar._seek_to(pos_ms)
+            self._player_bar.seek_slider.setValue(pos_ms)
+            self._sync_preview_bar()
+
+    def _sync_preview_bar(self):
+        pb = self._player_bar
+        if pb is None or pb.current_track is None:
+            if not self._dup_scrubbing:
+                self.dup_seek_slider.setRange(0, 0)
+                self.dup_time_lbl.setText("0:00 / 0:00")
+            self.dup_now_lbl.set_full_text("")
+            self.preview_btn.setIcon(
+                ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay)
+            )
+            return
+        trk = pb.current_track
+        dur_ms = pb._duration_ms
+        if dur_ms <= 0 and trk.duration > 0:
+            dur_ms = int(trk.duration * 1000)
+        pos_ms = pb.player.position() if pb.player is not None else 0
+        if not self._dup_scrubbing:
+            if self.dup_seek_slider.maximum() != dur_ms:
+                self.dup_seek_slider.setRange(0, max(0, dur_ms))
+            self.dup_seek_slider.setValue(max(0, min(pos_ms, max(0, dur_ms))))
+            self.dup_time_lbl.setText(f"{_fmt_ms(pos_ms)} / {_fmt_ms(dur_ms)}")
+        spec = format_sample_spec(trk)
+        tag = f" [{trk.fmt}{f' · {spec}' if spec else ''}]" if trk.fmt else ""
+        self.dup_now_lbl.set_full_text(f"{trk.title or Path(trk.abs_path).name}{tag}")
+        from PyQt6.QtMultimedia import QMediaPlayer
+
+        is_playing = (
+            pb.player is not None
+            and pb.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        )
+        if is_playing:
+            self.preview_btn.setIcon(
+                ui_icon("media-playback-pause", QStyle.StandardPixmap.SP_MediaPause)
+            )
+        else:
+            self.preview_btn.setIcon(
+                ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay)
+            )
 
     def _stop_preview(self):
+        self._played_in_dialog = False
         if self._stop_player_cb is not None:
             self._stop_player_cb()
+        self._sync_preview_bar()
+
+    def _on_dialog_finished(self, _result: int = 0):
+        if hasattr(self, "_preview_sync_timer"):
+            self._preview_sync_timer.stop()
+        if self._played_in_dialog and self._player_bar is not None:
+            player = self._player_bar.player
+            if player is not None:
+                from PyQt6.QtMultimedia import QMediaPlayer
+
+                if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                    player.pause()
+            self._played_in_dialog = False
+
+    def _play_track_from_menu(self, trk: Track):
+        if self._play_track_cb is not None:
+            self._played_in_dialog = True
+            self._play_track_cb(trk)
+            self._sync_preview_bar()
 
     def _show_tree_menu(self, pos):
         item = self.tree.itemAt(pos)
@@ -4634,7 +4805,7 @@ class FindDuplicatesDialog(QDialog):
             play_act.setIcon(
                 ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay)
             )
-            play_act.triggered.connect(lambda: self._play_track_cb(trk))
+            play_act.triggered.connect(lambda: self._play_track_from_menu(trk))
             menu.addAction(play_act)
 
         keep_act = QAction("Keep Only This Copy (Check Others in Group)", menu)
@@ -4878,6 +5049,7 @@ class FindDuplicatesDialog(QDialog):
         self._update_button_states()
 
     def closeEvent(self, event: QCloseEvent):
+        self._on_dialog_finished()
         self._save_options()
         if self.scan_worker and self.scan_worker.isRunning():
             self.scan_worker.cancel()
@@ -11206,6 +11378,7 @@ class MainWindow(QMainWindow):
             release_player_cb=self._release_player_if_affected,
             undo_cb=self.undo_last_action,
             redo_cb=self.redo_last_action,
+            player_bar=self.player_bar,
             parent=self,
         )
         dlg.tracks_trashed.connect(self._on_dups_trashed)
