@@ -141,6 +141,24 @@ class UndoManager:
     def redo_label(self) -> str:
         return self._redo_stack[-1].label if self._redo_stack else ""
 
+    def undo_count(self) -> int:
+        return len(self._undo_stack)
+
+    def redo_count(self) -> int:
+        return len(self._redo_stack)
+
+    def undo_history(self, limit: int = 25) -> list[UndoAction]:
+        """Return up to `limit` most-recent undoable actions (newest first) without mutating the stack."""
+        if limit <= 0 or not self._undo_stack:
+            return []
+        return list(reversed(self._undo_stack[-limit:]))
+
+    def redo_history(self, limit: int = 25) -> list[UndoAction]:
+        """Return up to `limit` most-recent redoable actions (newest first) without mutating the stack."""
+        if limit <= 0 or not self._redo_stack:
+            return []
+        return list(reversed(self._redo_stack[-limit:]))
+
     def pop_undo(self) -> Optional[UndoAction]:
         if not self._undo_stack:
             return None

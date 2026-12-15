@@ -3662,14 +3662,24 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
                 win.model.data(win.model.index(0, 18), Qt.ItemDataRole.DisplayRole),
                 r1.rg_track_gain,
             )
+            # ReplayGain cells get the same amber Edited This Session highlight & Was/Now tooltip
+            self.assertIsNotNone(
+                win.model.data(win.model.index(0, 18), Qt.ItemDataRole.BackgroundRole)
+            )
+            rg_tip = str(win.model.data(win.model.index(0, 18), Qt.ItemDataRole.ToolTipRole) or "")
+            self.assertIn("Edited this session", rg_tip)
+            self.assertIn("Was: (empty)", rg_tip)
 
-            # Undo restores empty ReplayGain tags
+            # Undo restores empty ReplayGain tags and clears session edit highlight
             win.undo_last_action()
             if win._undo_meta_worker is not None:
                 win._undo_meta_worker.wait(5000)
             app.processEvents()
             self.assertEqual(read_track_metadata(f1, root).rg_track_gain, "")
             self.assertEqual(read_track_metadata(f2, root).rg_album_peak, "")
+            self.assertIsNone(
+                win.model.data(win.model.index(0, 18), Qt.ItemDataRole.BackgroundRole)
+            )
 
             # Redo reapplies them
             win.redo_last_action()
@@ -4542,6 +4552,86 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
                     self.assertEqual(dlg_tags.tabs.currentIndex(), 1)
                 finally:
                     dlg_tags.close()
+            finally:
+                win.close()
+
+    def test_undo_redo_history_dropdown_and_queued_multistep(self):
+        from PyQt6.QtWidgets import QApplication
+        from riffle.app import MainWindow
+        from riffle.undo import CrateSnapshotAction, TagEditAction
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f1 = root / "01 Track.wav"
+            _write_silent_wav(f1, seconds=1)
+            t0 = atomic_update_track_tags(
+                read_track_metadata(f1, root), {"title": "Original", "artist": "Band"}, root
+            )
+            t1 = atomic_update_track_tags(t0, {"title": "Edited 1"}, root)
+
+            win = MainWindow(settings=QSettings(str(root / "uh.ini"), QSettings.Format.IniFormat))
+            try:
+                win.library_root = str(root)
+                win.model.set_tracks([t1])
+                win.crate_panel.set_tracks_snapshot([t1])
+
+                # Push 3 mixed actions: sync Crate -> async TagEdit -> sync Crate
+                win.undo_manager.push(CrateSnapshotAction("Add to Crate", [], [t0]))
+                win.undo_manager.push(
+                    TagEditAction(
+                        "Edit Title (1 song)",
+                        {t1.abs_path: {"title": "Original"}},
+                        {t1.abs_path: {"title": "Edited 1"}},
+                    )
+                )
+                win.undo_manager.push(CrateSnapshotAction("Update Crate", [t0], [t1]))
+                win._refresh_undo_buttons()
+
+                # Verify newest-first history & dropdown menu population
+                hist = win.undo_manager.undo_history()
+                self.assertEqual(
+                    [a.label for a in hist],
+                    ["Update Crate", "Edit Title (1 song)", "Add to Crate"],
+                )
+                win._populate_undo_history_menu(True)
+                menu_texts = [a.text() for a in win.undo_menu.actions() if not a.isSeparator()]
+                self.assertTrue(menu_texts[0].startswith("1. Update Crate"))
+                self.assertTrue(menu_texts[1].startswith("2. Edit Title (1 song)"))
+                self.assertTrue(menu_texts[2].startswith("3. Add to Crate"))
+                self.assertIn("3 step(s)", menu_texts[-1])
+
+                # Multi-step Undo (3 steps across sync + async + sync)
+                win.undo_steps(3, confirm=False)
+                for _ in range(50):
+                    if win._undo_meta_worker is not None:
+                        win._undo_meta_worker.wait(5000)
+                    app.processEvents()
+                    if not win._is_undo_worker_busy() and not win._pending_undo_ops:
+                        break
+
+                self.assertEqual(win.undo_manager.undo_count(), 0)
+                self.assertEqual(win.undo_manager.redo_count(), 3)
+                self.assertEqual(win.crate_panel.count(), 0)
+                self.assertEqual(read_track_metadata(f1, root).title, "Original")
+
+                # Verify Redo dropdown menu & multi-step Redo (2 steps)
+                win._populate_undo_history_menu(False)
+                redo_texts = [a.text() for a in win.redo_menu.actions() if not a.isSeparator()]
+                self.assertTrue(redo_texts[0].startswith("1. Add to Crate"))
+                self.assertTrue(redo_texts[1].startswith("2. Edit Title (1 song)"))
+
+                win.redo_steps(2, confirm=False)
+                for _ in range(50):
+                    if win._undo_meta_worker is not None:
+                        win._undo_meta_worker.wait(5000)
+                    app.processEvents()
+                    if not win._is_undo_worker_busy() and not win._pending_undo_ops:
+                        break
+
+                self.assertEqual(win.undo_manager.undo_count(), 2)
+                self.assertEqual(win.undo_manager.redo_count(), 1)
+                self.assertEqual(read_track_metadata(f1, root).title, "Edited 1")
             finally:
                 win.close()
 

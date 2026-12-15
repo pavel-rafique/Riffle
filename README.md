@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, Tag → File organizer, drag-and-drop Crate workbench, and cross-device playlist tool</b><br>
-  Built with Python, PyQt6, and Mutagen · <b>v1.6.0</b>
+  Built with Python, PyQt6, and Mutagen · <b>v1.6.1</b>
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.6.0 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.6.1 Main Window" width="960" />
 </p>
 
 ---

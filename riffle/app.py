@@ -1045,6 +1045,12 @@ class TrackTableModel(QAbstractTableModel):
         14: "album_artist",
         15: "disc_num",
     }
+    RG_COLUMN_TO_FIELD = {
+        18: "rg_track_gain",
+        19: "rg_track_peak",
+        20: "rg_album_gain",
+        21: "rg_album_peak",
+    }
     BATCHABLE_TAG_FIELDS = {
         "artist",
         "album_artist",
@@ -1400,10 +1406,10 @@ class TrackTableModel(QAbstractTableModel):
                 return format_bit_depth(track)
 
         is_del = track.abs_path in self._trashed_paths
-        tag_field = self.COLUMN_TO_TAG_FIELD.get(col)
+        session_field = self.COLUMN_TO_TAG_FIELD.get(col) or self.RG_COLUMN_TO_FIELD.get(col)
         edited_orig = (
-            self.session_edit_original(track.abs_path, tag_field)
-            if (tag_field and not is_del)
+            self.session_edit_original(track.abs_path, session_field)
+            if (session_field and not is_del)
             else None
         )
 
@@ -1445,6 +1451,7 @@ class TrackTableModel(QAbstractTableModel):
                 text = (prefix + val + edit_hint).strip()
                 return text if text else None
             if col in (18, 19, 20, 21):
+                val = str(self.data(index, Qt.ItemDataRole.DisplayRole) or "")
                 rg_parts = []
                 if track.rg_track_gain:
                     rg_parts.append(f"Track Gain: {track.rg_track_gain}")
@@ -1455,6 +1462,11 @@ class TrackTableModel(QAbstractTableModel):
                 if track.rg_album_peak:
                     rg_parts.append(f"Album Peak: {track.rg_album_peak}")
                 body = " · ".join(rg_parts)
+                if edited_orig is not None:
+                    was_disp = f'"{edited_orig}"' if edited_orig else "(empty)"
+                    now_disp = f'"{val}"' if val else "(empty)"
+                    diff_txt = f"Edited this session\nWas: {was_disp}\nNow: {now_disp}"
+                    return f"{diff_txt}\n{body}" if body else diff_txt
                 text = (prefix + body).strip()
                 return text if text else None
             if is_del:
@@ -8747,12 +8759,20 @@ class MainWindow(QMainWindow):
         self.undo_btn.setIcon(ui_icon("edit-undo", QStyle.StandardPixmap.SP_ArrowBack))
         self.undo_btn.setToolTip("Undo (Ctrl+Z)")
         self.undo_btn.setEnabled(False)
+        self.undo_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.undo_menu = QMenu(self)
+        self.undo_menu.aboutToShow.connect(lambda: self._populate_undo_history_menu(True))
+        self.undo_btn.setMenu(self.undo_menu)
         self.undo_btn.clicked.connect(self.undo_last_action)
 
         self.redo_btn = QToolButton()
         self.redo_btn.setIcon(ui_icon("edit-redo", QStyle.StandardPixmap.SP_ArrowForward))
         self.redo_btn.setToolTip("Redo (Ctrl+Shift+Z)")
         self.redo_btn.setEnabled(False)
+        self.redo_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.redo_menu = QMenu(self)
+        self.redo_menu.aboutToShow.connect(lambda: self._populate_undo_history_menu(False))
+        self.redo_btn.setMenu(self.redo_menu)
         self.redo_btn.clicked.connect(self.redo_last_action)
 
         self.scan_progress = QProgressBar()
@@ -11743,6 +11763,7 @@ class MainWindow(QMainWindow):
             self.crate_panel.set_tracks_snapshot(target)
             self.statusBar().showMessage(f"{verb}: {action.label}", 3500)
             self._refresh_undo_buttons()
+            self._drain_pending_undo_ops()
             return
 
         if isinstance(action, MainListSnapshotAction):
@@ -11753,6 +11774,7 @@ class MainWindow(QMainWindow):
             self._refresh_artwork_panel()
             self.statusBar().showMessage(f"{verb}: {action.label}", 3500)
             self._refresh_undo_buttons()
+            self._drain_pending_undo_ops()
             return
 
         if isinstance(action, FolderCleanAction):
@@ -11774,6 +11796,7 @@ class MainWindow(QMainWindow):
                     except Exception as exc:
                         errs.append(f"{Path(orig_p).name}: {exc}")
                 if errs:
+                    self._pending_undo_ops.clear()
                     QMessageBox.warning(
                         self, "Undo Clean Warnings", "\n".join(errs[:10])
                     )
@@ -11808,12 +11831,14 @@ class MainWindow(QMainWindow):
                     except OSError as exc:
                         errs.append(f"{dp.name}: {exc}")
                 if errs:
+                    self._pending_undo_ops.clear()
                     QMessageBox.warning(
                         self, "Redo Clean Warnings", "\n".join(errs[:10])
                     )
                 else:
                     self.statusBar().showMessage(f"Redo: {action.label}", 4000)
             self._refresh_undo_buttons()
+            self._drain_pending_undo_ops()
             return
 
         if isinstance(action, TrashFilesAction):
@@ -11835,6 +11860,7 @@ class MainWindow(QMainWindow):
                     self.update_stats()
                     self._refresh_artwork_panel()
                 if errs:
+                    self._pending_undo_ops.clear()
                     QMessageBox.warning(
                         self,
                         "Restore Warnings",
@@ -11884,6 +11910,7 @@ class MainWindow(QMainWindow):
                     self.update_stats()
                     self._refresh_artwork_panel()
                 if errs:
+                    self._pending_undo_ops.clear()
                     QMessageBox.warning(
                         self,
                         "Redo Trash Warnings",
@@ -11894,6 +11921,7 @@ class MainWindow(QMainWindow):
                         f"Redo: moved {len(retrashed)} song(s) back to Trash.", 4000
                     )
             self._refresh_undo_buttons()
+            self._drain_pending_undo_ops()
             return
 
         if isinstance(action, PlaylistFileAction):
@@ -11907,8 +11935,10 @@ class MainWindow(QMainWindow):
                 os.replace(tmp_path, action.path)
                 self.statusBar().showMessage(f"{verb}: {action.label}", 3500)
             except Exception as exc:
+                self._pending_undo_ops.clear()
                 QMessageBox.critical(self, "Undo Error", f"Could not restore {action.path}:\n{exc}")
             self._refresh_undo_buttons()
+            self._drain_pending_undo_ops()
             return
 
         if isinstance(action, FileOrganizeAction):
@@ -12026,6 +12056,7 @@ class MainWindow(QMainWindow):
             self.update_stats()
             self._refresh_artwork_panel()
         if errors:
+            self._pending_undo_ops.clear()
             QMessageBox.warning(
                 self, "Undo / Redo Warnings", "\n".join(errors[:10])
             )
@@ -12050,6 +12081,91 @@ class MainWindow(QMainWindow):
             self.undo_last_action()
         else:
             self.redo_last_action()
+
+    def _populate_undo_history_menu(self, is_undo: bool):
+        menu = self.undo_menu if is_undo else self.redo_menu
+        menu.clear()
+        items = (
+            self.undo_manager.undo_history(25)
+            if is_undo
+            else self.undo_manager.redo_history(25)
+        )
+        total = self.undo_manager.undo_count() if is_undo else self.undo_manager.redo_count()
+        verb = "Undo" if is_undo else "Redo"
+        if not items:
+            empty_act = QAction(f"No {verb.lower()} history", menu)
+            empty_act.setEnabled(False)
+            menu.addAction(empty_act)
+            return
+
+        busy = self._is_undo_worker_busy()
+        for idx, act_obj in enumerate(items, start=1):
+            label = act_obj.label
+            if len(label) > 54:
+                label = label[:51] + "..."
+            safe_label = label.replace("&", "&&")
+            entry = QAction(f"{idx}. {safe_label}", menu)
+            entry.setEnabled(not busy)
+            entry.triggered.connect(
+                lambda _chk=False, n=idx, u=is_undo: (
+                    self.undo_steps(n) if u else self.redo_steps(n)
+                )
+            )
+            menu.addAction(entry)
+
+        menu.addSeparator()
+        footer = QAction(
+            f"{total} step(s) in {verb} history (max {self.undo_manager.max_steps})",
+            menu,
+        )
+        footer.setEnabled(False)
+        menu.addAction(footer)
+
+    def _run_multi_step_history(self, count: int, is_undo: bool, confirm: bool = True):
+        if count <= 0 or self._is_undo_worker_busy() or self._pending_undo_ops:
+            return
+        avail = self.undo_manager.undo_count() if is_undo else self.undo_manager.redo_count()
+        steps = min(count, avail)
+        if steps <= 0:
+            return
+        if steps >= 2 and confirm:
+            targets = (
+                self.undo_manager.undo_history(steps)
+                if is_undo
+                else self.undo_manager.redo_history(steps)
+            )
+            touches_disk = any(
+                not isinstance(a, (CrateSnapshotAction, MainListSnapshotAction))
+                for a in targets
+            )
+            if touches_disk:
+                verb = "Undo" if is_undo else "Redo"
+                preview = "\n".join(f"• {a.label}" for a in targets[:6])
+                if len(targets) > 6:
+                    preview += f"\n… and {len(targets) - 6} more"
+                ans = QMessageBox.question(
+                    self,
+                    f"{verb} {steps} Actions",
+                    f"{verb} the following {steps} actions in order?\n\n{preview}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+                if self._is_undo_worker_busy() or self._pending_undo_ops:
+                    return
+        for _ in range(steps - 1):
+            self._pending_undo_ops.append(is_undo)
+        if is_undo:
+            self.undo_last_action()
+        else:
+            self.redo_last_action()
+
+    def undo_steps(self, count: int, confirm: bool = True):
+        self._run_multi_step_history(count, is_undo=True, confirm=confirm)
+
+    def redo_steps(self, count: int, confirm: bool = True):
+        self._run_multi_step_history(count, is_undo=False, confirm=confirm)
 
     def undo_last_action(self):
         if self._is_undo_worker_busy():
@@ -12237,6 +12353,7 @@ class MainWindow(QMainWindow):
             self._on_tracks_moved(moved_pairs, keep_outside_root=True, fallback_root=fb)
         label = getattr(self, "_undo_organize_label", "Tag → File")
         if errors:
+            self._pending_undo_ops.clear()
             QMessageBox.warning(
                 self,
                 "Undo/Redo Completed with Warnings",
@@ -12338,7 +12455,10 @@ class MainWindow(QMainWindow):
     def _on_all_tags_saved(self, old_track: Track, updated_track: Track, action: RawTagEditAction):
         # Record core field diffs into Edited This Session markers
         core_before: dict[str, str] = {}
-        for field_name in TrackTableModel.COLUMN_TO_TAG_FIELD.values():
+        for field_name in (
+            *TrackTableModel.COLUMN_TO_TAG_FIELD.values(),
+            *TrackTableModel.RG_COLUMN_TO_FIELD.values(),
+        ):
             old_v = TrackTableModel._field_value_for_track(old_track, field_name)
             new_v = TrackTableModel._field_value_for_track(updated_track, field_name)
             if old_v != new_v:
