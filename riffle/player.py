@@ -155,7 +155,8 @@ def compute_rg_linear_scale(track: Optional[Track]) -> tuple[float, Optional[flo
         peak = _parse_rg_float(track.rg_album_peak)
     if gain_db is None:
         return 1.0, None, None
-    scale = 10.0 ** (gain_db / 20.0)
+    clamped_db = max(-60.0, min(60.0, gain_db))
+    scale = 10.0 ** (clamped_db / 20.0)
     if peak is not None and peak > 0.0 and (scale * peak) > 1.0:
         scale = 1.0 / peak
     return max(0.0, scale), gain_db, peak

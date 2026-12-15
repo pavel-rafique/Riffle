@@ -220,7 +220,7 @@ class _TagReader:
                 rva_desc = key_low[5:].strip()
                 if rva_desc and rva_desc not in self.rva2:
                     self.rva2[rva_desc] = val
-            elif key_low.startswith("comm"):
+            elif key_low == "comm" or key_low.startswith("comm:"):
                 # ID3 COMM frames have keys like 'COMM::eng' or 'COMM:desc:eng'
                 parts = key_str.split(":", 2)
                 desc = parts[1].strip().lower() if len(parts) > 1 else ""
@@ -665,12 +665,18 @@ class ScanWorker(QThread):
             if self._cancelled:
                 break
             root_path = Path(root)
-            # Skip hidden directories and Riffle's own directory if inside library_root
-            dirs[:] = sorted(
-                d
-                for d in dirs
-                if not d.startswith(".") and (root_path / d).resolve() != self._app_dir
-            )
+            # Skip hidden directories, unreadable/circular symlinks, and Riffle's own directory
+            kept_dirs: list[str] = []
+            for d in dirs:
+                if d.startswith("."):
+                    continue
+                try:
+                    if (root_path / d).resolve() == self._app_dir:
+                        continue
+                except OSError:
+                    continue
+                kept_dirs.append(d)
+            dirs[:] = sorted(kept_dirs)
             for filename in sorted(files):
                 if filename.startswith("."):
                     continue
@@ -726,7 +732,11 @@ def collect_audio_files_from_paths(
                 return lib_resolved
             except ValueError:
                 pass
-        return fallback_root
+        try:
+            fp.relative_to(fallback_root)
+            return fallback_root
+        except ValueError:
+            return fp.parent
 
     for raw_p in paths:
         if cancel_check and cancel_check():
@@ -748,17 +758,26 @@ def collect_audio_files_from_paths(
                 if cancel_check and cancel_check():
                     break
                 root_path = Path(root)
-                dirs[:] = sorted(
-                    d
-                    for d in dirs
-                    if not d.startswith(".") and (root_path / d).resolve() != app_dir
-                )
+                kept_dirs: list[str] = []
+                for d in dirs:
+                    if d.startswith("."):
+                        continue
+                    try:
+                        if (root_path / d).resolve() == app_dir:
+                            continue
+                    except OSError:
+                        continue
+                    kept_dirs.append(d)
+                dirs[:] = sorted(kept_dirs)
                 for filename in sorted(files):
                     if filename.startswith("."):
                         continue
                     ext = os.path.splitext(filename)[1].lower()
                     if ext in SUPPORTED_EXTENSIONS:
-                        fp = (root_path / filename).resolve()
+                        try:
+                            fp = (root_path / filename).resolve()
+                        except OSError:
+                            continue
                         key = str(fp)
                         if key not in seen:
                             seen.add(key)

@@ -911,17 +911,23 @@ class MetadataWriteWorker(QThread):
                     if self.per_file_tag_changes is not None
                     else self.tag_changes
                 )
-                if file_changes:
+                has_art = self.artwork_mode in {"set", "remove"}
+                art_payload = self.artwork_payload if self.artwork_mode == "set" else None
+                if file_changes and has_art:
+                    def _combined_mutator(audio, _fc=file_changes, _ap=art_payload):
+                        _apply_tag_changes_to_audio(audio, _fc)
+                        _apply_artwork_to_audio(audio, _ap)
+
+                    cur_track = _atomic_mutate_track(
+                        cur_track, _combined_mutator, library_root=self.library_root
+                    )
+                elif file_changes:
                     cur_track = atomic_update_track_tags(
                         cur_track, file_changes, self.library_root
                     )
-                if self.artwork_mode == "set":
+                elif has_art:
                     cur_track = atomic_set_track_artwork(
-                        cur_track, self.artwork_payload, self.library_root
-                    )
-                elif self.artwork_mode == "remove":
-                    cur_track = atomic_set_track_artwork(
-                        cur_track, None, self.library_root
+                        cur_track, art_payload, self.library_root
                     )
                 updated.append((track.abs_path, cur_track))
             except Exception as exc:
@@ -1168,7 +1174,8 @@ def validate_new_tag_key(raw_key: str, container_kind: str) -> tuple[bool, str, 
                 return False, "", "TXXX frame requires a description after 'TXXX:'."
             return True, f"TXXX:{desc}", ""
         if up.startswith("COMM:") or up.startswith("USLT:"):
-            return True, key, ""
+            prefix = "COMM:" if up.startswith("COMM:") else "USLT:"
+            return True, prefix + key[5:], ""
         # Direct 4-char standard ID3 text frame (e.g., TPUB, TBPM, TSRC)
         if len(up) == 4 and up.startswith("T") and up != "TXXX":
             cls = ID3Frames.get(up)

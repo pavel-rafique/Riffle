@@ -119,10 +119,13 @@ def parse_rsgain_tsv(
         else:
             track_rows.append(cols)
 
-    # Match rows back to tracks by order (and filename fallback if a file failed)
+    # Match rows back to tracks by order (and full-path / basename fallback if a file failed)
+    by_full: dict[str, list[list[str]]] = {}
     by_name: dict[str, list[list[str]]] = {}
     for cols in track_rows:
-        by_name.setdefault(cols[0].strip(), []).append(cols)
+        raw_key = cols[0].strip()
+        by_full.setdefault(raw_key, []).append(cols)
+        by_name.setdefault(Path(raw_key).name, []).append(cols)
 
     results: list[ReplayGainResult] = []
     use_positional = len(track_rows) == len(tracks)
@@ -131,10 +134,15 @@ def parse_rsgain_tsv(
         if use_positional:
             cols = track_rows[idx]
         else:
-            fname = Path(trk.abs_path).name
-            bucket = by_name.get(fname)
+            res_p = str(Path(trk.abs_path).resolve())
+            bucket = by_full.get(res_p) or by_full.get(trk.abs_path)
             if bucket:
                 cols = bucket.pop(0)
+            else:
+                fname = Path(trk.abs_path).name
+                bucket = by_name.get(fname)
+                if bucket:
+                    cols = bucket.pop(0)
 
         if cols is None or len(cols) < 4:
             results.append(

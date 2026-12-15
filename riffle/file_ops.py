@@ -38,8 +38,8 @@ def check_disk_space(dest_dir: Path, required_bytes: int) -> tuple[bool, int]:
 
 
 def _unique_path(dest: Path) -> Path:
-    """Avoids overwriting existing files by appending (1), (2), etc."""
-    if not dest.exists():
+    """Avoids overwriting existing files or symlinks by appending (1), (2), etc."""
+    if not dest.exists() and not dest.is_symlink():
         return dest
     stem = dest.stem
     suffix = dest.suffix
@@ -47,7 +47,7 @@ def _unique_path(dest: Path) -> Path:
     counter = 1
     while True:
         candidate = parent / f"{stem} ({counter}){suffix}"
-        if not candidate.exists():
+        if not candidate.exists() and not candidate.is_symlink():
             return candidate
         counter += 1
 
@@ -136,7 +136,10 @@ class TransferWorker(QThread):
                 if compute_hash:
                     fdst.flush()
                     os.fsync(fdst.fileno())
-            shutil.copystat(src, dst)
+            try:
+                shutil.copystat(src, dst)
+            except OSError:
+                pass
             return written, (hasher.hexdigest() if hasher is not None else "")
         except BaseException:
             try:
@@ -198,7 +201,7 @@ class TransferWorker(QThread):
 
                 dst.parent.mkdir(parents=True, exist_ok=True)
 
-                if dst.exists():
+                if dst.exists() or dst.is_symlink():
                     if self.skip_existing:
                         if self.mode == "copy":
                             skipped += 1
@@ -446,7 +449,8 @@ def _locate_trashed_file(orig_path: Path) -> str:
 
 def _freedesktop_move_to_trash(target: Path) -> tuple[bool, str]:
     """Move a file or directory to FreeDesktop Trash (works for empty & non-empty folders too)."""
-    if not sys.platform.startswith("linux") or not target.exists():
+    target = Path(os.path.abspath(str(target)))
+    if not sys.platform.startswith("linux") or (not target.exists() and not target.is_symlink()):
         return False, ""
     try:
         src_stat = os.lstat(target)
@@ -470,10 +474,12 @@ def _freedesktop_move_to_trash(target: Path) -> tuple[bool, str]:
         try:
             uid = os.getuid()
             probe = target.parent
-            while probe != probe.parent:
+            while True:
                 if os.path.ismount(str(probe)):
                     mount_root = probe
                     trash_root = probe / f".Trash-{uid}"
+                    break
+                if probe == probe.parent:
                     break
                 probe = probe.parent
         except OSError:

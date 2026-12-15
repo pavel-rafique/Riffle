@@ -359,9 +359,18 @@ def load_playlist_tracks_standalone(
             result.append(found)
             continue
 
-        # 2. Try reading directly from disk (absolute or relative to playlist directory)
+        # 2. Try reading directly from disk (absolute paths directly, relative paths against playlist_dir first)
         disk_path: Optional[Path] = None
-        for cand_p in (Path(raw_entry), Path(entry_posix), playlist_dir / entry_posix):
+        cand_paths: list[Path] = []
+        p_raw = Path(raw_entry)
+        p_posix = Path(entry_posix)
+        if p_raw.is_absolute():
+            cand_paths.append(p_raw)
+        if p_posix.is_absolute() and p_posix != p_raw:
+            cand_paths.append(p_posix)
+        if not p_posix.is_absolute():
+            cand_paths.append(playlist_dir / entry_posix)
+        for cand_p in cand_paths:
             try:
                 if cand_p.is_file():
                     disk_path = cand_p.resolve()

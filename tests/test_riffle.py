@@ -4676,6 +4676,99 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_project_audit_edge_case_fixes(self):
+        from riffle.cleaner import scan_for_junk_and_empty
+        from riffle.player import compute_rg_linear_scale
+        from riffle.replaygain import parse_rsgain_tsv
+        from riffle.scanner import collect_audio_files_from_paths, read_track_metadata
+        from riffle.spotify import (
+            SpotifyTrack,
+            match_spotify_tracks_to_library,
+            parse_spotify_csv,
+        )
+        from riffle.tag_editor import validate_new_tag_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. cleaner.py: symlinked music folder must NOT cause parent to be flagged as orphan_dir
+            real_music = root / "RealMusic"
+            real_music.mkdir()
+            _write_silent_wav(real_music / "song.wav", seconds=1)
+            lib = root / "Lib"
+            lib.mkdir()
+            parent_with_link = lib / "LinkedGroup"
+            parent_with_link.mkdir()
+            os.symlink(real_music, parent_with_link / "MusicLink")
+            # Also: unchecked orphan folder must NOT hide strictly empty subfolder
+            orphan_parent = lib / "OrphanParent"
+            orphan_parent.mkdir()
+            (orphan_parent / "notes.txt").write_text("hi")
+            empty_sub = orphan_parent / "EmptySub"
+            empty_sub.mkdir()
+
+            cands = scan_for_junk_and_empty(
+                lib, include_empty=True, include_os_junk=True, include_orphan=True
+            )
+            cand_paths = {c.path for c in cands}
+            self.assertNotIn(parent_with_link, cand_paths)
+
+            cands_no_orphan = scan_for_junk_and_empty(
+                lib, include_empty=True, include_os_junk=False, include_orphan=False
+            )
+            self.assertIn(empty_sub, {c.path for c in cands_no_orphan})
+
+            # 2. scanner.py: dropped folder containing outside symlink must not crash read_track_metadata
+            drop_dir = root / "DropFolder"
+            drop_dir.mkdir()
+            os.symlink(real_music / "song.wav", drop_dir / "ext_link.wav")
+            pairs = collect_audio_files_from_paths([drop_dir])
+            self.assertEqual(len(pairs), 1)
+            trk = read_track_metadata(pairs[0][0], pairs[0][1])
+            self.assertEqual(trk.fmt, "WAV")
+
+            # 3. replaygain.py: partial album failure matches surviving track by full path / basename
+            t_ok = _make_track(abs_path=str(real_music / "song.wav"), title="Song OK")
+            t_bad = _make_track(abs_path=str(real_music / "broken.wav"), title="Song Bad")
+            tsv = (
+                "Filename\tLoudness (LUFS)\tGain (dB)\tPeak\tPeak (dB)\tPeak Type\tClipping\n"
+                f"{str((real_music / 'song.wav').resolve())}\t-14.0\t-4.00\t0.800000\t-1.94\tSample\tN\n"
+                "Album\t-14.0\t-4.00\t0.800000\t-1.94\tSample\tN\n"
+            )
+            rg_res = parse_rsgain_tsv(tsv, [t_ok, t_bad], "Album", album_mode=True)
+            self.assertEqual(rg_res[0].status, "OK")
+            self.assertEqual(rg_res[0].track_gain, "-4.00 dB")
+            self.assertTrue(rg_res[1].status.startswith("Error"))
+
+            # 4. spotify.py: multiline CSV field + HH:MM:SS duration + fuzzy fallback when other artist shares title
+            csv_p = root / "export.csv"
+            csv_p.write_text(
+                'Track Name,Artist Name(s),Album Name,Duration\n'
+                '"Hello\nWorld",Artist A,Album A,0:03:45\n',
+                encoding="utf-8",
+            )
+            sp_res = parse_spotify_csv(csv_p)
+            self.assertEqual(len(sp_res.tracks), 1)
+            self.assertEqual(sp_res.tracks[0].duration_sec, 225)
+
+            lib_tracks = [
+                _make_track(abs_path="/tmp/other.flac", title="Time", artist="Other Band"),
+                _make_track(abs_path="/tmp/pf.flac", title="Time (2011 Remastered)", artist="Pink Floyd"),
+            ]
+            sp_q = [SpotifyTrack(index=1, title="Time", artist="Pink Floyd", album="DSOTM")]
+            matches = match_spotify_tracks_to_library(sp_q, lib_tracks)
+            self.assertEqual(matches[0].best_track.artist, "Pink Floyd")
+
+            # 5. tag_editor.py: lowercase comm:/uslt: normalized to uppercase
+            ok_c, key_c, _ = validate_new_tag_key("comm:MyDesc:eng", "id3")
+            self.assertTrue(ok_c)
+            self.assertEqual(key_c, "COMM:MyDesc:eng")
+
+            # 6. player.py: corrupt +99999 dB ReplayGain clamped without OverflowError
+            t_crazy = _make_track(rg_track_gain="+99999 dB", rg_track_peak="")
+            scale, _, _ = compute_rg_linear_scale(t_crazy)
+            self.assertGreater(scale, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

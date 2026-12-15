@@ -554,15 +554,29 @@ def build_organize_plan(
                 counter = 1
                 while True:
                     cand_key = os.path.normpath(os.path.abspath(str(candidate))).casefold()
-                    if (
-                        cand_key not in claimed_targets
-                        and (not candidate.exists() or _paths_equal_exact(src, candidate))
+                    is_self = _paths_equal_exact(src, candidate)
+                    if cand_key not in claimed_targets and (
+                        (not candidate.exists() and not candidate.is_symlink())
+                        or (is_self and mode != "copy")
                     ):
                         break
                     candidate = parent / f"{stem} ({counter}){suffix}"
                     counter += 1
                 dst = candidate
                 norm_key = os.path.normpath(os.path.abspath(str(dst))).casefold()
+                if mode != "copy" and _paths_equal_exact(src, dst):
+                    claimed_targets.add(norm_key)
+                    items.append(
+                        OrganizePlanItem(
+                            track=track,
+                            src=src,
+                            dst=dst,
+                            status="unchanged",
+                            detail="Already at target path",
+                            enabled=False,
+                        )
+                    )
+                    continue
                 detail = "Auto-numbered to avoid conflict"
             else:
                 reason = (
@@ -710,7 +724,10 @@ def _copy_verified_and_unlink(
                 written += len(buf)
             fdst.flush()
             os.fsync(fdst.fileno())
-        shutil.copystat(src, dst)
+        try:
+            shutil.copystat(src, dst)
+        except OSError:
+            pass
 
         if not dst.is_file() or dst.stat().st_size != written:
             raise RuntimeError("Destination size mismatch after copy — source kept safe")
@@ -800,7 +817,10 @@ def safe_copy_file(
                 fdst.write(buf)
             fdst.flush()
             os.fsync(fdst.fileno())
-        shutil.copystat(src, dst)
+        try:
+            shutil.copystat(src, dst)
+        except OSError:
+            pass
     except BaseException:
         if created_dst:
             try:
@@ -813,7 +833,7 @@ def safe_copy_file(
 
 def check_organize_disk_space(plan: OrganizePlan, mode: str) -> tuple[bool, int, int]:
     """Returns (has_enough_space, required_bytes, free_bytes) for copy or cross-device moves."""
-    needed_by_dest: dict[Path, int] = {}
+    needed_by_dev: dict[int, tuple[Path, int]] = {}
     for it in plan.items:
         if not it.enabled or it.dst is None or it.status not in {"move", "rename", "copy"}:
             continue
@@ -823,16 +843,22 @@ def check_organize_disk_space(plan: OrganizePlan, mode: str) -> tuple[bool, int,
         probe = it.dst.parent
         while not probe.exists() and probe.parent != probe:
             probe = probe.parent
+        try:
+            dst_dev = probe.stat().st_dev
+        except OSError:
+            continue
         if mode == "copy":
-            needed_by_dest[probe] = needed_by_dest.get(probe, 0) + size
+            prev_probe, prev_req = needed_by_dev.get(dst_dev, (probe, 0))
+            needed_by_dev[dst_dev] = (prev_probe, prev_req + size)
         else:
             try:
-                if it.src.stat().st_dev != probe.stat().st_dev:
-                    needed_by_dest[probe] = needed_by_dest.get(probe, 0) + size
+                if it.src.stat().st_dev != dst_dev:
+                    prev_probe, prev_req = needed_by_dev.get(dst_dev, (probe, 0))
+                    needed_by_dev[dst_dev] = (prev_probe, prev_req + size)
             except OSError:
                 pass
 
-    for probe, req in needed_by_dest.items():
+    for probe, req in needed_by_dev.values():
         ok, free = check_disk_space(probe, req)
         if not ok:
             return False, req, free

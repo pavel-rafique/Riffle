@@ -125,9 +125,12 @@ def scan_for_junk_and_empty(
             except OSError:
                 had_skipped = True
                 continue
+            if is_link:
+                had_skipped = True
+                continue
             if is_dir:
                 child_p = Path(ent.path)
-                if name.startswith(".") or is_link:
+                if name.startswith("."):
                     had_skipped = True
                     continue
                 try:
@@ -255,7 +258,7 @@ def scan_for_junk_and_empty(
                         default_checked=True,
                     )
                 )
-            covered_roots.append(cur)
+                covered_roots.append(cur)
         elif st["has_non_junk_file"]:
             if include_orphan:
                 preview = ", ".join(st["sample_files"][:3])
@@ -270,7 +273,7 @@ def scan_for_junk_and_empty(
                         default_checked=False,
                     )
                 )
-            covered_roots.append(cur)
+                covered_roots.append(cur)
 
     # Filter out OS junk files that already live inside a flagged orphan_dir
     if orphan_candidates and os_junk_candidates:

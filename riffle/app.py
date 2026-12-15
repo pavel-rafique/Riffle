@@ -10031,6 +10031,8 @@ class MainWindow(QMainWindow):
             self._schedule_ui_state_save()
 
     def changeEvent(self, event: QEvent):
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+            self._update_select_all_label(False)
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange and not self._restoring_ui:
             self._saved_maximized = (
@@ -10779,7 +10781,8 @@ class MainWindow(QMainWindow):
             if clip_txt and not self._clipboard_has_image():
                 short_clip = re.sub(r"[\r\n]+", " ", clip_txt)
                 short_clip = short_clip if len(short_clip) <= 28 else short_clip[:25] + "..."
-                paste_cell_act = QAction(f'Paste "{short_clip}" into {col_name}\tCtrl+V', self)
+                safe_clip = short_clip.replace("&", "&&")
+                paste_cell_act = QAction(f'Paste "{safe_clip}" into {col_name}\tCtrl+V', self)
                 paste_cell_act.setIcon(
                     ui_icon("edit-paste", QStyle.StandardPixmap.SP_FileDialogContentsView)
                 )
@@ -10845,7 +10848,8 @@ class MainWindow(QMainWindow):
 
         # 4. Web Lookup, Quick Filter & Copy
         short_q = google_query if len(google_query) <= 44 else google_query[:41] + "..."
-        google_act = QAction(f'Search Google: "{short_q}"\tCtrl+G', self)
+        safe_q = short_q.replace("&", "&&")
+        google_act = QAction(f'Search Google: "{safe_q}"\tCtrl+G', self)
         google_act.setIcon(ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView))
         google_act.triggered.connect(lambda: self.lookup_track_on_web(track, "google"))
         menu.addAction(google_act)
@@ -10865,7 +10869,7 @@ class MainWindow(QMainWindow):
             for preset in presets[:10]:
                 pq = build_custom_google_query(track, preset)
                 pq_short = pq if len(pq) <= 46 else pq[:43] + "..."
-                p_act = QAction(f'Google: "{pq_short}"', self)
+                p_act = QAction(f'Google: "{pq_short.replace("&", "&&")}"', self)
                 p_act.setToolTip(preset)
                 p_act.triggered.connect(
                     lambda _chk=False, t=track, tpl=preset: self.lookup_track_on_web(
@@ -10886,22 +10890,22 @@ class MainWindow(QMainWindow):
         qf_menu = menu.addMenu("Filter by This Song's...")
         qf_menu.setIcon(ui_icon("view-filter", QStyle.StandardPixmap.SP_FileDialogListView))
         if track.artist:
-            a_act = QAction(f"Artist: {track.artist}", self)
+            a_act = QAction(f"Artist: {track.artist.replace('&', '&&')}", self)
             a_act.triggered.connect(lambda: self.artist_edit.setText(track.artist))
             qf_menu.addAction(a_act)
         if track.album:
-            alb_act = QAction(f"Album: {track.album}", self)
+            alb_act = QAction(f"Album: {track.album.replace('&', '&&')}", self)
             alb_act.triggered.connect(lambda: self.album_edit.setText(track.album))
             qf_menu.addAction(alb_act)
         lang_label = track.language or UNTAGGED_FILTER
-        l_act = QAction(f"Language: {lang_label}", self)
+        l_act = QAction(f"Language: {lang_label.replace('&', '&&')}", self)
         l_act.triggered.connect(
             lambda: self._quick_filter_combo(self.language_combo, track.language)
         )
         qf_menu.addAction(l_act)
 
         gen_label = track.genre or UNTAGGED_FILTER
-        g_act = QAction(f"Genre: {gen_label}", self)
+        g_act = QAction(f"Genre: {gen_label.replace('&', '&&')}", self)
         g_act.triggered.connect(
             lambda: self._quick_filter_combo(self.genre_combo, track.genre)
         )
@@ -10914,11 +10918,15 @@ class MainWindow(QMainWindow):
 
         copy_menu = menu.addMenu("Copy")
         copy_menu.setIcon(ui_icon("edit-copy", QStyle.StandardPixmap.SP_DirLinkIcon))
-        copy_cell_act = QAction(f'Copy {col_name} ("{cell_text[:32]}")\tCtrl+C', self)
+        copy_cell_act = QAction(
+            f'Copy {col_name} ("{cell_text[:32].replace("&", "&&")}")\tCtrl+C', self
+        )
         copy_cell_act.triggered.connect(lambda: self._copy_text(cell_text))
         copy_menu.addAction(copy_cell_act)
 
-        copy_aa_act = QAction(f'Copy Artist - Album ("{artist_album[:34]}")\tCtrl+Shift+C', self)
+        copy_aa_act = QAction(
+            f'Copy Artist - Album ("{artist_album[:34].replace("&", "&&")}")\tCtrl+Shift+C', self
+        )
         copy_aa_act.triggered.connect(lambda: self._copy_text(artist_album))
         copy_menu.addAction(copy_aa_act)
 
@@ -12823,11 +12831,6 @@ class MainWindow(QMainWindow):
         if event.key() == Qt.Key.Key_Alt:
             self._update_select_all_label(False)
         super().keyReleaseEvent(event)
-
-    def changeEvent(self, event: QEvent):
-        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
-            self._update_select_all_label(False)
-        super().changeEvent(event)
 
     def _on_select_all_clicked(self):
         if QApplication.keyboardModifiers() & Qt.KeyboardModifier.AltModifier:

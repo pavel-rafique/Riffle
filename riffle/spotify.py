@@ -314,8 +314,10 @@ def fetch_spotify_playlist(
 
 def parse_spotify_csv(csv_path: Path) -> SpotifyPlaylistResult:
     """Parses Exportify / standard Spotify CSV exports into a SpotifyPlaylistResult."""
+    import io
+
     raw_text = csv_path.read_text(encoding="utf-8-sig", errors="replace")
-    reader = csv.DictReader(raw_text.splitlines())
+    reader = csv.DictReader(io.StringIO(raw_text, newline=""))
     if not reader.fieldnames:
         raise ValueError("CSV file has no header row.")
 
@@ -357,7 +359,10 @@ def parse_spotify_csv(csv_path: Path) -> SpotifyPlaylistResult:
             if ":" in val:
                 parts = val.split(":")
                 try:
-                    dur_sec = int(parts[0]) * 60 + int(parts[1])
+                    if len(parts) == 3:
+                        dur_sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+                    else:
+                        dur_sec = int(parts[0]) * 60 + int(parts[1])
                 except (ValueError, IndexError):
                     dur_sec = 0
             else:
@@ -505,7 +510,7 @@ def match_spotify_tracks_to_library(
         for trk in by_core_title.get(ct, ()):
             pool_map[trk.abs_path] = trk
 
-        if not pool_map:
+        if not by_exact.get((ct, pa)):
             for tok in _artist_tokens(sp.artist):
                 for trk in by_artist_tok.get(tok, ()):
                     pool_map[trk.abs_path] = trk
