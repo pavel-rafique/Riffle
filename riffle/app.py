@@ -3,11 +3,13 @@ import sys
 sys.dont_write_bytecode = True
 
 import dataclasses
+import datetime
 import html
 import json
 import os
 import re
 import signal
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -25,6 +27,7 @@ from PyQt6.QtCore import (
     QModelIndex,
     QObject,
     QPoint,
+    QPointF,
     QRect,
     QRectF,
     QSettings,
@@ -49,6 +52,7 @@ from PyQt6.QtGui import (
     QDropEvent,
     QFileSystemModel,
     QFont,
+    QFontDatabase,
     QIcon,
     QImage,
     QIntValidator,
@@ -62,6 +66,7 @@ from PyQt6.QtGui import (
     QPolygon,
     QResizeEvent,
     QShortcut,
+    QTextCursor,
     QTransform,
 )
 from PyQt6.QtWidgets import (
@@ -94,6 +99,7 @@ from PyQt6.QtWidgets import (
     QSplitter,
     QStyle,
     QStyledItemDelegate,
+    QTabWidget,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
@@ -444,6 +450,39 @@ def make_clear_list_icon() -> QIcon:
     return QIcon(pix)
 
 
+def make_broom_icon() -> QIcon:
+    """Crisp monochrome line-art broomstick icon matching system symbolic icons."""
+    app_inst = QApplication.instance()
+    fg = (
+        app_inst.palette().color(QPalette.ColorRole.ButtonText)
+        if app_inst is not None
+        else QColor(220, 220, 220)
+    )
+    pix = QPixmap(24, 24)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(fg, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    # Diagonal broomstick handle (top-right -> center)
+    painter.drawLine(QPointF(20.0, 3.5), QPointF(11.5, 12.0))
+    # Collar binding across the neck
+    painter.drawLine(QPointF(8.5, 9.2), QPointF(14.8, 15.5))
+    # Flared bristle fan sweeping down-left
+    bristle_path = QPainterPath()
+    bristle_path.moveTo(8.5, 9.2)
+    bristle_path.quadTo(5.5, 12.5, 2.8, 16.2)
+    bristle_path.lineTo(7.8, 21.2)
+    bristle_path.quadTo(11.5, 18.5, 14.8, 15.5)
+    bristle_path.closeSubpath()
+    painter.drawPath(bristle_path)
+    # Inner bristle strokes
+    painter.drawLine(QPointF(10.4, 13.6), QPointF(5.2, 18.6))
+    painter.drawLine(QPointF(12.2, 15.2), QPointF(6.8, 20.0))
+    painter.end()
+    return QIcon(pix)
+
+
 def _rlabel(text: str) -> QLabel:
     lbl = QLabel(text)
     lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -493,6 +532,14 @@ def format_size(num_bytes: int) -> str:
     if mb < 1024:
         return f"{mb:.1f} MB"
     return f"{mb / 1024:.2f} GB"
+
+
+def format_bit_depth(track: Track) -> str:
+    if track.fmt in {"DSF", "DFF"}:
+        return "1-bit (DSD)"
+    if track.bit_depth > 0:
+        return f"{track.bit_depth}-bit"
+    return ""
 
 
 def format_sample_spec(track: Track) -> str:
@@ -550,6 +597,286 @@ def parse_search_query(query: str) -> tuple[list[str], list[str]]:
                 if term:
                     must_include.append(term)
     return must_include, must_exclude
+
+
+_SMART_FIELD_ALIASES: dict[str, str] = {
+    "title": "title",
+    "t": "title",
+    "artist": "artist",
+    "a": "artist",
+    "albumartist": "album_artist",
+    "aa": "album_artist",
+    "album": "album",
+    "alb": "album",
+    "genre": "genre",
+    "g": "genre",
+    "lang": "language",
+    "language": "language",
+    "l": "language",
+    "composer": "composer",
+    "comp": "composer",
+    "comment": "comment",
+    "c": "comment",
+    "fmt": "fmt",
+    "format": "fmt",
+    "ext": "fmt",
+    "path": "path",
+    "folder": "path",
+    "file": "path",
+    "year": "year",
+    "date": "year",
+    "y": "year",
+}
+
+_SMART_TOKEN_RE = re.compile(
+    r'\||'
+    r'(?P<spec_neg>-)?(?P<spec_num>\d+(?:\.\d+)?)[\s-]*(?P<spec_unit>khz|kbps|bit)(?=$|[\s|])|'
+    r'(?P<neg>-)?(?:(?P<field>[A-Za-z]+):)?(?:"(?P<qval>[^"]*)(?:"|$)|(?P<bval>[^\s|]+))',
+    re.IGNORECASE,
+)
+_YEAR_RANGE_RE = re.compile(r"^(\d{4})-(\d{4})$")
+_YEAR_CMP_RE = re.compile(r"^(>=|<=|>|<)(\d{4})$")
+_PUNCT_FOLD_RE = re.compile(r"[/_\-.,()\[\]:;!?&]+")
+
+
+def normalize_search_str(text: str) -> str:
+    """Accent-stripped, quote/dash-normalized lowercase string for forgiving search."""
+    if not text:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    out = stripped.lower()
+    out = (
+        out.replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u00b4", "'")
+        .replace("`", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+    )
+    return out
+
+
+def fold_search_punct(norm_text: str) -> str:
+    """Punctuation-folded form: strips apostrophes and turns slashes/dashes into spaces."""
+    if not norm_text:
+        return ""
+    s = norm_text.replace("'", "")
+    s = _PUNCT_FOLD_RE.sub(" ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+@dataclass(frozen=True)
+class SearchTerm:
+    field: Optional[str]  # canonical field name or None for everything
+    norm: str
+    folded: str
+    negated: bool = False
+    year_min: Optional[int] = None
+    year_max: Optional[int] = None
+    spec_num: Optional[float] = None
+
+
+def parse_smart_search(query: str) -> list[list[SearchTerm]]:
+    """Parse search query into AND-of-OR groups with field prefixes, year ranges, quotes & negation.
+
+    Examples:
+      - 'jazz | blues -live' -> [[jazz, blues], [-live]]
+      - 'rock flac OR dsf'   -> [[rock], [flac, dsf]]
+      - 'artist:"pink floyd" year:1970-1979' -> [[artist:pink floyd], [year:1970-1979]]
+    """
+    raw = query.strip()
+    if not raw:
+        return []
+
+    groups: list[list[SearchTerm]] = []
+    pending_or = False
+
+    for m in _SMART_TOKEN_RE.finditer(raw):
+        tok = m.group(0)
+        if tok == "|":
+            if groups:
+                pending_or = True
+            continue
+
+        spec_unit = m.group("spec_unit")
+        if spec_unit is not None:
+            unit_l = spec_unit.lower()
+            try:
+                num_val = float(m.group("spec_num"))
+            except (TypeError, ValueError):
+                continue
+            spec_field = f"_spec_{unit_l}"
+            norm_tok = normalize_search_str(f"{m.group('spec_num')}{unit_l}")
+            term = SearchTerm(
+                field=spec_field,
+                norm=norm_tok,
+                folded=fold_search_punct(norm_tok),
+                negated=bool(m.group("spec_neg")),
+                spec_num=num_val,
+            )
+            if pending_or and groups:
+                groups[-1].append(term)
+                pending_or = False
+            else:
+                groups.append([term])
+                pending_or = False
+            continue
+
+        neg = bool(m.group("neg"))
+        raw_field = m.group("field")
+        qval = m.group("qval")
+        bval = m.group("bval")
+
+        # Standalone uppercase OR acts as boolean OR (lowercase 'or' searches normally, e.g. 'dead or alive')
+        if not neg and raw_field is None and qval is None and bval == "OR":
+            if groups:
+                pending_or = True
+            continue
+
+        # Ignore bare dangling field prefix while typing (e.g. 'artist:' before typing a name)
+        if raw_field is None and qval is None and bval and bval.endswith(":"):
+            if bval[:-1].lower() in _SMART_FIELD_ALIASES:
+                continue
+
+        val_raw = qval if qval is not None else (bval or "")
+        field_key: Optional[str] = None
+        if raw_field is not None:
+            mapped = _SMART_FIELD_ALIASES.get(raw_field.lower())
+            if mapped is not None:
+                field_key = mapped
+            else:
+                # Unknown prefix (e.g. 're:zero' or 'http:foo'): treat entire token as general text
+                val_raw = f"{raw_field}:{val_raw}"
+
+        norm_val = normalize_search_str(val_raw).strip()
+        if not norm_val:
+            continue
+        folded_val = fold_search_punct(norm_val)
+
+        # Standalone unquoted quality keywords match exact audio flags (never polluting general text)
+        if field_key is None and qval is None and norm_val in {"lossless", "lossy", "hires", "hi-res", "dsd"}:
+            field_key = "_spec_quality"
+            if norm_val == "hi-res":
+                norm_val = "hires"
+                folded_val = "hires"
+
+        y_min: Optional[int] = None
+        y_max: Optional[int] = None
+        if field_key == "year":
+            rm = _YEAR_RANGE_RE.match(norm_val)
+            cm = _YEAR_CMP_RE.match(norm_val)
+            if rm:
+                y1, y2 = int(rm.group(1)), int(rm.group(2))
+                y_min, y_max = (min(y1, y2), max(y1, y2))
+            elif cm:
+                op, yr = cm.group(1), int(cm.group(2))
+                if op == ">=":
+                    y_min = yr
+                elif op == ">":
+                    y_min = yr + 1
+                elif op == "<=":
+                    y_max = yr
+                elif op == "<":
+                    y_max = yr - 1
+
+        term = SearchTerm(
+            field=field_key,
+            norm=norm_val,
+            folded=folded_val,
+            negated=neg,
+            year_min=y_min,
+            year_max=y_max,
+        )
+        if pending_or and groups:
+            groups[-1].append(term)
+            pending_or = False
+        else:
+            groups.append([term])
+            pending_or = False
+
+    return groups
+
+
+def build_track_search_haystack(track: Track) -> tuple[str, str]:
+    """Build (accent_normalized, punctuation_folded) searchable haystack from real tags and path."""
+    raw = (
+        f"{track.title} {track.artist} {track.album_artist} {track.album} "
+        f"{track.composer} {track.genre} {track.language} {track.comment} "
+        f"{track.raw_date} {track.fmt} {track.rel_path}"
+    )
+    norm = normalize_search_str(raw)
+    return norm, fold_search_punct(norm)
+
+
+def _match_text_pair(term: SearchTerm, norm_text: str, folded_text: str) -> bool:
+    if term.norm in norm_text:
+        return True
+    if term.folded and term.folded in folded_text:
+        return True
+    return False
+
+
+def _track_matches_term(track: Track, term: SearchTerm, norm_all: str, folded_all: str) -> bool:
+    if term.field is None:
+        matched = _match_text_pair(term, norm_all, folded_all)
+    elif term.field == "_spec_khz":
+        matched = (
+            term.spec_num is not None
+            and track.sample_rate > 0
+            and abs((track.sample_rate / 1000.0) - term.spec_num) < 0.05
+        )
+    elif term.field == "_spec_bit":
+        eff_bd = 1 if track.fmt in {"DSF", "DFF"} else track.bit_depth
+        matched = (
+            term.spec_num is not None
+            and eff_bd > 0
+            and eff_bd == int(round(term.spec_num))
+        )
+    elif term.field == "_spec_kbps":
+        matched = (
+            term.spec_num is not None
+            and track.bitrate > 0
+            and track.bitrate == int(round(term.spec_num))
+        )
+    elif term.field == "_spec_quality":
+        if term.norm == "lossless":
+            matched = bool(track.is_lossless)
+        elif term.norm == "lossy":
+            matched = not track.is_lossless
+        elif term.norm == "hires":
+            matched = bool(track.is_hires)
+        elif term.norm == "dsd":
+            matched = track.fmt in {"DSF", "DFF"}
+        else:
+            matched = False
+    elif term.field == "fmt" and term.norm == "dsd":
+        matched = track.fmt in {"DSF", "DFF"}
+    elif term.field == "year":
+        if term.year_min is not None or term.year_max is not None:
+            if track.year is None:
+                matched = False
+            else:
+                matched = True
+                if term.year_min is not None and track.year < term.year_min:
+                    matched = False
+                if term.year_max is not None and track.year > term.year_max:
+                    matched = False
+        else:
+            yr_text = normalize_search_str(f"{track.raw_date} {track.year or ''}")
+            matched = _match_text_pair(term, yr_text, fold_search_punct(yr_text))
+    else:
+        if term.field == "artist":
+            raw_val = f"{track.artist} {track.album_artist}"
+        elif term.field == "path":
+            raw_val = f"{track.rel_path} {track.abs_path}"
+        else:
+            raw_val = str(getattr(track, term.field, "") or "")
+        nv = normalize_search_str(raw_val)
+        matched = _match_text_pair(term, nv, fold_search_punct(nv))
+    return (not matched) if term.negated else matched
 
 
 DEFAULT_GOOGLE_SEARCH_TEMPLATE = "%artist% - %album% full release date"
@@ -700,9 +1027,10 @@ class TrackTableModel(QAbstractTableModel):
         "Track Peak",
         "Album Gain",
         "Album Peak",
+        "Bit Depth",
     ]
     DEFAULT_HIDDEN_COLS = {11, 12, 13, 14, 15, 16, 18, 19, 20, 21}
-    RIGHT_ALIGNED_COLS = {0, 6, 7, 8, 9, 10, 12, 15, 18, 19, 20, 21}
+    RIGHT_ALIGNED_COLS = {0, 6, 7, 8, 9, 10, 12, 15, 18, 19, 20, 21, 22}
     CENTER_ALIGNED_COLS = {16}
     COLUMN_TO_TAG_FIELD = {
         0: "track_num",
@@ -1068,6 +1396,8 @@ class TrackTableModel(QAbstractTableModel):
                 return track.rg_album_gain
             if col == 21:
                 return track.rg_album_peak
+            if col == 22:
+                return format_bit_depth(track)
 
         is_del = track.abs_path in self._trashed_paths
         tag_field = self.COLUMN_TO_TAG_FIELD.get(col)
@@ -1101,10 +1431,10 @@ class TrackTableModel(QAbstractTableModel):
                 if (col in self.COLUMN_TO_TAG_FIELD and not is_del)
                 else ""
             )
-            if col == 8:
+            if col == 8 or col == 22:
                 spec = format_sample_spec(track)
                 tier = "Hi-Res" if track.is_hires else ("Lossless" if track.is_lossless else "Lossy")
-                body = " · ".join(p for p in (tier, spec, f"{track.bitrate} kbps") if p)
+                body = " · ".join(p for p in (tier, spec, f"{track.bitrate} kbps" if track.bitrate > 0 else "") if p)
                 return prefix + body
             if col in (0, 1, 2, 3, 4, 5, 6, 11, 13, 14, 15, 17):
                 val = str(self.data(index, Qt.ItemDataRole.DisplayRole) or "")
@@ -1143,13 +1473,46 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
     def __init__(self):
         super().__init__()
         self.criteria = FilterCriteria()
-        self._inc_terms: list[str] = []
-        self._exc_terms: list[str] = []
+        self._search_groups: list[list[SearchTerm]] = []
+        self._search_cache: dict[tuple, tuple[str, str]] = {}
+        self._norm_artist = ""
+        self._norm_album = ""
+        self._norm_title = ""
+        self._norm_composer = ""
+        self._norm_comment = ""
 
     def set_criteria(self, criteria: FilterCriteria):
         self.criteria = criteria
-        self._inc_terms, self._exc_terms = parse_search_query(criteria.general)
+        self._search_groups = parse_smart_search(criteria.general)
+        self._norm_artist = normalize_search_str(criteria.artist)
+        self._norm_album = normalize_search_str(criteria.album)
+        self._norm_title = normalize_search_str(criteria.title)
+        self._norm_composer = normalize_search_str(criteria.composer)
+        self._norm_comment = normalize_search_str(criteria.comment)
         self.invalidateFilter()
+
+    def _get_track_haystack(self, track: Track) -> tuple[str, str]:
+        cache_key = (
+            id(track),
+            track.title,
+            track.artist,
+            track.album_artist,
+            track.album,
+            track.genre,
+            track.language,
+            track.raw_date,
+            track.composer,
+            track.comment,
+            track.rel_path,
+        )
+        cached = self._search_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if len(self._search_cache) > 60000:
+            self._search_cache.clear()
+        pair = build_track_search_haystack(track)
+        self._search_cache[cache_key] = pair
+        return pair
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         model: TrackTableModel = self.sourceModel()
@@ -1289,18 +1652,20 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
             ):
                 return False
 
-        # 9. Field-specific substring filters
-        if c.artist:
-            q_art = c.artist.lower()
-            if q_art not in track.artist.lower() and q_art not in track.album_artist.lower():
+        # 9. Field-specific substring filters (accent-tolerant)
+        if self._norm_artist:
+            if (
+                self._norm_artist not in normalize_search_str(track.artist)
+                and self._norm_artist not in normalize_search_str(track.album_artist)
+            ):
                 return False
-        if c.album and c.album.lower() not in track.album.lower():
+        if self._norm_album and self._norm_album not in normalize_search_str(track.album):
             return False
-        if c.title and c.title.lower() not in track.title.lower():
+        if self._norm_title and self._norm_title not in normalize_search_str(track.title):
             return False
-        if c.composer and c.composer.lower() not in track.composer.lower():
+        if self._norm_composer and self._norm_composer not in normalize_search_str(track.composer):
             return False
-        if c.comment and c.comment.lower() not in track.comment.lower():
+        if self._norm_comment and self._norm_comment not in normalize_search_str(track.comment):
             return False
         if c.path_sub:
             norm_p = c.path_sub.replace("\\", "/").lower()
@@ -1310,18 +1675,14 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
             ):
                 return False
 
-        # 10. Smart Everything Search (phrases + negation)
-        if self._inc_terms or self._exc_terms:
-            haystack = (
-                f"{track.title} {track.artist} {track.album_artist} {track.album} "
-                f"{track.composer} {track.genre} {track.language} {track.comment} "
-                f"{track.raw_date} {track.fmt} {track.rel_path}"
-            ).lower()
-            for term in self._inc_terms:
-                if term not in haystack:
-                    return False
-            for term in self._exc_terms:
-                if term in haystack:
+        # 10. Smart Everything Search (accents/punct, OR/|, field:value, year ranges, phrases, -negation)
+        if self._search_groups:
+            norm_all, folded_all = self._get_track_haystack(track)
+            for or_group in self._search_groups:
+                if not any(
+                    _track_matches_term(track, term, norm_all, folded_all)
+                    for term in or_group
+                ):
                     return False
 
         return True
@@ -1393,6 +1754,9 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
             return (*TrackFilterProxyModel._parse_rg_number(track.rg_album_gain), art, alb, disc, trk, rel)
         if col == 21:
             return (*TrackFilterProxyModel._parse_rg_number(track.rg_album_peak), art, alb, disc, trk, rel)
+        if col == 22:
+            bd = 1 if track.fmt in {"DSF", "DFF"} else track.bit_depth
+            return (bd, track.sample_rate, track.bitrate, art, alb, rel)
         return (track.abs_path.lower(),)
 
     def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
@@ -2547,7 +2911,7 @@ class _AddTagDialog(QDialog):
 
 
 class AllTagsDialog(QDialog):
-    """Inspect and safely edit, add, or delete all tags stored inside an audio file, with Prev/Next navigation."""
+    """Unified Song Properties (read-only) & All Tags editor (Alt+Enter / Ctrl+E), with Prev/Next navigation."""
 
     def __init__(
         self,
@@ -2557,6 +2921,8 @@ class AllTagsDialog(QDialog):
         on_saved_cb: Optional[Callable[[Track, Track, RawTagEditAction], None]] = None,
         track_list: Optional[list[Track]] = None,
         current_index: int = 0,
+        initial_tab: str = "tags",  # "properties" or "tags"
+        on_open_folder_cb: Optional[Callable[[Track], None]] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -2566,21 +2932,23 @@ class AllTagsDialog(QDialog):
         self.library_root = library_root
         self.before_start_cb = before_start_cb
         self.on_saved_cb = on_saved_cb
+        self._on_open_folder_cb = on_open_folder_cb
         self._updating_table = False
         self.container_label: str = ""
         self.container_kind: str = "unknown"
         self._orig_entries: list[RawTagEntry] = []
         self._orig_by_key: dict[str, RawTagEntry] = {}
         self._rows: list[dict] = []
+        self._plain_report: str = ""
 
-        self.resize(780, 540)
-        self.setMinimumSize(600, 400)
+        self.resize(780, 580)
+        self.setMinimumSize(600, 420)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(8)
 
-        # --- Zone 1: Compact Track Header Card (Track Info on left, Counter + Prev/Next on right) ---
+        # --- Zone 1: Shared Track Header Card (Cover + Track Info on left, Counter + Prev/Next on right) ---
         hdr_card = QFrame()
         hdr_card.setObjectName("all_tags_hdr")
         hdr_card.setStyleSheet(
@@ -2593,14 +2961,28 @@ class AllTagsDialog(QDialog):
         hdr_row.setContentsMargins(10, 8, 10, 8)
         hdr_row.setSpacing(10)
 
+        self.cover_lbl = QLabel()
+        self.cover_lbl.setFixedSize(72, 72)
+        self.cover_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cover_lbl.setStyleSheet(
+            "QLabel { border: 1px solid rgba(128,128,128,0.35); border-radius: 5px; "
+            "background: rgba(128,128,128,0.08); color: #888; font-size: 10px; }"
+        )
+        hdr_row.addWidget(self.cover_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
         info_col = QVBoxLayout()
         info_col.setContentsMargins(0, 0, 0, 0)
         info_col.setSpacing(2)
         self.hdr_lbl = QLabel("")
         self.hdr_lbl.setWordWrap(False)
+        self.hdr_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.hdr_lbl.setMinimumWidth(80)
+        self.spec_lbl = ElidedLabel("")
+        self.spec_lbl.setStyleSheet("color: #6b7280; font-size: 11px;")
         self.path_lbl = ElidedLabel("")
         self.path_lbl.setStyleSheet("color: #6b7280; font-size: 11px;")
         info_col.addWidget(self.hdr_lbl)
+        info_col.addWidget(self.spec_lbl)
         info_col.addWidget(self.path_lbl)
         hdr_row.addLayout(info_col, 1)
 
@@ -2628,7 +3010,52 @@ class AllTagsDialog(QDialog):
         hdr_row.addLayout(nav_row)
         layout.addWidget(hdr_card)
 
-        # --- Zone 2: Unified Table Toolbar (Filter + Add / Delete / Revert) ---
+        # --- Zone 2: Unified 2-Tab Widget (Tab 0: Properties, Tab 1: All Tags Editor) ---
+        self.tabs = QTabWidget()
+
+        # Tab 0: Properties (read-only technical, file, ReplayGain & core metadata)
+        props_tab = QWidget()
+        props_lay = QVBoxLayout(props_tab)
+        props_lay.setContentsMargins(6, 6, 6, 6)
+        props_lay.setSpacing(6)
+
+        self.props_tree = QTreeWidget()
+        self.props_tree.setColumnCount(2)
+        self.props_tree.setHeaderLabels(["Property", "Value"])
+        self.props_tree.setAlternatingRowColors(True)
+        self.props_tree.setRootIsDecorated(True)
+        self.props_tree.setUniformRowHeights(False)
+        self.props_tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.props_tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        phdr = self.props_tree.header()
+        phdr.setStretchLastSection(True)
+        phdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        phdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.props_tree.setColumnWidth(0, 190)
+        props_lay.addWidget(self.props_tree, 1)
+
+        props_btn_row = QHBoxLayout()
+        props_btn_row.setSpacing(6)
+        self.copy_all_btn = QPushButton("Copy All Info")
+        self.copy_all_btn.setIcon(ui_icon("edit-copy", QStyle.StandardPixmap.SP_DirLinkIcon))
+        self.copy_all_btn.clicked.connect(self._copy_all_info)
+        props_btn_row.addWidget(self.copy_all_btn)
+
+        self.open_dir_btn = QPushButton("Open Folder")
+        self.open_dir_btn.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
+        self.open_dir_btn.clicked.connect(self._open_folder)
+        self.open_dir_btn.setVisible(self._on_open_folder_cb is not None)
+        props_btn_row.addWidget(self.open_dir_btn)
+        props_btn_row.addStretch()
+        props_lay.addLayout(props_btn_row)
+        self.tabs.addTab(props_tab, "Properties")
+
+        # Tab 1: All Tags (editable tag inspector with live tag filter)
+        tags_tab = QWidget()
+        tags_lay = QVBoxLayout(tags_tab)
+        tags_lay.setContentsMargins(6, 6, 6, 6)
+        tags_lay.setSpacing(6)
+
         toolbar_row = QHBoxLayout()
         toolbar_row.setSpacing(6)
         self.filter_edit = QLineEdit()
@@ -2658,9 +3085,8 @@ class AllTagsDialog(QDialog):
         toolbar_row.addWidget(self.add_tag_btn)
         toolbar_row.addWidget(self.del_tag_btn)
         toolbar_row.addWidget(self.revert_btn)
-        layout.addLayout(toolbar_row)
+        tags_lay.addLayout(toolbar_row)
 
-        # --- Zone 3: Tags Table ---
         self.tags_table = QTableWidget(0, 3)
         self.tags_table.setHorizontalHeaderLabels(["Tag", "Value", "Status"])
         self.tags_table.setAlternatingRowColors(True)
@@ -2677,9 +3103,13 @@ class AllTagsDialog(QDialog):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.tags_table.itemChanged.connect(self._on_cell_edited)
         self.tags_table.itemSelectionChanged.connect(self._update_row_buttons)
-        layout.addWidget(self.tags_table, 1)
+        tags_lay.addWidget(self.tags_table, 1)
 
-        # --- Zone 4: Footer (Summary on left, Save / Close on right) ---
+        self.tabs.addTab(tags_tab, "All Tags")
+        self.tabs.setCurrentIndex(0 if initial_tab == "properties" else 1)
+        layout.addWidget(self.tabs, 1)
+
+        # --- Zone 3: Footer (Summary on left, Save / Close on right) ---
         bottom_row = QHBoxLayout()
         bottom_row.setSpacing(6)
         self.summary_label = QLabel("")
@@ -2700,6 +3130,9 @@ class AllTagsDialog(QDialog):
 
         QShortcut(QKeySequence("Alt+Left"), self).activated.connect(lambda: self.step_track(-1))
         QShortcut(QKeySequence("Alt+Right"), self).activated.connect(lambda: self.step_track(1))
+        copy_prop_sc = QShortcut(QKeySequence.StandardKey.Copy, self.props_tree)
+        copy_prop_sc.setContext(Qt.ShortcutContext.WidgetShortcut)
+        copy_prop_sc.activated.connect(self._copy_selected_prop)
 
         self._load_track_at(self.current_index)
 
@@ -2715,10 +3148,20 @@ class AllTagsDialog(QDialog):
         )
         self._orig_by_key = {e.key: e for e in self._orig_entries}
         fname = Path(self.track.abs_path).name
-        self.setWindowTitle(f"All Tags — {fname}")
+        self.setWindowTitle(f"Properties & All Tags — {fname}")
         self.hdr_lbl.setText(
             f"<b>{html.escape(fname)}</b>  •  {html.escape(self.container_label)}"
         )
+        tier = "Hi-Res" if self.track.is_hires else ("Lossless" if self.track.is_lossless else "Lossy")
+        spec_parts = [
+            self.track.fmt,
+            tier,
+            format_sample_spec(self.track),
+            f"{self.track.bitrate} kbps" if self.track.bitrate > 0 else "",
+            format_duration(self.track.duration),
+            format_size(self.track.size),
+        ]
+        self.spec_lbl.setText(" · ".join(p for p in spec_parts if p))
         self.path_lbl.setText(self.track.abs_path)
         self.path_lbl.setToolTip(self.track.abs_path)
         can_add = self.container_kind != "unknown"
@@ -2737,7 +3180,187 @@ class AllTagsDialog(QDialog):
         self.prev_btn.setEnabled(self.current_index > 0)
         self.next_btn.setEnabled(self.current_index < total - 1)
         self.pos_lbl.setText(f"{self.current_index + 1} / {total}")
+        self.tabs.setTabText(1, f"All Tags ({len(self._orig_entries)})")
+        self._populate_properties_tab()
         self._reset_from_original()
+
+    @staticmethod
+    def _probe_extra_audio_info(path: Path) -> tuple[str, str, str]:
+        """Return (channels_str, exact_duration_str, md5_str) via read-only Mutagen probe."""
+        ch_str = ""
+        dur_exact = ""
+        md5_str = ""
+        try:
+            import mutagen
+
+            audio = mutagen.File(str(path), easy=False)
+            info = getattr(audio, "info", None) if audio is not None else None
+            if info is not None:
+                ch = getattr(info, "channels", 0) or 0
+                if ch == 1:
+                    ch_str = "1 (Mono)"
+                elif ch == 2:
+                    ch_str = "2 (Stereo)"
+                elif ch == 6:
+                    ch_str = "6 (5.1 Surround)"
+                elif ch == 8:
+                    ch_str = "8 (7.1 Surround)"
+                elif ch > 0:
+                    ch_str = str(ch)
+                length = getattr(info, "length", 0.0) or 0.0
+                if length > 0:
+                    dur_exact = f"{format_duration(int(round(length)))} ({length:.2f} s)"
+                md5_val = getattr(info, "md5_signature", 0) or 0
+                if isinstance(md5_val, int) and md5_val > 0:
+                    md5_str = f"{md5_val:032x}"
+        except Exception:
+            pass
+        return ch_str, dur_exact, md5_str
+
+    def _populate_properties_tab(self):
+        trk = self.track
+        path = Path(trk.abs_path)
+        tier = "Hi-Res" if trk.is_hires else ("Lossless" if trk.is_lossless else "Lossy")
+
+        art_info = "None"
+        payload = extract_track_artwork(path) if path.is_file() else None
+        if payload is not None and payload.data:
+            pm = QPixmap()
+            if pm.loadFromData(payload.data):
+                scaled = pm.scaled(
+                    68,
+                    68,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                self.cover_lbl.setPixmap(scaled)
+                self.cover_lbl.setText("")
+                kb = len(payload.data) / 1024.0
+                fmt_label = payload.mime.split("/")[-1].upper() if payload.mime else "IMAGE"
+                art_info = f"Yes — {pm.width()} × {pm.height()} px · {fmt_label} · {kb:.1f} KB"
+            else:
+                self.cover_lbl.setPixmap(QPixmap())
+                self.cover_lbl.setText("No Cover")
+        else:
+            self.cover_lbl.setPixmap(QPixmap())
+            self.cover_lbl.setText("No Cover")
+
+        mtime_str = ""
+        size_bytes = trk.size
+        try:
+            st = path.stat()
+            size_bytes = st.st_size
+            mtime_str = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        except OSError:
+            pass
+        ch_str, dur_exact, md5_str = self._probe_extra_audio_info(path)
+        if not dur_exact and trk.duration > 0:
+            dur_exact = f"{format_duration(trk.duration)} ({trk.duration} s)"
+
+        yr_str = trk.raw_date or (str(trk.year) if trk.year is not None else "")
+        track_disp = ""
+        if trk.track_num is not None:
+            track_disp = (
+                f"{trk.track_num}/{trk.track_total}" if trk.track_total else str(trk.track_num)
+            )
+        disc_disp = ""
+        if trk.disc_num is not None:
+            disc_disp = (
+                f"{trk.disc_num}/{trk.disc_total}" if trk.disc_total else str(trk.disc_num)
+            )
+        sr_str = ""
+        if trk.sample_rate > 0:
+            khz = trk.sample_rate / 1000.0
+            khz_s = f"{khz:.1f}".rstrip("0").rstrip(".")
+            sr_str = f"{trk.sample_rate:,} Hz ({khz_s} kHz)"
+        bd_str = format_bit_depth(trk) or "N/A (lossy)"
+        br_str = f"{trk.bitrate:,} kbps" if trk.bitrate > 0 else ""
+
+        sections: list[tuple[str, list[tuple[str, str]]]] = [
+            (
+                "File Information",
+                [
+                    ("File Name", path.name),
+                    ("Folder", str(path.parent)),
+                    ("Full Path", str(path)),
+                    ("File Size", f"{format_size(size_bytes)} ({size_bytes:,} bytes)"),
+                    ("Last Modified", mtime_str or "—"),
+                ],
+            ),
+            (
+                "Audio & Technical",
+                [
+                    ("Format / Codec", trk.fmt or "—"),
+                    ("Tag Container", self.container_label or "—"),
+                    ("Quality Tier", tier),
+                    ("Duration", dur_exact or "—"),
+                    ("Sample Rate", sr_str or "—"),
+                    ("Bit Depth", bd_str),
+                    ("Bitrate", br_str or "—"),
+                    ("Channels", ch_str or "—"),
+                    *([] if not md5_str else [("Audio MD5", md5_str)]),
+                    ("Embedded Cover Art", art_info),
+                ],
+            ),
+            (
+                "ReplayGain",
+                [
+                    ("Track Gain", trk.rg_track_gain or "—"),
+                    ("Track Peak", trk.rg_track_peak or "—"),
+                    ("Album Gain", trk.rg_album_gain or "—"),
+                    ("Album Peak", trk.rg_album_peak or "—"),
+                ],
+            ),
+            (
+                "Core Metadata",
+                [
+                    ("Title", trk.title or "—"),
+                    ("Artist", trk.artist or "—"),
+                    ("Album Artist", trk.album_artist or "—"),
+                    ("Album", trk.album or "—"),
+                    ("Track #", track_disp or "—"),
+                    ("Disc #", disc_disp or "—"),
+                    ("Year / Date", yr_str or "—"),
+                    ("Genre", trk.genre or "—"),
+                    ("Language", trk.language or "—"),
+                    ("Composer", trk.composer or "—"),
+                    ("Comment", trk.comment or "—"),
+                ],
+            ),
+        ]
+
+        self.props_tree.clear()
+        cat_font = QFont()
+        cat_font.setBold(True)
+        report_lines: list[str] = []
+        for sec_name, rows in sections:
+            cat_item = QTreeWidgetItem([sec_name, ""])
+            cat_item.setFont(0, cat_font)
+            cat_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            self.props_tree.addTopLevelItem(cat_item)
+            cat_item.setFirstColumnSpanned(True)
+            cat_item.setExpanded(True)
+            report_lines.append(f"[{sec_name}]")
+            for k, v in rows:
+                child = QTreeWidgetItem([k, v])
+                child.setToolTip(1, v)
+                cat_item.addChild(child)
+                report_lines.append(f"{k}: {v}")
+            report_lines.append("")
+        self._plain_report = "\n".join(report_lines).strip()
+
+    def _copy_selected_prop(self):
+        item = self.props_tree.currentItem()
+        if item is not None and item.parent() is not None:
+            QApplication.clipboard().setText(item.text(1))
+
+    def _copy_all_info(self):
+        if self._plain_report:
+            QApplication.clipboard().setText(self._plain_report)
+
+    def _open_folder(self):
+        if self._on_open_folder_cb is not None:
+            self._on_open_folder_cb(self.track)
 
     def step_track(self, delta: int) -> bool:
         target_idx = self.current_index + delta
@@ -3177,8 +3800,10 @@ class ReplayGainDialog(QDialog):
             )
 
     def _populate_initial_rows(self):
+        self._row_by_path: dict[str, int] = {}
         self.table.setRowCount(len(self.tracks))
         for r, trk in enumerate(self.tracks):
+            self._row_by_path[trk.abs_path] = r
             title = trk.title or Path(trk.abs_path).name
             group = trk.album or Path(trk.abs_path).parent.name
             status = "Tagged" if track_has_replaygain(trk) else "Not scanned"
@@ -3230,7 +3855,19 @@ class ReplayGainDialog(QDialog):
             return
         self._save_options()
         self.results = []
-        self.table.setRowCount(0)
+        if self.table.rowCount() != len(self.tracks) or not getattr(self, "_row_by_path", None):
+            self._populate_initial_rows()
+        for r in range(self.table.rowCount()):
+            status_item = self.table.item(r, 2)
+            if status_item is None:
+                status_item = QTableWidgetItem("Pending...")
+                self.table.setItem(r, 2, status_item)
+            else:
+                status_item.setText("Pending...")
+            for c in range(self.table.columnCount()):
+                cell = self.table.item(r, c)
+                if cell is not None:
+                    cell.setForeground(QBrush())
         self.apply_btn.setEnabled(False)
         self._set_controls_enabled(False)
         self.scan_btn.setText("Cancel Scan")
@@ -3259,9 +3896,13 @@ class ReplayGainDialog(QDialog):
         self.status_lbl.setText(f"{done}/{total} — {label}")
 
     def _on_group_scanned(self, batch: list[ReplayGainResult]):
+        row_map = getattr(self, "_row_by_path", {})
         for res in batch:
-            r = self.table.rowCount()
-            self.table.insertRow(r)
+            r = row_map.get(res.abs_path)
+            if r is None or r >= self.table.rowCount():
+                r = self.table.rowCount()
+                self.table.insertRow(r)
+                row_map[res.abs_path] = r
             vals = [
                 res.title,
                 res.group_label,
@@ -3271,15 +3912,19 @@ class ReplayGainDialog(QDialog):
                 res.album_gain,
                 res.album_peak,
             ]
+            is_err = res.status.startswith("Error")
             for c, txt in enumerate(vals):
-                item = QTableWidgetItem(txt)
-                if c >= 3:
-                    item.setTextAlignment(
-                        int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                    )
-                if res.status.startswith("Error"):
-                    item.setForeground(QBrush(QColor(210, 60, 60)))
-                self.table.setItem(r, c, item)
+                item = self.table.item(r, c)
+                if item is None:
+                    item = QTableWidgetItem(txt)
+                    if c >= 3:
+                        item.setTextAlignment(
+                            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                        )
+                    self.table.setItem(r, c, item)
+                else:
+                    item.setText(txt)
+                item.setForeground(QBrush(QColor(210, 60, 60)) if is_err else QBrush())
 
     def _cleanup_worker(self):
         if self.scan_worker is not None:
@@ -3291,6 +3936,11 @@ class ReplayGainDialog(QDialog):
         was_cancelled = bool(self.scan_worker and self.scan_worker.was_cancelled)
         self._cleanup_worker()
         self.results = list(results)
+        if was_cancelled:
+            for r in range(self.table.rowCount()):
+                st_item = self.table.item(r, 2)
+                if st_item is not None and st_item.text() == "Pending...":
+                    st_item.setText("Cancelled")
         self.progress_bar.setVisible(False)
         self._set_controls_enabled(True)
         self.scan_btn.setText("Scan")
@@ -3312,6 +3962,13 @@ class ReplayGainDialog(QDialog):
 
     def _on_scan_error(self, msg: str):
         self._cleanup_worker()
+        for r in range(self.table.rowCount()):
+            st_item = self.table.item(r, 2)
+            if st_item is not None and st_item.text() == "Pending...":
+                trk = self.tracks[r] if r < len(self.tracks) else None
+                st_item.setText(
+                    "Tagged" if (trk is not None and track_has_replaygain(trk)) else "Not scanned"
+                )
         self.progress_bar.setVisible(False)
         self._set_controls_enabled(True)
         self.scan_btn.setText("Scan")
@@ -4729,7 +5386,8 @@ class ShortcutCheatsheetDialog(QDialog):
 
     SHORTCUTS: list[tuple[str, str, str]] = [
         ("Tagging & Editing", "F2 / Double-Click", "Edit selected tag cell inline"),
-        ("Tagging & Editing", "Ctrl+E", "View / Edit All Tags (extended tag inspector)"),
+        ("Tagging & Editing", "Alt+Enter", "Properties & All Tags (opens on Properties tab)"),
+        ("Tagging & Editing", "Ctrl+E", "Properties & All Tags (opens on All Tags editor tab)"),
         ("Tagging & Editing", "Ctrl+Shift+R", "ReplayGain Scanner (scan, review & update Gain/Peak tags)"),
         ("Tagging & Editing", "Ctrl+V", "Paste text into focused tag cell, or paste Cover Artwork"),
         ("Tagging & Editing", "Ctrl+C", "Copy selected cell value"),
@@ -4738,7 +5396,7 @@ class ShortcutCheatsheetDialog(QDialog):
         ("Tagging & Editing", "Ctrl+Y / Ctrl+Shift+Z", "Redo last undone action"),
         ("Organizing & Files", "Ctrl+R", "Tag → File (Preview & Pattern editor)"),
         ("Organizing & Files", "Ctrl+Shift+T", "Quick Tag → File (runs saved pattern; pauses on warnings)"),
-        ("Organizing & Files", "Ctrl+Shift+D", "Find Duplicate Songs (tag+duration & exact SHA-256)"),
+        ("Organizing & Files", "Ctrl+Shift+F", "Find Duplicate Songs (tag+duration & exact SHA-256)"),
         ("Organizing & Files", "Ctrl+Shift+K", "Clean Junk & Empty Folders (safety-first, OS Trash + Undo)"),
         ("Organizing & Files", "Delete", "Remove selected song(s) from main list (keeps files on disk)"),
         ("Organizing & Files", "Ctrl+Delete", "Move selected song(s) to System Trash"),
@@ -4748,6 +5406,10 @@ class ShortcutCheatsheetDialog(QDialog):
         ("Selection & Crate", "Ctrl+Shift+A", "Deselect all songs"),
         ("Selection & Crate", "Alt + Click Select All", "Deselect all songs (label changes while Alt is held)"),
         ("Playback & Search", "Space", "Play / Pause selected song in the inline player"),
+        ("Playback & Search", "Alt+Left / Alt+Right", "Play Previous / Next song in the inline player"),
+        ("Playback & Search", "Ctrl+Left / Ctrl+Right", "Seek backward / forward 2 seconds"),
+        ("Playback & Search", "Ctrl+Shift+Left / Ctrl+Shift+Right", "Seek backward / forward 5 seconds"),
+        ("Playback & Search", "Ctrl+F", "Focus main Search box (Esc clears / returns to list)"),
         ("Playback & Search", "Ctrl+G", "Search Google using your active custom template"),
         ("Playback & Search", "Ctrl+Shift+G", "Customize Google Search template & saved presets"),
         ("All Tags Window", "Alt+Left / Alt+Right", "Step to Previous / Next song"),
@@ -4755,11 +5417,73 @@ class ShortcutCheatsheetDialog(QDialog):
         ("General", "F1", "Open this Keyboard Shortcuts cheatsheet"),
     ]
 
+    SHORTCUT_KEYWORDS: dict[tuple[str, str], str] = {
+        ("Tagging & Editing", "F2 / Double-Click"): "rename metadata inline cell mouse",
+        ("Tagging & Editing", "Alt+Enter"): "song info properties details technical specs bitrate sample rate md5 cover",
+        ("Tagging & Editing", "Ctrl+E"): "metadata raw inspect extended custom tags properties",
+        ("Tagging & Editing", "Ctrl+Shift+R"): "rg loudness volume normalize lufs ebu r128 peak",
+        ("Tagging & Editing", "Ctrl+V"): "clipboard image picture album art cover",
+        ("Tagging & Editing", "Ctrl+C"): "clipboard duplicate text",
+        ("Tagging & Editing", "Ctrl+Shift+C"): "clipboard search artist album",
+        ("Tagging & Editing", "Ctrl+Z"): "revert rollback back history",
+        ("Tagging & Editing", "Ctrl+Y / Ctrl+Shift+Z"): "reapply forward history",
+        ("Organizing & Files", "Ctrl+R"): "rename move organize folder pattern formula puddletag",
+        ("Organizing & Files", "Ctrl+Shift+T"): "rename move organize folder pattern fast auto",
+        ("Organizing & Files", "Ctrl+Shift+F"): "dedup dupes copies identical sha256 hash",
+        ("Organizing & Files", "Ctrl+Shift+K"): "broom sweep junk empty orphan folder cleanup",
+        ("Organizing & Files", "Delete"): "remove clear hide list",
+        ("Organizing & Files", "Ctrl+Delete"): "bin recycle erase trash file",
+        ("Selection & Crate", "Drag unselected row"): "mouse select highlight multiple",
+        ("Selection & Crate", "Drag selected row"): "mouse stage playlist drop",
+        ("Selection & Crate", "Ctrl+D"): "stage playlist collect",
+        ("Selection & Crate", "Ctrl+Shift+A"): "unselect clear selection none",
+        ("Selection & Crate", "Alt + Click Select All"): "unselect clear selection none mouse",
+        ("Playback & Search", "Space"): "audio music preview toggle pause start",
+        ("Playback & Search", "Alt+Left / Alt+Right"): "audio music skip prev next track transport",
+        ("Playback & Search", "Ctrl+Left / Ctrl+Right"): "audio scrub jump rewind fast forward transport 2s",
+        ("Playback & Search", "Ctrl+Shift+Left / Ctrl+Shift+Right"): "audio scrub jump rewind fast forward transport 5s",
+        ("Playback & Search", "Ctrl+F"): "find filter search box query focus",
+        ("Playback & Search", "Ctrl+G"): "web lookup browser internet",
+        ("Playback & Search", "Ctrl+Shift+G"): "web lookup browser template preset",
+        ("All Tags Window", "Alt+Left / Alt+Right"): "prev next navigate track",
+        ("All Tags Window", "F2 / Double-Click"): "rename metadata inline mouse",
+        ("General", "F1"): "help keys guide reference",
+    }
+
+    _KEY_ALIASES: dict[str, str] = {
+        "control": "ctrl",
+        "cmd": "ctrl",
+        "del": "delete",
+        "spacebar": "space",
+        "dblclick": "double click",
+        "esc": "escape",
+        "prev": "previous",
+        "fwd": "forward",
+        "sec": "seconds",
+        "secs": "seconds",
+    }
+
+    @classmethod
+    def _normalize_search_text(cls, text: str) -> str:
+        cleaned = re.sub(r"[+\-/_→(),]+", " ", text.lower())
+        return re.sub(r"\s+", " ", cleaned).strip()
+
+    @classmethod
+    def _tokenize_query(cls, query: str) -> list[str]:
+        norm = cls._normalize_search_text(query)
+        if not norm:
+            return []
+        tokens: list[str] = []
+        for raw in norm.split():
+            mapped = cls._KEY_ALIASES.get(raw, raw)
+            tokens.extend(mapped.split())
+        return tokens
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Riffle — Keyboard Shortcuts")
-        self.resize(680, 500)
-        self.setMinimumSize(520, 360)
+        self.setWindowTitle("Keyboard Shortcuts — Riffle")
+        self.resize(640, 540)
+        self.setMinimumSize(500, 380)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
@@ -4767,35 +5491,61 @@ class ShortcutCheatsheetDialog(QDialog):
 
         self.search_edit = QLineEdit()
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setPlaceholderText("Search shortcuts, keys, or actions (e.g. undo, tag, drag, google)...")
+        self.search_edit.setPlaceholderText(
+            "Filter shortcuts (e.g. seek 5, ctrl f, rewind, broom, trash)..."
+        )
         self.search_edit.textChanged.connect(self._apply_filter)
+        self.search_edit.installEventFilter(self)
         layout.addWidget(self.search_edit)
 
-        self.table = QTableWidget(len(self.SHORTCUTS), 3)
-        self.table.setHorizontalHeaderLabels(["Category", "Shortcut", "Action"])
-        self.table.setAlternatingRowColors(True)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.verticalHeader().setVisible(False)
-        hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(2)
+        self.tree.setHeaderLabels(["Shortcut", "Action"])
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setRootIsDecorated(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAllColumnsShowFocus(True)
+        self.tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        hdr = self.tree.header()
+        hdr.setStretchLastSection(True)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.tree.setColumnWidth(0, 260)
 
-        key_font = QFont()
-        key_font.setBold(True)
-        for r, (cat, keys, desc) in enumerate(self.SHORTCUTS):
-            cat_item = QTableWidgetItem(cat)
-            key_item = QTableWidgetItem(keys)
-            key_item.setFont(key_font)
-            desc_item = QTableWidgetItem(desc)
-            self.table.setItem(r, 0, cat_item)
-            self.table.setItem(r, 1, key_item)
-            self.table.setItem(r, 2, desc_item)
-        layout.addWidget(self.table, 1)
+        cat_font = QFont()
+        cat_font.setBold(True)
+        mono_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+
+        self._cat_items: dict[str, QTreeWidgetItem] = {}
+        self._entries: list[tuple[QTreeWidgetItem, QTreeWidgetItem, str, str, str]] = []
+        for cat, keys, desc in self.SHORTCUTS:
+            cat_item = self._cat_items.get(cat)
+            if cat_item is None:
+                cat_item = QTreeWidgetItem([cat, ""])
+                cat_item.setFont(0, cat_font)
+                cat_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.tree.addTopLevelItem(cat_item)
+                cat_item.setFirstColumnSpanned(True)
+                cat_item.setExpanded(True)
+                self._cat_items[cat] = cat_item
+            child = QTreeWidgetItem([keys, desc])
+            child.setFont(0, mono_font)
+            cat_item.addChild(child)
+            extra = self.SHORTCUT_KEYWORDS.get((cat, keys), "")
+            if "left" in keys.lower() or "right" in keys.lower():
+                extra = f"{extra} arrow arrows"
+            norm_blob = self._normalize_search_text(f"{cat} {keys} {desc} {extra}")
+            raw_blob = f"{cat.lower()} {keys.lower()} {desc.lower()} {extra.lower()}"
+            self._entries.append((cat_item, child, cat, norm_blob, raw_blob))
+
+        layout.addWidget(self.tree, 1)
 
         footer = QHBoxLayout()
-        self.count_label = QLabel(f"{len(self.SHORTCUTS)} shortcuts")
+        self._default_tip = (
+            "Tip: Search by key, action, or intent (Esc clears filter, ↓ jumps to list)."
+        )
+        self.count_label = QLabel(self._default_tip)
         self.count_label.setStyleSheet("color: #6b7280; font-size: 11px;")
         footer.addWidget(self.count_label, 1)
         close_btn = QPushButton("Close")
@@ -4806,15 +5556,58 @@ class ShortcutCheatsheetDialog(QDialog):
 
         self.search_edit.setFocus()
 
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self.search_edit and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Down:
+                for _cat_item, child, _cat, _norm, _raw in self._entries:
+                    if not child.isHidden():
+                        self.tree.setFocus()
+                        self.tree.setCurrentItem(child)
+                        return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self.search_edit.text():
+            self.search_edit.clear()
+            self.search_edit.setFocus()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def _apply_filter(self, text: str):
-        q = text.strip().lower()
+        tokens = self._tokenize_query(text)
         visible = 0
-        for r, (cat, keys, desc) in enumerate(self.SHORTCUTS):
-            match = (not q) or (q in cat.lower() or q in keys.lower() or q in desc.lower())
-            self.table.setRowHidden(r, not match)
+        cat_visible: dict[str, int] = {cat: 0 for cat in self._cat_items}
+        for _cat_item, child, cat, norm_blob, raw_blob in self._entries:
+            if not tokens:
+                match = True
+            else:
+                match = True
+                for tok in tokens:
+                    if len(tok) == 1:
+                        if not re.search(rf"\b{re.escape(tok)}\b", norm_blob):
+                            match = False
+                            break
+                    elif tok not in norm_blob and tok not in raw_blob:
+                        match = False
+                        break
+            child.setHidden(not match)
             if match:
                 visible += 1
-        self.count_label.setText(f"{visible} of {len(self.SHORTCUTS)} shortcuts")
+                cat_visible[cat] += 1
+        for cat, cat_item in self._cat_items.items():
+            has_any = cat_visible[cat] > 0
+            cat_item.setHidden(not has_any)
+            if has_any:
+                cat_item.setExpanded(True)
+        if not tokens:
+            self.count_label.setText(self._default_tip)
+        elif visible == 0:
+            self.count_label.setText(
+                f'0 of {len(self.SHORTCUTS)} shortcuts — try "play", "seek", "tag", "trash", or "ctrl"'
+            )
+        else:
+            self.count_label.setText(f"{visible} of {len(self.SHORTCUTS)} shortcuts")
 
 
 class PlaylistDialog(QDialog):
@@ -8064,8 +8857,18 @@ class MainWindow(QMainWindow):
         self.search_edit = QLineEdit()
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setPlaceholderText(
-            'Search everything (supports "exact phrase" and -exclude, e.g. jazz -live)...'
+            'Search everything (Ctrl+F) — "phrase", -exclude, jazz | blues, artist:pink, year:1970-1979, 24bit...'
         )
+        self.search_edit.setToolTip(
+            "Smart Search (Ctrl+F to focus, Esc to clear):\n"
+            "• Accent & punctuation tolerant (beyonce → Beyoncé, dont → Don't, ac dc → AC/DC)\n"
+            "• Exact phrase & exclude: \"dark side\" -live\n"
+            "• OR matching: jazz | blues   or   flac OR dsf\n"
+            "• Field prefixes: artist:, album:, title:, genre:, lang:, composer:, comment:, fmt:, path:\n"
+            "• Year ranges: year:1970-1979, year:>=2020, year:<1980\n"
+            "• Quality specs: lossless, hires, dsd, 24bit, 96khz, lossy"
+        )
+        self.search_edit.installEventFilter(self)
 
         self.language_combo = QComboBox()
         self.language_combo.addItem("ALL")
@@ -8145,9 +8948,7 @@ class MainWindow(QMainWindow):
         tools_row.setSpacing(4)
 
         self.clean_folders_btn = QPushButton("Clean Folders")
-        self.clean_folders_btn.setIcon(
-            ui_icon("edit-clear", QStyle.StandardPixmap.SP_DialogResetButton)
-        )
+        self.clean_folders_btn.setIcon(make_broom_icon())
         self.clean_folders_btn.setToolTip(
             "Safety-first Junk & Empty Folder Cleaner (Ctrl+Shift+K)"
         )
@@ -8158,7 +8959,7 @@ class MainWindow(QMainWindow):
         self.find_dups_btn.setIcon(
             ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView)
         )
-        self.find_dups_btn.setToolTip("Find and clean up duplicate songs (Ctrl+Shift+D)")
+        self.find_dups_btn.setToolTip("Find and clean up duplicate songs (Ctrl+Shift+F)")
         self.find_dups_btn.clicked.connect(self.open_find_duplicates_dialog)
         tools_row.addWidget(self.find_dups_btn)
         tools_row.addStretch()
@@ -8440,6 +9241,7 @@ class MainWindow(QMainWindow):
             19: 84,  # Track Peak
             20: 88,  # Album Gain
             21: 84,  # Album Peak
+            22: 76,  # Bit Depth
         }
         self._table_col_widths: dict[int, int] = dict(self._default_table_widths)
         for col_idx, width in self._default_table_widths.items():
@@ -8600,11 +9402,13 @@ class MainWindow(QMainWindow):
         self.clear_edit_marks_act.setIcon(make_clear_list_icon())
         self.clear_edit_marks_act.triggered.connect(self.clear_session_edit_markings)
 
-        self.all_tags_act = QAction("View / Edit All Tags...\tCtrl+E", actions_menu)
+        self.all_tags_act = QAction("Properties && All Tags...\tAlt+Enter", actions_menu)
         self.all_tags_act.setIcon(
             ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
         )
-        self.all_tags_act.triggered.connect(lambda: self.open_all_tags_dialog())
+        self.all_tags_act.triggered.connect(
+            lambda: self.open_all_tags_dialog(initial_tab="properties")
+        )
 
         self.replaygain_act = QAction("ReplayGain Scanner...\tCtrl+Shift+R", actions_menu)
         self.replaygain_act.setIcon(
@@ -8612,16 +9416,14 @@ class MainWindow(QMainWindow):
         )
         self.replaygain_act.triggered.connect(self.open_replaygain_dialog)
 
-        self.find_dups_act = QAction("Find Duplicates...\tCtrl+Shift+D", actions_menu)
+        self.find_dups_act = QAction("Find Duplicates...\tCtrl+Shift+F", actions_menu)
         self.find_dups_act.setIcon(
             ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView)
         )
         self.find_dups_act.triggered.connect(self.open_find_duplicates_dialog)
 
         self.clean_folders_act = QAction("Clean Junk / Empty Folders...\tCtrl+Shift+K", actions_menu)
-        self.clean_folders_act.setIcon(
-            ui_icon("edit-clear", QStyle.StandardPixmap.SP_DialogResetButton)
-        )
+        self.clean_folders_act.setIcon(make_broom_icon())
         self.clean_folders_act.triggered.connect(self.open_folder_cleaner_dialog)
 
         actions_menu.addAction(self.all_tags_act)
@@ -8723,21 +9525,52 @@ class MainWindow(QMainWindow):
         rg_shortcut = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
         rg_shortcut.activated.connect(self.open_replaygain_dialog)
 
-        dups_shortcut = QShortcut(QKeySequence("Ctrl+Shift+D"), self)
+        dups_shortcut = QShortcut(QKeySequence("Ctrl+Shift+F"), self)
         dups_shortcut.activated.connect(self.open_find_duplicates_dialog)
 
         clean_shortcut = QShortcut(QKeySequence("Ctrl+Shift+K"), self)
         clean_shortcut.activated.connect(self.open_folder_cleaner_dialog)
 
         all_tags_shortcut = QShortcut(QKeySequence("Ctrl+E"), self)
-        all_tags_shortcut.activated.connect(self.open_all_tags_dialog)
+        all_tags_shortcut.activated.connect(lambda: self.open_all_tags_dialog(initial_tab="tags"))
+
+        song_info_shortcut_ret = QShortcut(QKeySequence("Alt+Return"), self)
+        song_info_shortcut_ret.activated.connect(
+            lambda: self.open_all_tags_dialog(initial_tab="properties")
+        )
+
+        song_info_shortcut_ent = QShortcut(QKeySequence("Alt+Enter"), self)
+        song_info_shortcut_ent.activated.connect(
+            lambda: self.open_all_tags_dialog(initial_tab="properties")
+        )
 
         shortcuts_help_shortcut = QShortcut(QKeySequence("F1"), self)
         shortcuts_help_shortcut.activated.connect(self.open_shortcuts_cheatsheet)
 
+        focus_search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        focus_search_shortcut.activated.connect(self._focus_main_search)
+
         space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self.table)
         space_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         space_shortcut.activated.connect(self._on_space_pressed)
+
+        prev_track_shortcut = QShortcut(QKeySequence("Alt+Left"), self)
+        prev_track_shortcut.activated.connect(lambda: self._step_preview_track(-1))
+
+        next_track_shortcut = QShortcut(QKeySequence("Alt+Right"), self)
+        next_track_shortcut.activated.connect(lambda: self._step_preview_track(1))
+
+        seek_back_2_shortcut = QShortcut(QKeySequence("Ctrl+Left"), self)
+        seek_back_2_shortcut.activated.connect(lambda: self._on_seek_shortcut(-2000, False))
+
+        seek_fwd_2_shortcut = QShortcut(QKeySequence("Ctrl+Right"), self)
+        seek_fwd_2_shortcut.activated.connect(lambda: self._on_seek_shortcut(2000, False))
+
+        seek_back_5_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Left"), self)
+        seek_back_5_shortcut.activated.connect(lambda: self._on_seek_shortcut(-5000, True))
+
+        seek_fwd_5_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Right"), self)
+        seek_fwd_5_shortcut.activated.connect(lambda: self._on_seek_shortcut(5000, True))
 
         self._restore_ui_state()
         self._restoring_ui = False
@@ -8884,6 +9717,12 @@ class MainWindow(QMainWindow):
             and saved_hdr_cols == len(TrackTableModel.COLUMNS)
         ):
             header.restoreState(hdr_state)
+        else:
+            # Place Bit Depth right after Bitrate by default on fresh/upgraded layouts
+            bd_vis = header.visualIndex(22)
+            br_vis = header.visualIndex(8)
+            if bd_vis >= 0 and br_vis >= 0 and bd_vis != br_vis + 1:
+                header.moveSection(bd_vis, br_vis + 1)
         header.setMinimumSectionSize(20)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionsMovable(True)
@@ -9730,13 +10569,12 @@ class MainWindow(QMainWindow):
         artist_album = build_artist_album_text(track)
         active_google_tpl = self._active_google_template()
         google_query = build_custom_google_query(track, active_google_tpl)
+        is_trashed = self.model.is_trashed(track.abs_path)
 
         menu = QMenu(self)
 
-        if (
-            idx.column() in TrackTableModel.COLUMN_TO_TAG_FIELD
-            and not self.model.is_trashed(track.abs_path)
-        ):
+        # 1. Inline Cell Edit (editable tag cells only)
+        if idx.column() in TrackTableModel.COLUMN_TO_TAG_FIELD and not is_trashed:
             edit_cell_act = QAction(f"Edit {col_name}...\tF2", self)
             edit_cell_act.setIcon(
                 ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
@@ -9759,12 +10597,27 @@ class MainWindow(QMainWindow):
                 menu.addAction(paste_cell_act)
             menu.addSeparator()
 
-        if not self.model.is_trashed(track.abs_path):
-            all_tags_ctx = QAction("View / Edit All Tags...\tCtrl+E", self)
+        # 2. External Playback & Crate
+        ext_play_act = QAction("Play in External Music App", self)
+        ext_play_act.setIcon(ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay))
+        ext_play_act.triggered.connect(lambda: self.open_in_external_app(track))
+        menu.addAction(ext_play_act)
+
+        add_crate_act = QAction("Add Selected to Crate\tCtrl+D", self)
+        add_crate_act.setIcon(ui_icon("list-add", QStyle.StandardPixmap.SP_ArrowRight))
+        add_crate_act.triggered.connect(self.add_selected_to_crate)
+        menu.addAction(add_crate_act)
+
+        # 3. Metadata & Cover Artwork
+        if not is_trashed:
+            menu.addSeparator()
+            all_tags_ctx = QAction("Properties && All Tags...\tAlt+Enter", self)
             all_tags_ctx.setIcon(
                 ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
             )
-            all_tags_ctx.triggered.connect(lambda: self.open_all_tags_dialog(track))
+            all_tags_ctx.triggered.connect(
+                lambda: self.open_all_tags_dialog(track, initial_tab="properties")
+            )
             menu.addAction(all_tags_ctx)
 
             rg_ctx = QAction("ReplayGain Scanner...\tCtrl+Shift+R", self)
@@ -9773,24 +10626,32 @@ class MainWindow(QMainWindow):
             )
             rg_ctx.triggered.connect(self.open_replaygain_dialog)
             menu.addAction(rg_ctx)
-            menu.addSeparator()
 
-        preview_act = QAction("Preview in Riffle\tSpace", self)
-        preview_act.setIcon(ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay))
-        preview_act.triggered.connect(lambda: self._play_track_in_preview(track))
-        menu.addAction(preview_act)
+            art_menu = menu.addMenu("Cover Artwork")
+            art_menu.setIcon(ui_icon("insert-image", QStyle.StandardPixmap.SP_DialogOpenButton))
+            set_art_act = QAction("Set / Replace Cover Artwork...", self)
+            set_art_act.setIcon(ui_icon("insert-image", QStyle.StandardPixmap.SP_DialogOpenButton))
+            set_art_act.triggered.connect(self.prompt_and_set_artwork)
+            art_menu.addAction(set_art_act)
 
-        ext_play_act = QAction("Play in External Music App", self)
-        ext_play_act.triggered.connect(lambda: self.open_in_external_app(track))
-        menu.addAction(ext_play_act)
+            paste_art_act = QAction("Paste Cover Artwork", self)
+            paste_art_act.setIcon(
+                ui_icon("edit-paste", QStyle.StandardPixmap.SP_FileDialogContentsView)
+            )
+            paste_art_act.triggered.connect(self.paste_artwork_from_clipboard)
+            art_menu.addAction(paste_art_act)
 
-        open_dir_act = QAction("Open Containing Folder", self)
-        open_dir_act.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
-        open_dir_act.triggered.connect(lambda: self.open_containing_folder(track))
-        menu.addAction(open_dir_act)
+            if track.has_cover or any(t.has_cover for t in self.selected_tracks()):
+                rem_art_act = QAction("Remove Cover Artwork...", self)
+                rem_art_act.setIcon(
+                    ui_icon("edit-delete", QStyle.StandardPixmap.SP_DialogDiscardButton)
+                )
+                rem_art_act.triggered.connect(self.remove_selected_artwork)
+                art_menu.addAction(rem_art_act)
 
         menu.addSeparator()
 
+        # 4. Web Lookup, Quick Filter & Copy
         short_q = google_query if len(google_query) <= 44 else google_query[:41] + "..."
         google_act = QAction(f'Search Google: "{short_q}"\tCtrl+G', self)
         google_act.setIcon(ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView))
@@ -9798,6 +10659,7 @@ class MainWindow(QMainWindow):
         menu.addAction(google_act)
 
         web_menu = menu.addMenu("More Web Lookups")
+        web_menu.setIcon(ui_icon("internet-web-browser", QStyle.StandardPixmap.SP_DriveNetIcon))
         customize_g_act = QAction("Customize Google Search...\tCtrl+Shift+G", self)
         customize_g_act.setIcon(
             ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
@@ -9829,30 +10691,8 @@ class MainWindow(QMainWindow):
         discogs_act.triggered.connect(lambda: self.lookup_track_on_web(track, "discogs"))
         web_menu.addAction(discogs_act)
 
-        menu.addSeparator()
-
-        copy_aa_act = QAction(f'Copy Artist - Album ("{artist_album[:34]}")\tCtrl+Shift+C', self)
-        copy_aa_act.triggered.connect(lambda: self._copy_text(artist_album))
-        menu.addAction(copy_aa_act)
-
-        copy_rq_act = QAction("Copy Google Search Query", self)
-        copy_rq_act.triggered.connect(lambda: self._copy_text(google_query))
-        menu.addAction(copy_rq_act)
-
-        artist_title = f"{track.artist} - {track.title}" if track.artist else track.title
-        copy_at_act = QAction("Copy Artist - Title", self)
-        copy_at_act.triggered.connect(lambda: self._copy_text(artist_title))
-        menu.addAction(copy_at_act)
-
-        copy_cell_act = QAction(f'Copy {col_name} ("{cell_text[:32]}")\tCtrl+C', self)
-        copy_cell_act.triggered.connect(lambda: self._copy_text(cell_text))
-        menu.addAction(copy_cell_act)
-
-        copy_path_act = QAction("Copy Full File Path", self)
-        copy_path_act.triggered.connect(lambda: self._copy_text(track.abs_path))
-        menu.addAction(copy_path_act)
-
         qf_menu = menu.addMenu("Filter by This Song's...")
+        qf_menu.setIcon(ui_icon("view-filter", QStyle.StandardPixmap.SP_FileDialogListView))
         if track.artist:
             a_act = QAction(f"Artist: {track.artist}", self)
             a_act.triggered.connect(lambda: self.artist_edit.setText(track.artist))
@@ -9880,49 +10720,77 @@ class MainWindow(QMainWindow):
             y_act.triggered.connect(lambda: self.set_year_range(track.year, track.year))
             qf_menu.addAction(y_act)
 
+        copy_menu = menu.addMenu("Copy")
+        copy_menu.setIcon(ui_icon("edit-copy", QStyle.StandardPixmap.SP_DirLinkIcon))
+        copy_cell_act = QAction(f'Copy {col_name} ("{cell_text[:32]}")\tCtrl+C', self)
+        copy_cell_act.triggered.connect(lambda: self._copy_text(cell_text))
+        copy_menu.addAction(copy_cell_act)
+
+        copy_aa_act = QAction(f'Copy Artist - Album ("{artist_album[:34]}")\tCtrl+Shift+C', self)
+        copy_aa_act.triggered.connect(lambda: self._copy_text(artist_album))
+        copy_menu.addAction(copy_aa_act)
+
+        artist_title = f"{track.artist} - {track.title}" if track.artist else track.title
+        copy_at_act = QAction("Copy Artist - Title", self)
+        copy_at_act.triggered.connect(lambda: self._copy_text(artist_title))
+        copy_menu.addAction(copy_at_act)
+
+        copy_rq_act = QAction("Copy Google Search Query", self)
+        copy_rq_act.triggered.connect(lambda: self._copy_text(google_query))
+        copy_menu.addAction(copy_rq_act)
+
+        copy_path_act = QAction("Copy Full File Path", self)
+        copy_path_act.triggered.connect(lambda: self._copy_text(track.abs_path))
+        copy_menu.addAction(copy_path_act)
+
         menu.addSeparator()
 
-        set_art_act = QAction("Set / Replace Cover Artwork...", self)
-        set_art_act.setIcon(ui_icon("insert-image", QStyle.StandardPixmap.SP_DialogOpenButton))
-        set_art_act.triggered.connect(self.prompt_and_set_artwork)
-        menu.addAction(set_art_act)
+        # 5. Folder, Organize/Transfer & Playlists
+        open_dir_act = QAction("Open Containing Folder", self)
+        open_dir_act.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
+        open_dir_act.triggered.connect(lambda: self.open_containing_folder(track))
+        menu.addAction(open_dir_act)
 
-        paste_art_act = QAction("Paste Cover Artwork", self)
-        paste_art_act.setIcon(ui_icon("edit-paste", QStyle.StandardPixmap.SP_FileDialogContentsView))
-        paste_art_act.triggered.connect(self.paste_artwork_from_clipboard)
-        menu.addAction(paste_art_act)
-
-        if track.has_cover or any(t.has_cover for t in self.selected_tracks()):
-            rem_art_act = QAction("Remove Cover Artwork...", self)
-            rem_art_act.triggered.connect(self.remove_selected_artwork)
-            menu.addAction(rem_art_act)
-
-        menu.addSeparator()
-
-        add_crate_act = QAction("Add Selected to Crate\tCtrl+D", self)
-        add_crate_act.triggered.connect(self.add_selected_to_crate)
-        menu.addAction(add_crate_act)
-
-        copy_files_act = QAction("Copy Selected Files...", self)
-        copy_files_act.triggered.connect(lambda: self.open_transfer_dialog("copy"))
-        menu.addAction(copy_files_act)
-
-        move_files_act = QAction("Move Selected Files (Verified)...", self)
-        move_files_act.triggered.connect(lambda: self.open_transfer_dialog("move"))
-        menu.addAction(move_files_act)
-
+        org_menu = menu.addMenu("Organize / Transfer")
+        org_menu.setIcon(make_move_icon())
         ttf_quick_ctx = QAction("Tag → File (Quick)\tCtrl+Shift+T", self)
         ttf_quick_ctx.setIcon(make_move_icon())
         ttf_quick_ctx.triggered.connect(self.run_quick_tag_to_file)
-        menu.addAction(ttf_quick_ctx)
+        org_menu.addAction(ttf_quick_ctx)
 
         ttf_prev_ctx = QAction("Tag → File (Preview & Pattern)...\tCtrl+R", self)
         ttf_prev_ctx.setIcon(
             ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
         )
         ttf_prev_ctx.triggered.connect(lambda: self.open_tag_to_file_dialog())
-        menu.addAction(ttf_prev_ctx)
+        org_menu.addAction(ttf_prev_ctx)
 
+        org_menu.addSeparator()
+        copy_files_act = QAction("Copy Selected Files...", self)
+        copy_files_act.setIcon(ui_icon("edit-copy", QStyle.StandardPixmap.SP_DirLinkIcon))
+        copy_files_act.triggered.connect(lambda: self.open_transfer_dialog("copy"))
+        org_menu.addAction(copy_files_act)
+
+        move_files_act = QAction("Move Selected Files (Verified)...", self)
+        move_files_act.setIcon(make_move_icon())
+        move_files_act.triggered.connect(lambda: self.open_transfer_dialog("move"))
+        org_menu.addAction(move_files_act)
+
+        pl_menu = menu.addMenu("Playlist")
+        pl_menu.setIcon(ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton))
+        create_pl_act = QAction("Create Playlist from Selected...", self)
+        create_pl_act.setIcon(ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton))
+        create_pl_act.triggered.connect(lambda: self.open_playlist_dialog("create"))
+        pl_menu.addAction(create_pl_act)
+
+        update_pl_act = QAction("Update Existing Playlist with Selected...", self)
+        update_pl_act.setIcon(ui_icon("view-refresh", QStyle.StandardPixmap.SP_BrowserReload))
+        update_pl_act.triggered.connect(lambda: self.open_playlist_dialog("update"))
+        pl_menu.addAction(update_pl_act)
+
+        menu.addSeparator()
+
+        # 6. Remove / Trash
         remove_list_act = QAction("Remove (from list only)\tDel", self)
         remove_list_act.setIcon(
             ui_icon("list-remove", QStyle.StandardPixmap.SP_DialogDiscardButton)
@@ -9934,16 +10802,6 @@ class MainWindow(QMainWindow):
         trash_files_act.setIcon(ui_icon("user-trash", QStyle.StandardPixmap.SP_TrashIcon))
         trash_files_act.triggered.connect(self.trash_selected_tracks)
         menu.addAction(trash_files_act)
-
-        menu.addSeparator()
-
-        create_pl_act = QAction("Create Playlist from Selected...", self)
-        create_pl_act.triggered.connect(lambda: self.open_playlist_dialog("create"))
-        menu.addAction(create_pl_act)
-
-        update_pl_act = QAction("Update Existing Playlist with Selected...", self)
-        update_pl_act.triggered.connect(lambda: self.open_playlist_dialog("update"))
-        menu.addAction(update_pl_act)
 
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
@@ -10738,6 +11596,54 @@ class MainWindow(QMainWindow):
     def _on_crate_mutated(self, label: str, before: list, after: list):
         self._record_undo(CrateSnapshotAction(label=label, before=list(before), after=list(after)))
 
+    def _focus_main_search(self):
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self.search_edit and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                if self.search_edit.text():
+                    self.search_edit.clear()
+                else:
+                    self.table.setFocus()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _on_seek_shortcut(self, delta_ms: int, select: bool = False):
+        fw = QApplication.focusWidget()
+        forward = delta_ms > 0
+        if isinstance(fw, QLineEdit):
+            if forward:
+                fw.cursorWordForward(select)
+            else:
+                fw.cursorWordBackward(select)
+            return
+        if isinstance(fw, QPlainTextEdit):
+            cursor = fw.textCursor()
+            op = (
+                QTextCursor.MoveOperation.NextWord
+                if forward
+                else QTextCursor.MoveOperation.PreviousWord
+            )
+            mode = (
+                QTextCursor.MoveMode.KeepAnchor
+                if select
+                else QTextCursor.MoveMode.MoveAnchor
+            )
+            cursor.movePosition(op, mode)
+            fw.setTextCursor(cursor)
+            return
+        if fw is not None and hasattr(fw, "lineEdit") and callable(fw.lineEdit):
+            le = fw.lineEdit()
+            if isinstance(le, QLineEdit):
+                if forward:
+                    le.cursorWordForward(select)
+                else:
+                    le.cursorWordBackward(select)
+                return
+        self.player_bar.seek_relative(delta_ms)
+
     def _on_undo_shortcut(self):
         fw = QApplication.focusWidget()
         if isinstance(fw, QLineEdit) and fw.isUndoAvailable():
@@ -11377,28 +12283,38 @@ class MainWindow(QMainWindow):
         dlg = ShortcutCheatsheetDialog(parent=self)
         dlg.exec()
 
-    def open_all_tags_dialog(self, track: Optional[Track] = None):
+    def open_all_tags_dialog(self, track: Optional[Track] = None, initial_tab: str = "tags"):
         if self._is_undo_worker_busy():
             QMessageBox.information(
                 self, "Busy", "Wait for the current tag or file operation to finish."
             )
             return
-        target = track if isinstance(track, Track) else self.current_or_first_selected_track()
+        if isinstance(track, Track):
+            target = track
+        elif self._last_active_list == "crate" and self._selected_crate_track() is not None:
+            target = self._selected_crate_track()
+        else:
+            target = self.current_or_first_selected_track()
         if target is None or self.model.is_trashed(target.abs_path):
-            QMessageBox.information(self, "No Song Selected", "Select a song first to inspect or edit all tags.")
+            QMessageBox.information(
+                self, "No Song Selected", "Select a song first to view properties or edit tags."
+            )
             return
         lib_path = Path(self.library_root) if self.library_root else None
-        sel = self.selected_tracks()
-        if len(sel) > 1 and any(t.abs_path == target.abs_path for t in sel):
-            nav_tracks = sel
+        if self._last_active_list == "crate" and track is None:
+            nav_tracks = self.crate_panel.tracks() or [target]
         else:
-            nav_tracks = []
-            for r in range(self.proxy.rowCount()):
-                trk = self._track_from_proxy_index(self.proxy.index(r, 0))
-                if trk is not None and not self.model.is_trashed(trk.abs_path):
-                    nav_tracks.append(trk)
-            if not nav_tracks or not any(t.abs_path == target.abs_path for t in nav_tracks):
-                nav_tracks = [target]
+            sel = self.selected_tracks()
+            if len(sel) > 1 and any(t.abs_path == target.abs_path for t in sel):
+                nav_tracks = sel
+            else:
+                nav_tracks = []
+                for r in range(self.proxy.rowCount()):
+                    trk = self._track_from_proxy_index(self.proxy.index(r, 0))
+                    if trk is not None and not self.model.is_trashed(trk.abs_path):
+                        nav_tracks.append(trk)
+                if not nav_tracks or not any(t.abs_path == target.abs_path for t in nav_tracks):
+                    nav_tracks = [target]
         start_idx = next(
             (i for i, t in enumerate(nav_tracks) if t.abs_path == target.abs_path), 0
         )
@@ -11410,6 +12326,8 @@ class MainWindow(QMainWindow):
                 on_saved_cb=self._on_all_tags_saved,
                 track_list=nav_tracks,
                 current_index=start_idx,
+                initial_tab=initial_tab,
+                on_open_folder_cb=self.open_containing_folder,
                 parent=self,
             )
         except Exception as exc:

@@ -3337,15 +3337,65 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertEqual(nav_dlg.pos_lbl.text(), "1 / 2")
             nav_dlg.close()
 
-            # 7. Searchable ShortcutCheatsheetDialog filters live
+            # 7. Searchable ShortcutCheatsheetDialog (grouped tree + intuitive search)
             from riffle.app import ShortcutCheatsheetDialog
             cs = ShortcutCheatsheetDialog(parent=win)
-            total_rows = cs.table.rowCount()
-            self.assertGreaterEqual(total_rows, 15)
+            self.assertGreaterEqual(cs.tree.topLevelItemCount(), 4)
+            total_children = sum(
+                cs.tree.topLevelItem(i).childCount()
+                for i in range(cs.tree.topLevelItemCount())
+            )
+            self.assertGreaterEqual(total_children, 15)
+
+            def _visible_shortcut_children():
+                out = []
+                cats = 0
+                for i in range(cs.tree.topLevelItemCount()):
+                    cat_item = cs.tree.topLevelItem(i)
+                    if not cat_item.isHidden():
+                        cats += 1
+                    for j in range(cat_item.childCount()):
+                        ch = cat_item.child(j)
+                        if not ch.isHidden():
+                            out.append(ch)
+                return cats, out
+
+            # Exact single-letter key combo shouldn't false-match Ctrl+Delete
             cs.search_edit.setText("Ctrl+E")
-            visible_rows = [r for r in range(total_rows) if not cs.table.isRowHidden(r)]
-            self.assertEqual(len(visible_rows), 1)
-            self.assertIn("All Tags", cs.table.item(visible_rows[0], 2).text())
+            vc, visible_children = _visible_shortcut_children()
+            self.assertEqual(vc, 1)
+            self.assertEqual(len(visible_children), 1)
+            self.assertIn("All Tags", visible_children[0].text(1))
+
+            # Multi-word cross-field query
+            cs.search_edit.setText("seek 5")
+            _, vis = _visible_shortcut_children()
+            self.assertEqual(len(vis), 1)
+            self.assertIn("5 seconds", vis[0].text(1))
+
+            # Key alias + space-separated combo
+            cs.search_edit.setText("control shift f")
+            _, vis = _visible_shortcut_children()
+            self.assertEqual(len(vis), 1)
+            self.assertEqual(vis[0].text(0), "Ctrl+Shift+F")
+
+            # Intent synonym keywords
+            cs.search_edit.setText("broom")
+            _, vis = _visible_shortcut_children()
+            self.assertEqual(len(vis), 1)
+            self.assertEqual(vis[0].text(0), "Ctrl+Shift+K")
+
+            cs.search_edit.setText("loudness")
+            _, vis = _visible_shortcut_children()
+            self.assertEqual(len(vis), 1)
+            self.assertEqual(vis[0].text(0), "Ctrl+Shift+R")
+
+            # Empty-state hint
+            cs.search_edit.setText("zzzznotfound")
+            vc, vis = _visible_shortcut_children()
+            self.assertEqual(vc, 0)
+            self.assertEqual(len(vis), 0)
+            self.assertIn("0 of", cs.count_label.text())
             cs.close()
             win.close()
 
@@ -3564,11 +3614,20 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             idx_single = dlg.mode_combo.findData("single_album")
             dlg.mode_combo.setCurrentIndex(idx_single)
             dlg.start_scan()
+            # Table must stay populated in place when scanning starts (never wiped to 0 rows)
+            self.assertEqual(dlg.table.rowCount(), 2)
+            self.assertEqual(dlg.table.item(0, 2).text(), "Pending...")
+            self.assertEqual(dlg.table.item(1, 2).text(), "Pending...")
             if dlg.scan_worker is not None:
                 dlg.scan_worker.wait(10000)
             app.processEvents()
 
             self.assertTrue(dlg.apply_btn.isEnabled())
+            self.assertEqual(dlg.table.rowCount(), 2)
+            self.assertEqual(dlg.table.item(0, 2).text(), "OK")
+            self.assertEqual(dlg.table.item(1, 2).text(), "OK")
+            self.assertEqual(dlg.table.item(0, 3).text(), dlg.results[0].track_gain)
+            self.assertEqual(dlg.table.item(1, 5).text(), dlg.results[1].album_gain)
             self.assertEqual(len(dlg.results), 2)
             self.assertEqual(dlg.results[0].status, "OK")
             self.assertEqual(dlg.results[1].status, "OK")
@@ -4060,6 +4119,431 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertTrue(ds_f.exists())
             dlg.close()
             win.close()
+
+    def test_media_transport_and_duplicates_shortcuts(self):
+        from PyQt6.QtGui import QKeySequence, QShortcut
+        from PyQt6.QtWidgets import QApplication
+        from riffle.app import MainWindow, ShortcutCheatsheetDialog
+
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow()
+        try:
+            # 1. Verify QShortcut bindings on MainWindow
+            keys = {s.key().toString() for s in win.findChildren(QShortcut)}
+            self.assertIn(QKeySequence("Ctrl+Shift+F").toString(), keys)
+            self.assertNotIn(QKeySequence("Ctrl+Shift+D").toString(), keys)
+            for seq in (
+                "Alt+Left",
+                "Alt+Right",
+                "Ctrl+Left",
+                "Ctrl+Right",
+                "Ctrl+Shift+Left",
+                "Ctrl+Shift+Right",
+            ):
+                self.assertIn(QKeySequence(seq).toString(), keys)
+
+            # 2. Verify Find Duplicates button tooltip & Actions menu label
+            self.assertIn("Ctrl+Shift+F", win.find_dups_btn.toolTip())
+            self.assertIn("Ctrl+Shift+F", win.find_dups_act.text())
+
+            # 3. Verify F1 cheatsheet entries
+            shortcut_keys = {entry[1] for entry in ShortcutCheatsheetDialog.SHORTCUTS}
+            self.assertIn("Ctrl+Shift+F", shortcut_keys)
+            self.assertNotIn("Ctrl+Shift+D", shortcut_keys)
+            self.assertIn("Ctrl+Left / Ctrl+Right", shortcut_keys)
+            self.assertIn("Ctrl+Shift+Left / Ctrl+Shift+Right", shortcut_keys)
+
+            # 4. Verify PreviewPlayerBar.seek_relative (clamping + no-op when unloaded)
+            self.assertFalse(win.player_bar.seek_relative(2000))
+
+            class _FakePlayer:
+                def __init__(self, pos_ms: int = 3000):
+                    self._pos = pos_ms
+
+                def position(self) -> int:
+                    return self._pos
+
+                def setPosition(self, pos_ms: int):
+                    self._pos = pos_ms
+
+            fake = _FakePlayer(3000)
+            win.player_bar.player = fake
+            win.player_bar.current_track = _make_track(duration=10)
+            win.player_bar._duration_ms = 10000
+            win.player_bar.seek_slider.setRange(0, 10000)
+
+            self.assertTrue(win.player_bar.seek_relative(2000))
+            self.assertEqual(fake.position(), 5000)
+            self.assertTrue(win.player_bar.seek_relative(5000))
+            self.assertEqual(fake.position(), 10000)
+            # Clamps at duration
+            self.assertTrue(win.player_bar.seek_relative(5000))
+            self.assertEqual(fake.position(), 10000)
+            # Back 5s -> 5000, back 2s -> 3000, back 5s -> clamps at 0
+            self.assertTrue(win.player_bar.seek_relative(-5000))
+            self.assertEqual(fake.position(), 5000)
+            self.assertTrue(win.player_bar.seek_relative(-2000))
+            self.assertEqual(fake.position(), 3000)
+            self.assertTrue(win.player_bar.seek_relative(-5000))
+            self.assertEqual(fake.position(), 0)
+
+            # 5. Verify _on_seek_shortcut yields to focused QLineEdit instead of seeking
+            win.show()
+            app.processEvents()
+            win.search_edit.setText("hello world")
+            win.search_edit.setCursorPosition(0)
+            win.search_edit.setFocus()
+            app.processEvents()
+            fake.setPosition(4000)
+            win._on_seek_shortcut(2000, False)
+            if QApplication.focusWidget() is win.search_edit:
+                self.assertEqual(fake.position(), 4000)
+                self.assertGreater(win.search_edit.cursorPosition(), 0)
+        finally:
+            win.player_bar.player = None
+            win.player_bar.current_track = None
+            win.close()
+
+    def test_intuitive_smart_search_accents_or_fields_specs_and_ctrl_f(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtGui import QKeyEvent, QKeySequence, QShortcut
+        from PyQt6.QtWidgets import QApplication
+        from riffle.app import FilterCriteria, MainWindow, TrackFilterProxyModel, TrackTableModel
+
+        app = QApplication.instance() or QApplication([])
+        tracks = [
+            _make_track(
+                abs_path="/tmp/lib/Beyonce/Lemonade/01 Don't Hurt Yourself.flac",
+                rel_path="Beyonce/Lemonade/01 Don't Hurt Yourself.flac",
+                title="Don’t Hurt Yourself",
+                artist="Beyoncé",
+                album="Lemonade",
+                genre="Pop",
+                language="English",
+                year=2016,
+                raw_date="2016-04-23",
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=True,
+                bit_depth=24,
+                sample_rate=96000,
+            ),
+            _make_track(
+                abs_path="/tmp/lib/ACDC/Highway/01 Highway.mp3",
+                rel_path="ACDC/Highway/01 Highway.mp3",
+                title="Dead or Alive",
+                artist="AC/DC",
+                album="Back in Black",
+                genre="Rock",
+                language="English",
+                year=1979,
+                raw_date="1979",
+                fmt="MP3",
+                is_lossless=False,
+                is_hires=False,
+                bit_depth=0,
+                sample_rate=44100,
+                bitrate=320,
+            ),
+            _make_track(
+                abs_path="/tmp/lib/Miles/KindOfBlue/01 So What.dsf",
+                rel_path="Miles/KindOfBlue/01 So What.dsf",
+                title="So What",
+                artist="Miles Davis",
+                album="Kind of Blue",
+                genre="Jazz",
+                language="Instrumental",
+                year=1959,
+                raw_date="1959",
+                fmt="DSF",
+                is_lossless=True,
+                is_hires=True,
+                bit_depth=1,
+                sample_rate=2822400,
+            ),
+            _make_track(
+                abs_path="/tmp/lib/LiveJazz/01 Blue Live.flac",
+                rel_path="LiveJazz/01 Blue Live.flac",
+                title="Blue in Green (Live)",
+                artist="Miles Davis",
+                album="Live at Plugged Nickel",
+                genre="Blues",
+                language="Japanese",
+                comment="Re:Zero OST tribute",
+                year=2022,
+                raw_date="2022",
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                bit_depth=16,
+                sample_rate=44100,
+            ),
+            _make_track(
+                abs_path="/tmp/lib/HiRes192/01 Ultra.flac",
+                rel_path="HiRes192/01 Ultra.flac",
+                title="Ultra Master",
+                artist="Foreigner",
+                album="Agent Provocateur",
+                genre="Rock",
+                language="English",
+                year=1984,
+                raw_date="1984-12-14",
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=True,
+                bit_depth=24,
+                sample_rate=192000,
+                bitrate=5400,
+            ),
+            _make_track(
+                abs_path="/tmp/lib/Shemonti/192_folder/01 Song.mp3",
+                rel_path="Shemonti/192_folder/01 Song.mp3",
+                title="False Positive MP3",
+                artist="Shemonti",
+                album="Album 1996",
+                genre="Pop",
+                language="Bengali",
+                year=1996,
+                raw_date="1996-01-01",
+                fmt="MP3",
+                is_lossless=False,
+                is_hires=False,
+                bit_depth=0,
+                sample_rate=44100,
+                bitrate=192,
+            ),
+            _make_track(
+                abs_path="/tmp/lib/Aaron/01 Track 2024.flac",
+                rel_path="Aaron/01 Track 2024.flac",
+                title="False Positive 2024",
+                artist="Aaron",
+                album="Single 2024",
+                genre="Pop",
+                language="English",
+                comment="track 192",
+                year=2024,
+                raw_date="2024-05-01",
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                bit_depth=16,
+                sample_rate=44100,
+                bitrate=720,
+            ),
+        ]
+
+        model = TrackTableModel()
+        model.set_tracks(tracks)
+        proxy = TrackFilterProxyModel()
+        proxy.setSourceModel(model)
+
+        def _titles(q: str) -> list[str]:
+            proxy.set_criteria(FilterCriteria(general=q))
+            out = []
+            for r in range(proxy.rowCount()):
+                src = proxy.mapToSource(proxy.index(r, 0))
+                out.append(model.track_at(src.row()).title)
+            return out
+
+        # 1. Accent & punctuation tolerance
+        self.assertEqual(_titles("beyonce"), ["Don’t Hurt Yourself"])
+        self.assertEqual(_titles("dont hurt"), ["Don’t Hurt Yourself"])
+        self.assertEqual(_titles("ac dc"), ["Dead or Alive"])
+
+        # 2. OR / | matching + negation + lowercase 'or' stays literal
+        self.assertEqual(_titles("jazz | blues -live"), ["So What"])
+        self.assertEqual(_titles("MP3 OR DSF"), ["Dead or Alive", "So What", "False Positive MP3"])
+        self.assertEqual(_titles("dead or alive"), ["Dead or Alive"])
+
+        # 3. Field prefixes, year ranges, and unknown prefix fallback
+        self.assertEqual(_titles('artist:"miles davis" -album:live'), ["So What"])
+        self.assertEqual(_titles("year:1970-1985"), ["Dead or Alive", "Ultra Master"])
+        self.assertEqual(_titles("year:>=2020"), ["Blue in Green (Live)", "False Positive 2024"])
+        self.assertEqual(_titles("year:<1965"), ["So What"])
+        self.assertEqual(_titles("lang:japanese"), ["Blue in Green (Live)"])
+        self.assertEqual(_titles("re:zero"), ["Blue in Green (Live)"])
+
+        # 4. Audio quality specs in main search box (bound <number> <unit>, zero false positives!)
+        self.assertEqual(_titles("192 khz"), ["Ultra Master"])
+        self.assertEqual(_titles("192khz"), ["Ultra Master"])
+        self.assertEqual(_titles("96 khz"), ["Don’t Hurt Yourself"])
+        self.assertEqual(_titles("96 khz | 192 khz"), ["Don’t Hurt Yourself", "Ultra Master"])
+        self.assertEqual(_titles("24 bit"), ["Don’t Hurt Yourself", "Ultra Master"])
+        self.assertEqual(_titles("24-bit"), ["Don’t Hurt Yourself", "Ultra Master"])
+        self.assertEqual(_titles("24bit 96khz"), ["Don’t Hurt Yourself"])
+        self.assertEqual(_titles("192 kbps"), ["False Positive MP3"])
+        self.assertEqual(_titles("320 kbps"), ["Dead or Alive"])
+        self.assertEqual(_titles("1 bit"), ["So What"])
+        self.assertEqual(_titles("dsd"), ["So What"])
+        self.assertEqual(_titles("fmt:dsd"), ["So What"])
+        self.assertEqual(_titles("lossy"), ["Dead or Alive", "False Positive MP3"])
+        self.assertEqual(_titles("hi-res"), ["Don’t Hurt Yourself", "So What", "Ultra Master"])
+        self.assertEqual(_titles("flac -16 bit"), ["Don’t Hurt Yourself", "Ultra Master"])
+
+        # 5. Zero haystack pollution from synthetic spec words
+        self.assertEqual(_titles("loss"), [])
+        self.assertEqual(_titles("bit"), [])
+        self.assertEqual(_titles("khz"), [])
+        self.assertEqual(_titles("kbps"), [])
+
+        # 6. Smooth live typing: unclosed quote & dangling field prefix
+        self.assertEqual(_titles('"so what'), ["So What"])
+        self.assertEqual(_titles('artist:"miles davis'), ["So What", "Blue in Green (Live)"])
+        self.assertEqual(len(_titles("artist:")), len(tracks))
+
+        # 7. Accent-tolerant dedicated Artist/Album/Title filter boxes
+        proxy.set_criteria(FilterCriteria(artist="beyonce"))
+        self.assertEqual(proxy.rowCount(), 1)
+        self.assertEqual(
+            model.track_at(proxy.mapToSource(proxy.index(0, 0)).row()).title,
+            "Don’t Hurt Yourself",
+        )
+        proxy.set_criteria(FilterCriteria())
+
+        # 5. Ctrl+F shortcut & Esc clears search_edit
+        win = MainWindow()
+        try:
+            keys = {s.key().toString() for s in win.findChildren(QShortcut)}
+            self.assertIn(QKeySequence("Ctrl+F").toString(), keys)
+            win.search_edit.setText("jazz")
+            esc_ev = QKeyEvent(
+                QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier
+            )
+            win.eventFilter(win.search_edit, esc_ev)
+            self.assertEqual(win.search_edit.text(), "")
+        finally:
+            win.close()
+
+    def test_bit_depth_column_display_sorting_and_default_visibility(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QApplication
+        from riffle.app import MainWindow, TrackFilterProxyModel, TrackTableModel
+
+        app = QApplication.instance() or QApplication([])
+        bd_col = TrackTableModel.COLUMNS.index("Bit Depth")
+        self.assertEqual(bd_col, 22)
+        self.assertNotIn(bd_col, TrackTableModel.DEFAULT_HIDDEN_COLS)
+        self.assertIn(bd_col, TrackTableModel.RIGHT_ALIGNED_COLS)
+
+        tracks = [
+            _make_track(abs_path="/tmp/a.mp3", title="Lossy", fmt="MP3", is_lossless=False, bit_depth=0),
+            _make_track(abs_path="/tmp/b.flac", title="CD", fmt="FLAC", bit_depth=16),
+            _make_track(abs_path="/tmp/c.flac", title="HiRes", fmt="FLAC", is_hires=True, bit_depth=24),
+            _make_track(abs_path="/tmp/d.dsf", title="DSD", fmt="DSF", is_hires=True, bit_depth=1),
+        ]
+        model = TrackTableModel()
+        model.set_tracks(tracks)
+        self.assertEqual(model.data(model.index(0, bd_col), Qt.ItemDataRole.DisplayRole), "")
+        self.assertEqual(model.data(model.index(1, bd_col), Qt.ItemDataRole.DisplayRole), "16-bit")
+        self.assertEqual(model.data(model.index(2, bd_col), Qt.ItemDataRole.DisplayRole), "24-bit")
+        self.assertEqual(model.data(model.index(3, bd_col), Qt.ItemDataRole.DisplayRole), "1-bit (DSD)")
+
+        proxy = TrackFilterProxyModel()
+        proxy.setSourceModel(model)
+        proxy.sort(bd_col, Qt.SortOrder.DescendingOrder)
+        sorted_titles = [
+            model.track_at(proxy.mapToSource(proxy.index(r, 0)).row()).title
+            for r in range(proxy.rowCount())
+        ]
+        self.assertEqual(sorted_titles, ["HiRes", "CD", "DSD", "Lossy"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            win = MainWindow(settings=QSettings(str(Path(tmp) / "bd.ini"), QSettings.Format.IniFormat))
+            try:
+                self.assertFalse(win.table.isColumnHidden(bd_col))
+            finally:
+                win.close()
+
+    def test_song_info_dialog_alt_enter_properties_tags_and_nav(self):
+        from PyQt6.QtGui import QKeySequence, QShortcut
+        from PyQt6.QtWidgets import QApplication
+        from riffle.app import AllTagsDialog, MainWindow, ShortcutCheatsheetDialog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f1 = root / "01 First.wav"
+            f2 = root / "02 Second.wav"
+            _write_silent_wav(f1, seconds=2, sample_rate=48000, sampwidth=3)
+            _write_silent_wav(f2, seconds=3, sample_rate=44100, sampwidth=2)
+
+            t1 = atomic_update_track_tags(
+                read_track_metadata(f1, root),
+                {
+                    "title": "First Song",
+                    "artist": "The Band",
+                    "album": "Debut LP",
+                    "date": "2024-06-15",
+                    "rg_track_gain": "-5.25 dB",
+                    "rg_track_peak": "0.910000",
+                },
+                root,
+            )
+            t2 = atomic_update_track_tags(
+                read_track_metadata(f2, root),
+                {"title": "Second Song", "artist": "The Band", "album": "Debut LP"},
+                root,
+            )
+
+            win = MainWindow()
+            try:
+                keys = {s.key().toString() for s in win.findChildren(QShortcut)}
+                self.assertIn(QKeySequence("Alt+Return").toString(), keys)
+                self.assertIn(QKeySequence("Alt+Enter").toString(), keys)
+                self.assertIn(QKeySequence("Ctrl+E").toString(), keys)
+                cs_keys = {entry[1] for entry in ShortcutCheatsheetDialog.SHORTCUTS}
+                self.assertIn("Alt+Enter", cs_keys)
+
+                # Alt+Enter opens unified AllTagsDialog on Properties tab (index 0)
+                dlg = AllTagsDialog(
+                    track=t1,
+                    track_list=[t1, t2],
+                    current_index=0,
+                    initial_tab="properties",
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg.tabs.currentIndex(), 0)
+                    self.assertEqual(dlg.pos_lbl.text(), "1 / 2")
+                    self.assertEqual(dlg.props_tree.topLevelItemCount(), 4)
+                    self.assertGreater(dlg.tags_table.rowCount(), 0)
+                    self.assertIn("24-bit", dlg._plain_report)
+                    self.assertIn("48,000 Hz (48 kHz)", dlg._plain_report)
+                    self.assertIn("2 (Stereo)", dlg._plain_report)
+                    self.assertIn("-5.25 dB", dlg._plain_report)
+
+                    # Tag filter in All Tags editor tab works live
+                    dlg.filter_edit.setText("First Song")
+                    vis_tags = [
+                        r for r in range(dlg.tags_table.rowCount())
+                        if not dlg.tags_table.isRowHidden(r)
+                    ]
+                    self.assertEqual(len(vis_tags), 1)
+                    dlg.filter_edit.clear()
+
+                    dlg._copy_all_info()
+                    self.assertIn("First Song", QApplication.clipboard().text())
+
+                    # Step to next song across both tabs
+                    dlg.step_track(1)
+                    self.assertEqual(dlg.pos_lbl.text(), "2 / 2")
+                    self.assertIn("Second Song", dlg._plain_report)
+                    self.assertIn("16-bit", dlg._plain_report)
+                finally:
+                    dlg.close()
+
+                # Ctrl+E opens unified AllTagsDialog on All Tags editor tab (index 1)
+                dlg_tags = AllTagsDialog(
+                    track=t1,
+                    initial_tab="tags",
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg_tags.tabs.currentIndex(), 1)
+                finally:
+                    dlg_tags.close()
+            finally:
+                win.close()
 
 
 if __name__ == "__main__":

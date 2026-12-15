@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, Tag → File organizer, drag-and-drop Crate workbench, and cross-device playlist tool</b><br>
-  Built with Python, PyQt6, and Mutagen · <b>v1.5.0</b>
+  Built with Python, PyQt6, and Mutagen · <b>v1.6.0</b>
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.5.0 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.6.0 Main Window" width="960" />
 </p>
 
 ---
@@ -28,7 +28,7 @@
   - Use **Clear** to reset the main table while keeping **The Crate** intact; during a scan, **Scan** swaps cleanly into **Cancel** and **Clear** swaps into the progress bar so the toolbar never shifts.
 
 - **Crate-Digging Search & 15+ Filters**
-  - Instant search across Title, Artist, Album Artist, Album, Composer, Genre, Language, Comment, Year/Release Date, Format, and Folder Path — with `"exact phrase"` and `-exclude` support (e.g. `jazz -live`).
+  - Instant accent- and punctuation-tolerant search (`Ctrl+F`) across Title, Artist, Album Artist, Album, Composer, Genre, Language, Comment, Year/Release Date, Format, Folder Path, and audio quality specs (`24bit`, `96khz`, `hires`, `lossless`, `dsd`) — with `"exact phrase"`, `-exclude`, `OR` / `|`, field prefixes (`artist:`, `album:`, `genre:`, `lang:`, `fmt:`, `path:`), and year ranges (`year:1970-1979`, `year:>=2020`).
   - Dedicated dropdowns for **Language**, **Genre**, and **Format** (including `<Untagged>` detection) and toggleable **Decade** chips (`≤50s` through `2020s`).
   - Collapsible **More Filters** panel for **Title**, **Folder**, **Composer**, **Length**, **Quality** (`Lossless Only`, `Hi-Res / DSD Only`, `Lossy Only`, `DSD`, `32-bit`, `24-bit+`, `24-bit`, `16-bit`, `352.8+ kHz (DXD)` down to `44.1 kHz`), **Bitrate** (`Min–Max kbps`), **Comment**, and **Audit** (`Edited This Session` with amber cell highlights & `Was / Now` hover tooltips, `Missing Year`, `Missing Language`, `Missing Genre`, `Missing Cover Art`, `Missing ReplayGain`, `Has ReplayGain`, etc.).
 
@@ -51,7 +51,7 @@
   - **1-click Quick Tag → File** (`Tag → File` button / `Ctrl+Shift+T`, with optional **Always show preview first** toggle) automatically pauses for review if any track has missing tags or filename conflicts.
   - Moves companion album files (`cover.jpg`, `.lrc`, `.cue`, `.log`, etc.) when a folder empties, sends 100% empty folders to **OS System Trash** (respecting protected roots, symlinks & mount points), uses instant same-drive rename or SHA-256 verified cross-drive move, and supports full **`Ctrl+Z` / `Ctrl+Y` Undo/Redo**.
 
-- **Duplicate Finder (`Ctrl+Shift+D`)**
+- **Duplicate Finder (`Ctrl+Shift+F`)**
   - Find duplicate tracks across your scanned library using 4 detection modes: **Same Artist + Title (±3s)**, **Same Artist + Album + Title**, **Same Title (±3s)**, and 3-stage **Exact Identical Files (SHA-256)**.
   - Automatic quality ranking (**`★ Best`** badge), **Auto-Select Lower Quality**, built-in **Preview** + **Stop**, Right-Click actions (**Keep Only This Copy**, **Open Containing Folder**), red **`[Moved to Trash]`** marking, optional empty-folder cleanup to System Trash, and live **`Ctrl+Z` / `Ctrl+Y` Undo/Redo** right inside the window.
 
@@ -187,17 +187,22 @@ Riffle/
 | Shortcut | Action |
 | :--- | :--- |
 | `F2` / `Double-Click` | Edit tag cell inline (supports multi-select batch edit & live language autocomplete) |
-| `Ctrl+E` | Open **View / Edit All Tags** inspector (`Alt+Left` / `Alt+Right` for Prev / Next song) |
-| `Ctrl+Shift+D` | Open **Find Duplicates** (metadata & SHA-256 duplicate finder with quality ranking) |
+| `Alt+Enter` | Open **Properties & All Tags** on the **Properties** tab (full file, audio spec, ReplayGain & cover info) |
+| `Ctrl+E` | Open **Properties & All Tags** on the **All Tags** editor tab (`Alt+Left` / `Alt+Right` for Prev / Next song) |
+| `Ctrl+Shift+F` | Open **Find Duplicates** (metadata & SHA-256 duplicate finder with quality ranking) |
 | `Ctrl+Shift+K` | Open **Clean Folders** (safety-first junk file, empty & orphan folder cleaner) |
 | `Ctrl+Shift+R` | Open **ReplayGain Scanner** (scan, review, update, or remove Gain/Peak tags) |
 | `Ctrl+R` | Open **Tag → File** preview & naming pattern editor |
 | `Ctrl+Shift+T` | Run **Quick Tag → File** using saved pattern (pauses on warnings or if *Always show preview first* is enabled) |
 | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Multi-step Undo / Redo (main list, Crate, tags, ReplayGain, artwork, Tag → File, System Trash & Folder Cleaner, playlist overwrites) |
 | `Space` | Play / Pause selected track in the built-in preview bar |
+| `Alt+Left` / `Alt+Right` | Play Previous / Next track in the built-in preview bar |
+| `Ctrl+Left` / `Ctrl+Right` | Seek backward / forward 2 seconds |
+| `Ctrl+Shift+Left` / `Ctrl+Shift+Right` | Seek backward / forward 5 seconds |
 | `Drag unselected row` | Sweep-select multiple tracks in the main table |
 | `Ctrl+D` / `Drag selected row → Crate` | Add selected tracks to **The Crate** |
 | `Ctrl+Shift+A` / `Alt+Click Select All` | Deselect all tracks (button label swaps to *Deselect All* while `Alt` is held) |
+| `Ctrl+F` | Focus the main Search box (`Esc` clears filter or returns to song list) |
 | `Ctrl+G` | Search Google using your active custom search template |
 | `Ctrl+Shift+G` | Customize Google Search template & saved presets |
 | `Ctrl+Shift+C` | Copy `"Artist - Album"` to clipboard |

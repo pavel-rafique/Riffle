@@ -162,7 +162,7 @@ class PreviewPlayerBar(QFrame):
         self.prev_btn.setIcon(
             _theme_icon("media-skip-backward", QStyle.StandardPixmap.SP_MediaSkipBackward)
         )
-        self.prev_btn.setToolTip("Previous Track")
+        self.prev_btn.setToolTip("Previous Track (Alt+Left)")
         self.prev_btn.clicked.connect(self.prev_requested.emit)
 
         self.play_btn = QToolButton()
@@ -176,7 +176,7 @@ class PreviewPlayerBar(QFrame):
         self.next_btn.setIcon(
             _theme_icon("media-skip-forward", QStyle.StandardPixmap.SP_MediaSkipForward)
         )
-        self.next_btn.setToolTip("Next Track")
+        self.next_btn.setToolTip("Next Track (Alt+Right)")
         self.next_btn.clicked.connect(self.next_requested.emit)
 
         self.stop_btn = QToolButton()
@@ -193,6 +193,9 @@ class PreviewPlayerBar(QFrame):
         self.track_label.setVisible(False)
 
         self.seek_slider = SeekSlider(Qt.Orientation.Horizontal)
+        self.seek_slider.setToolTip(
+            "Seek (Ctrl+Left/Right: ±2s, Ctrl+Shift+Left/Right: ±5s)"
+        )
         self.seek_slider.setRange(0, 0)
         self.seek_slider.setMinimumWidth(60)
         self.seek_slider.setFixedHeight(14)
@@ -406,6 +409,21 @@ class PreviewPlayerBar(QFrame):
         if self.player is not None:
             self.player.setPosition(max(0, pos_ms))
         self._update_time_label(pos_ms)
+
+    def seek_relative(self, delta_ms: int) -> bool:
+        """Seek forward or backward by delta_ms milliseconds, clamped to [0, duration]."""
+        if self.current_track is None or self.player is None:
+            return False
+        dur = self._duration_ms
+        if dur <= 0 and self.current_track.duration > 0:
+            dur = int(self.current_track.duration * 1000)
+        cur = self.player.position()
+        target = max(0, cur + int(delta_ms))
+        if dur > 0:
+            target = min(dur, target)
+        self._seek_to(target)
+        self.seek_slider.setValue(target)
+        return True
 
     def _update_time_label(self, pos_ms: int):
         dur = self._duration_ms
