@@ -4769,6 +4769,266 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             scale, _, _ = compute_rg_linear_scale(t_crazy)
             self.assertGreater(scale, 0.0)
 
+    def test_header_menu_adds_column_immediately_right_of_clicked_column(self):
+        from PyQt6.QtCore import QSettings
+        from riffle.app import MainWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "col_insert.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            header = win.table.horizontalHeader()
+
+            # Default: Artist is col 2 (visible); hide Bit Depth (col 22, at far right)
+            self.assertFalse(win.table.isColumnHidden(2))
+            win._toggle_table_column(22, False)
+            self.assertTrue(win.table.isColumnHidden(22))
+
+            # 1. Right-click Artist (col 2), enable Bit Depth (col 22, to the right)
+            win._toggle_table_column(22, True, insert_after_col=2)
+            self.assertFalse(win.table.isColumnHidden(22))
+            self.assertEqual(header.visualIndex(22), header.visualIndex(2) + 1)
+
+            # 2. Hide Track # (col 0, to the left of Album col 4), then right-click Album and re-enable Track #
+            win._toggle_table_column(0, False)
+            self.assertTrue(win.table.isColumnHidden(0))
+            win._toggle_table_column(0, True, insert_after_col=4)
+            self.assertFalse(win.table.isColumnHidden(0))
+            self.assertEqual(header.visualIndex(0), header.visualIndex(4) + 1)
+
+            # 3. Fallback when clicked in empty space (-1): unhides cleanly without crashing
+            win._toggle_table_column(15, False)
+            win._toggle_table_column(15, True, insert_after_col=-1)
+            self.assertFalse(win.table.isColumnHidden(15))
+
+            win.close()
+
+    def test_audit_multiple_artists_and_suspected_filters(self):
+        from PyQt6.QtCore import QSettings
+        from riffle.app import FilterCriteria, MainWindow, TrackFilterProxyModel, TrackTableModel
+
+        tracks = [
+            _make_track(abs_path="/m/solo.flac", title="Solo", artist="Pink Floyd", album_artist="Pink Floyd"),
+            _make_track(abs_path="/m/acdc.flac", title="Thunder", artist="AC/DC", album_artist="AC/DC"),
+            _make_track(abs_path="/m/trailing.flac", title="Trail", artist="Adele;", album_artist=""),
+            _make_track(abs_path="/m/multi_a.flac", title="Duet", artist="Arijit Singh; Shreya Ghoshal", album_artist=""),
+            _make_track(abs_path="/m/multi_aa.flac", title="AlbumCollab", artist="Miles Davis", album_artist="Miles Davis; John Coltrane"),
+            _make_track(abs_path="/m/joint_amp.flac", title="JointAmp", artist="Artist A; Artist B", album_artist="Artist A & Artist B"),
+            _make_track(abs_path="/m/feat.flac", title="FeatSong", artist="Daft Punk feat. Pharrell Williams", album_artist="Daft Punk"),
+            _make_track(abs_path="/m/comma_aa.flac", title="CommaAA", artist="Sia", album_artist="Sia, Diplo"),
+            _make_track(abs_path="/m/amp.flac", title="AmpSong", artist="Simon & Garfunkel", album_artist=""),
+            _make_track(abs_path="/m/slash.flac", title="SlashSong", artist="Artist A / Artist B", album_artist=""),
+            _make_track(abs_path="/m/times.flac", title="TimesSong", artist="Ed Sheeran × Justin Bieber", album_artist=""),
+            _make_track(abs_path="/m/partial.flac", title="Partial", artist="Artist A; Artist B ft. Artist C", album_artist=""),
+        ]
+        model = TrackTableModel()
+        model.set_tracks(tracks)
+        proxy = TrackFilterProxyModel()
+        proxy.setSourceModel(model)
+
+        # Strict: Multiple Artists (2+ ';' tokens in Artist/Album Artist, or ' & ' in Album Artist)
+        proxy.set_criteria(FilterCriteria(audit="Multiple Artists"))
+        strict_titles = {
+            model.track_at(proxy.mapToSource(proxy.index(r, 0)).row()).title
+            for r in range(proxy.rowCount())
+        }
+        self.assertEqual(strict_titles, {"Duet", "AlbumCollab", "JointAmp", "Partial"})
+
+        # Broad: Multiple Artists (Suspected)
+        proxy.set_criteria(FilterCriteria(audit="Multiple Artists (Suspected)"))
+        suspected_titles = {
+            model.track_at(proxy.mapToSource(proxy.index(r, 0)).row()).title
+            for r in range(proxy.rowCount())
+        }
+        self.assertEqual(suspected_titles, {"FeatSong", "CommaAA", "AmpSong", "SlashSong", "TimesSong", "Partial"})
+        self.assertNotIn("JointAmp", suspected_titles)  # '&' in Album Artist accepted as clean
+        self.assertNotIn("Thunder", suspected_titles)  # AC/DC spared
+        self.assertNotIn("Duet", suspected_titles)     # clean ';' split not flagged
+
+        # Verify both options are present in MainWindow.audit_combo
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "audit_ma.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            items = [win.audit_combo.itemText(i) for i in range(win.audit_combo.count())]
+            self.assertIn("Multiple Artists", items)
+            self.assertIn("Multiple Artists (Suspected)", items)
+            win.close()
+
+    def test_trash_empty_path_guard_and_windows_directory_fallback(self):
+        from unittest.mock import patch
+        from riffle.file_ops import move_path_to_trash, restore_from_trash
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig = root / "song.flac"
+            # Empty / whitespace trash_path must raise FileNotFoundError and NEVER treat '' as '.'
+            with self.assertRaises(FileNotFoundError):
+                restore_from_trash(orig, "")
+            with self.assertRaises(FileNotFoundError):
+                restore_from_trash(orig, "   ")
+            self.assertFalse(orig.exists())
+
+            # Simulated Windows directory trash delegates to _windows_move_to_trash
+            orphan_dir = root / "orphan_folder"
+            orphan_dir.mkdir()
+            with (
+                patch("riffle.file_ops.sys.platform", "win32"),
+                patch("riffle.file_ops._windows_move_to_trash", return_value=True) as mock_win,
+            ):
+                ok, loc = move_path_to_trash(orphan_dir)
+                self.assertTrue(ok)
+                self.assertEqual(loc, "")
+                mock_win.assert_called_once_with(orphan_dir)
+
+    def test_sticky_edited_rows_and_refresh_filters_button(self):
+        from PyQt6.QtCore import QSettings
+        from riffle.app import MainWindow
+        from riffle.scanner import read_track_metadata
+        from riffle.tag_editor import atomic_update_track_tags
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Lib"
+            lib.mkdir()
+            f1 = lib / "01.wav"
+            _write_silent_wav(f1, seconds=1)
+            t1 = atomic_update_track_tags(
+                read_track_metadata(f1, lib),
+                {"artist": "Artist A feat. Artist B", "album_artist": "Artist A", "title": "Song 1"},
+                lib,
+            )
+
+            settings = QSettings(str(root / "sticky.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.library_root = str(lib)
+            win.model.set_tracks([t1])
+            win.apply_filters()
+
+            # Initially no filter active -> refresh button disabled
+            self.assertFalse(win.refresh_filters_btn.isEnabled())
+
+            # Activate Multiple Artists (Suspected) -> song is visible
+            win.audit_combo.setCurrentText("Multiple Artists (Suspected)")
+            win.apply_filters()
+            self.assertEqual(win.proxy.rowCount(), 1)
+            self.assertFalse(win.refresh_filters_btn.isEnabled())
+
+            # Fix Artist to clean ';' format -> song stays pinned (does NOT vanish mid-edit)
+            win._start_metadata_write([t1], "Edit Artist", tag_changes={"artist": "Artist A; Artist B"})
+            win.meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.proxy.rowCount(), 1)
+            self.assertTrue(win.refresh_filters_btn.isEnabled())
+            self.assertIn("1 edited song", win.refresh_filters_btn.toolTip())
+
+            # Clicking Refresh Filters unpins and re-evaluates -> fixed song drops out cleanly
+            win.refresh_filters()
+            self.assertEqual(win.proxy.rowCount(), 0)
+            self.assertFalse(win.refresh_filters_btn.isEnabled())
+
+            # Pin again under a matching filter, then clear_scan -> refresh button resets cleanly
+            win.audit_combo.setCurrentText("Multiple Artists")
+            win.apply_filters()
+            self.assertEqual(win.proxy.rowCount(), 1)
+            win.proxy.pin_visible_paths([t1.abs_path])
+            win._update_refresh_filters_button()
+            self.assertTrue(win.refresh_filters_btn.isEnabled())
+            win.clear_scan()
+            self.assertFalse(win.refresh_filters_btn.isEnabled())
+
+            # Regression: editing the ONLY track of a selected Language must NOT reset Language to ALL
+            f2 = lib / "02.wav"
+            _write_silent_wav(f2, seconds=1)
+            t_fr = atomic_update_track_tags(
+                read_track_metadata(f1, lib),
+                {"artist": "Solo A", "language": "French", "title": "Chanson"},
+                lib,
+            )
+            t_en = atomic_update_track_tags(
+                read_track_metadata(f2, lib),
+                {"artist": "Solo B", "language": "English", "title": "Track Two"},
+                lib,
+            )
+            win.clear_filters()
+            win.model.set_tracks([t_fr, t_en])
+            win._refresh_filter_combos_from_model(preserve_active=False)
+            win.language_combo.setCurrentText("French")
+            win.apply_filters()
+            self.assertEqual(win.proxy.rowCount(), 1)
+
+            # Change its language from French -> English: stays pinned, Language combo stays on French
+            win._start_metadata_write([t_fr], "Edit Language", tag_changes={"language": "English"})
+            win.meta_worker.wait(5000)
+            app.processEvents()
+            self.assertEqual(win.language_combo.currentText(), "French")
+            self.assertEqual(win.proxy.rowCount(), 1)
+            self.assertTrue(win.refresh_filters_btn.isEnabled())
+
+            # Clicking Refresh Filters keeps Language=French and shows 0 tracks (NOT the full list!)
+            win.refresh_filters()
+            self.assertEqual(win.language_combo.currentText(), "French")
+            self.assertEqual(win.proxy.rowCount(), 0)
+            self.assertFalse(win.refresh_filters_btn.isEnabled())
+
+            # Clearing filters removes the now-empty "French" entry from the dropdown
+            win.clear_filters()
+            self.assertEqual(win.language_combo.currentText(), "ALL")
+            self.assertEqual(win.language_combo.findText("French"), -1)
+            self.assertEqual(win.proxy.rowCount(), 2)
+            win.close()
+
+    def test_manual_tag_revert_after_tag_to_file_keeps_session_highlight(self):
+        from riffle.ui.models import TrackTableModel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_dir = root / "OldA"
+            new_dir = root / "NewA"
+            old_dir.mkdir()
+            new_dir.mkdir()
+            old_f = old_dir / "song.flac"
+            new_f = new_dir / "song.flac"
+            old_f.write_bytes(b"a")
+
+            model = TrackTableModel()
+            t0 = _make_track(abs_path=str(old_f.resolve()), album_artist="OldA")
+            model.set_tracks([t0])
+
+            # 1. Edit Album Artist OldA -> NewA
+            t1 = dataclasses.replace(t0, album_artist="NewA")
+            model.record_session_tag_edits({t0.abs_path: {"album_artist": "OldA"}}, [(t0.abs_path, t1)])
+            model.apply_updated_tracks([(t0.abs_path, t1)])
+            self.assertTrue(model.is_session_edited(t1.abs_path))
+            self.assertEqual(model.session_edit_original(t1.abs_path, "album_artist"), "OldA")
+
+            # 2. Simulate Tag -> File move on disk OldA/ -> NewA/
+            old_f.replace(new_f)
+            model.apply_moved_paths([(t1.abs_path, new_f)], root)
+            moved_trk = model.track_at(0)
+            self.assertEqual(moved_trk.abs_path, str(new_f.resolve()))
+            self.assertTrue(model.is_session_edited(moved_trk.abs_path))
+
+            # 3. Manually type OldA back (while file is still in NewA/) -> MUST keep highlight!
+            t2 = dataclasses.replace(moved_trk, album_artist="OldA")
+            model.record_session_tag_edits(
+                {moved_trk.abs_path: {"album_artist": "NewA"}},
+                [(moved_trk.abs_path, t2)],
+            )
+            model.apply_updated_tracks([(moved_trk.abs_path, t2)])
+            self.assertTrue(model.is_session_edited(t2.abs_path))
+            self.assertEqual(model.session_edit_original(t2.abs_path, "album_artist"), "NewA")
+
+            # 4. If moved back to original path OldA/ and reverted to OldA, highlight clears cleanly
+            new_f.replace(old_f)
+            model.apply_moved_paths([(t2.abs_path, old_f)], root)
+            back_trk = model.track_at(0)
+            t3 = dataclasses.replace(back_trk, album_artist="NewA")
+            model.record_session_tag_edits(
+                {back_trk.abs_path: {"album_artist": "OldA"}},
+                [(back_trk.abs_path, t3)],
+            )
+            self.assertFalse(model.is_session_edited(t3.abs_path))
+
 
 if __name__ == "__main__":
     unittest.main()

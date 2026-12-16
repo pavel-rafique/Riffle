@@ -37,6 +37,47 @@ def _split_tag_tokens(raw_tag: str) -> list[str]:
     return [part.strip() for part in raw_tag.split(";") if part.strip()]
 
 
+_SUSPECTED_MULTI_ARTIST_RE = re.compile(
+    r"\S\s*,\s*\S"
+    r"|\b(?:featuring|feat|ft)(?:\.|\b)"
+    r"|\s+(?:&|and|\+|x|×|vs\.?|with|/)\s+",
+    re.IGNORECASE,
+)
+
+_SUSPECTED_MULTI_ALBUM_ARTIST_RE = re.compile(
+    r"\S\s*,\s*\S"
+    r"|\b(?:featuring|feat|ft)(?:\.|\b)"
+    r"|\s+(?:and|\+|x|×|vs\.?|with|/)\s+",
+    re.IGNORECASE,
+)
+
+_ALBUM_ARTIST_AMP_RE = re.compile(r"\S\s+&\s+\S")
+
+
+def has_multiple_artists(track: Track) -> bool:
+    """True when Artist has 2+ ';' values, or Album Artist has 2+ ';' values or ' & '."""
+    return (
+        len(_split_tag_tokens(track.artist)) >= 2
+        or len(_split_tag_tokens(track.album_artist)) >= 2
+        or bool(_ALBUM_ARTIST_AMP_RE.search(track.album_artist or ""))
+    )
+
+
+def has_suspected_multiple_artists(track: Track) -> bool:
+    """True when Artist or Album Artist contains unsplit collab separators.
+
+    Note: ' & ' is allowed as intentional in Album Artist (e.g. 'Artist A & Artist B'
+    for joint-album DAP compatibility), while still flagged in Artist for cleanup.
+    """
+    for token in _split_tag_tokens(track.artist):
+        if _SUSPECTED_MULTI_ARTIST_RE.search(token):
+            return True
+    for token in _split_tag_tokens(track.album_artist):
+        if _SUSPECTED_MULTI_ALBUM_ARTIST_RE.search(token):
+            return True
+    return False
+
+
 @dataclass
 class FilterCriteria:
     general: str = ""
@@ -127,6 +168,7 @@ class TrackTableModel(QAbstractTableModel):
         self._tracks: list[Track] = []
         self._trashed_paths: set[str] = set()
         self._session_edits: dict[str, dict[str, str]] = {}  # abs_path -> {field: original_val}
+        self._moved_orig_paths: dict[str, str] = {}  # current_abs -> original_abs_before_move
 
     @staticmethod
     def _field_value_for_track(track: Track, field_name: str) -> str:
@@ -157,15 +199,20 @@ class TrackTableModel(QAbstractTableModel):
             if not prev_fields:
                 continue
             entry = self._session_edits.setdefault(new_trk.abs_path, {})
+            is_moved = new_trk.abs_path in self._moved_orig_paths
             for field_name, before_val in prev_fields.items():
                 baseline = entry.setdefault(field_name, before_val)
                 current_val = self._field_value_for_track(new_trk, field_name)
                 if current_val == baseline:
-                    entry.pop(field_name, None)
+                    if is_moved and before_val != current_val:
+                        entry[field_name] = before_val
+                    else:
+                        entry.pop(field_name, None)
             if not entry:
                 self._session_edits.pop(new_trk.abs_path, None)
 
     def clear_session_edits(self):
+        self._moved_orig_paths.clear()
         if self._session_edits:
             self._session_edits.clear()
             if self._tracks:
@@ -176,6 +223,12 @@ class TrackTableModel(QAbstractTableModel):
 
     def is_session_edited(self, abs_path: str) -> bool:
         return bool(self._session_edits.get(abs_path))
+
+    def row_for_path(self, abs_path: str) -> Optional[int]:
+        for idx, trk in enumerate(self._tracks):
+            if trk.abs_path == abs_path:
+                return idx
+        return None
 
     def session_edit_original(self, abs_path: str, field_name: str) -> Optional[str]:
         entry = self._session_edits.get(abs_path)
@@ -285,8 +338,12 @@ class TrackTableModel(QAbstractTableModel):
                 continue
             resolved_dst = new_dst.resolve() if new_dst.exists() else new_dst
             new_abs = str(resolved_dst)
-            if t.abs_path in self._session_edits and new_abs != t.abs_path:
-                self._session_edits[new_abs] = self._session_edits.pop(t.abs_path)
+            if new_abs != t.abs_path:
+                orig_path = self._moved_orig_paths.pop(t.abs_path, t.abs_path)
+                if new_abs != orig_path:
+                    self._moved_orig_paths[new_abs] = orig_path
+                if t.abs_path in self._session_edits:
+                    self._session_edits[new_abs] = self._session_edits.pop(t.abs_path)
             if lib_resolved is not None and is_inside_folder(resolved_dst, lib_resolved):
                 rel = resolved_dst.relative_to(lib_resolved).as_posix()
                 updated.append(
@@ -548,9 +605,42 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
         self._norm_title = ""
         self._norm_composer = ""
         self._norm_comment = ""
+        self._pinned_paths: set[str] = set()
+
+    def has_active_filters(self) -> bool:
+        return self.criteria != FilterCriteria()
+
+    def pinned_count(self) -> int:
+        return len(self._pinned_paths)
+
+    def clear_pinned_paths(self):
+        self._pinned_paths.clear()
+
+    def unpin_paths(self, paths: set[str] | list[str]):
+        if paths:
+            self._pinned_paths.difference_update(paths)
+
+    def pin_visible_paths(self, paths: list[str]) -> int:
+        """Pin currently visible edited tracks so they don't vanish mid-edit."""
+        if not paths or not self.has_active_filters():
+            return len(self._pinned_paths)
+        if self.criteria.audit == "Edited This Session":
+            return len(self._pinned_paths)
+        model = self.sourceModel()
+        if not isinstance(model, TrackTableModel):
+            return len(self._pinned_paths)
+        for p in paths:
+            src_row = model.row_for_path(p)
+            if src_row is None or model.is_trashed(p):
+                continue
+            proxy_idx = self.mapFromSource(model.index(src_row, 0))
+            if proxy_idx.isValid():
+                self._pinned_paths.add(p)
+        return len(self._pinned_paths)
 
     def set_criteria(self, criteria: FilterCriteria):
         self.criteria = criteria
+        self._pinned_paths.clear()
         self._search_groups = parse_smart_search(criteria.general)
         self._norm_artist = normalize_search_str(criteria.artist)
         self._norm_album = normalize_search_str(criteria.album)
@@ -587,6 +677,9 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
         track = model.track_at(source_row)
         if track is None:
             return False
+
+        if track.abs_path in self._pinned_paths and not model.is_trashed(track.abs_path):
+            return True
 
         c = self.criteria
 
@@ -718,6 +811,10 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
                 and bool(track.album.strip())
                 and bool(track.artist.strip())
             ):
+                return False
+            elif c.audit == "Multiple Artists" and not has_multiple_artists(track):
+                return False
+            elif c.audit == "Multiple Artists (Suspected)" and not has_suspected_multiple_artists(track):
                 return False
 
         # 9. Field-specific substring filters (accent-tolerant)

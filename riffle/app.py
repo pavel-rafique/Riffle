@@ -241,6 +241,8 @@ from riffle.ui.models import (
     TrackFilterProxyModel,
     TrackTableModel,
     _split_tag_tokens,
+    has_multiple_artists,
+    has_suspected_multiple_artists,
 )
 from riffle.ui.search import (
     QUERY_TOKEN_RE,
@@ -647,7 +649,17 @@ class MainWindow(QMainWindow):
         self.more_filters_btn.toggled.connect(self._on_toggle_more_filters)
         right_row.addWidget(self.more_filters_btn)
 
-        clear_btn = QPushButton("Clear All Filters")
+        self.refresh_filters_btn = QPushButton()
+        self.refresh_filters_btn.setIcon(
+            ui_icon("view-refresh", QStyle.StandardPixmap.SP_BrowserReload)
+        )
+        self.refresh_filters_btn.setFixedWidth(30)
+        self.refresh_filters_btn.setEnabled(False)
+        self.refresh_filters_btn.setToolTip("Refresh Filters — no edited rows pinned")
+        self.refresh_filters_btn.clicked.connect(self.refresh_filters)
+        right_row.addWidget(self.refresh_filters_btn)
+
+        clear_btn = QPushButton("Clear Filters")
         clear_btn.setIcon(ui_icon("window-close", QStyle.StandardPixmap.SP_DialogCloseButton))
         clear_btn.clicked.connect(self.clear_filters)
         right_row.addWidget(clear_btn)
@@ -749,6 +761,8 @@ class MainWindow(QMainWindow):
                 "Missing ReplayGain",
                 "Has ReplayGain",
                 "Missing Any Core Tag",
+                "Multiple Artists",
+                "Multiple Artists (Suspected)",
             ]
         )
 
@@ -1590,9 +1604,26 @@ class MainWindow(QMainWindow):
 
     # --- Header Column Visibility Menu ---
 
-    def _toggle_table_column(self, col_idx: int, visible: bool):
+    def _toggle_table_column(
+        self,
+        col_idx: int,
+        visible: bool,
+        insert_after_col: Optional[int] = None,
+    ):
         self.table.setColumnHidden(col_idx, not visible)
         if visible:
+            if (
+                insert_after_col is not None
+                and insert_after_col >= 0
+                and insert_after_col != col_idx
+            ):
+                header = self.table.horizontalHeader()
+                anchor_vis = header.visualIndex(insert_after_col)
+                cur_vis = header.visualIndex(col_idx)
+                if anchor_vis >= 0 and cur_vis >= 0:
+                    target_vis = anchor_vis + 1 if cur_vis > anchor_vis else anchor_vis
+                    if cur_vis != target_vis:
+                        header.moveSection(cur_vis, target_vis)
             saved_w = self._table_col_widths.get(
                 col_idx, self._default_table_widths.get(col_idx, 100)
             )
@@ -1603,6 +1634,7 @@ class MainWindow(QMainWindow):
     def _show_header_menu(self, pos):
         menu = QMenu(self)
         header = self.table.horizontalHeader()
+        clicked_col = header.logicalIndexAt(pos)
         for col_idx, name in enumerate(TrackTableModel.COLUMNS):
             act = QAction(name, menu)
             act.setCheckable(True)
@@ -1610,7 +1642,9 @@ class MainWindow(QMainWindow):
             if col_idx == 1:
                 act.setEnabled(False)
             act.toggled.connect(
-                lambda checked, c=col_idx: self._toggle_table_column(c, checked)
+                lambda checked, c=col_idx, anchor=clicked_col: self._toggle_table_column(
+                    c, checked, insert_after_col=anchor if checked else None
+                )
             )
             menu.addAction(act)
         menu.exec(header.mapToGlobal(pos))
@@ -1694,20 +1728,54 @@ class MainWindow(QMainWindow):
             self.drop_worker.cancel()
             self.stats_label.setText("Cancelling drop scan...")
 
-    @staticmethod
-    def _populate_tag_combo(combo: QComboBox, values: list[str], include_untagged: bool = True):
+    def _populate_tag_combo(
+        self,
+        combo: QComboBox,
+        values: list[str],
+        include_untagged: bool = True,
+        preserve_active: bool = True,
+    ):
         prev = combo.currentText()
+        stale_map: dict[QComboBox, str] = getattr(self, "_stale_combo_items", {})
+        if not hasattr(self, "_stale_combo_items"):
+            self._stale_combo_items = stale_map
+        stale_map.pop(combo, None)
+
+        items = list(values)
+        if (
+            preserve_active
+            and prev
+            and prev not in ("ALL", UNTAGGED_FILTER)
+            and prev not in items
+        ):
+            items.append(prev)
+            items.sort(key=str.lower)
+            stale_map[combo] = prev
+
         combo.blockSignals(True)
         combo.clear()
         combo.addItem("ALL")
         if include_untagged:
             combo.addItem(UNTAGGED_FILTER)
-        combo.addItems(values)
+        combo.addItems(items)
         idx = combo.findText(prev)
         combo.setCurrentIndex(idx if idx >= 0 else 0)
         combo.blockSignals(False)
 
-    def _refresh_filter_combos_from_model(self):
+    def _prune_stale_combo_items(self):
+        stale_map: dict[QComboBox, str] = getattr(self, "_stale_combo_items", {})
+        if not stale_map:
+            return
+        for combo, stale_val in list(stale_map.items()):
+            if combo.currentText() != stale_val:
+                combo.blockSignals(True)
+                idx = combo.findText(stale_val)
+                if idx >= 0:
+                    combo.removeItem(idx)
+                combo.blockSignals(False)
+                stale_map.pop(combo, None)
+
+    def _refresh_filter_combos_from_model(self, preserve_active: bool = True):
         tracks = self.model.all_tracks()
         formats = sorted({t.fmt for t in tracks if t.fmt})
         genres = sorted(
@@ -1718,9 +1786,15 @@ class MainWindow(QMainWindow):
             {tok for t in tracks for tok in _split_tag_tokens(t.language)},
             key=str.lower,
         )
-        self._populate_tag_combo(self.format_combo, formats, include_untagged=False)
-        self._populate_tag_combo(self.genre_combo, genres, include_untagged=True)
-        self._populate_tag_combo(self.language_combo, languages, include_untagged=True)
+        self._populate_tag_combo(
+            self.format_combo, formats, include_untagged=False, preserve_active=preserve_active
+        )
+        self._populate_tag_combo(
+            self.genre_combo, genres, include_untagged=True, preserve_active=preserve_active
+        )
+        self._populate_tag_combo(
+            self.language_combo, languages, include_untagged=True, preserve_active=preserve_active
+        )
 
     def on_scan_finished(self, tracks: list[Track]):
         self.cancel_scan_btn.setVisible(False)
@@ -1728,7 +1802,7 @@ class MainWindow(QMainWindow):
         self.scan_btn.setVisible(True)
         self.clear_scan_btn.setVisible(True)
         self.model.set_tracks(tracks)
-        self._refresh_filter_combos_from_model()
+        self._refresh_filter_combos_from_model(preserve_active=False)
         self.apply_filters()
         self._refresh_artwork_panel()
         if self._open_spotify_after_scan:
@@ -1928,10 +2002,12 @@ class MainWindow(QMainWindow):
             combo.blockSignals(False)
 
         self._sync_decade_buttons()
+        self._prune_stale_combo_items()
         self.apply_filters()
 
     def apply_filters(self):
         self._filter_timer.stop()
+        self._prune_stale_combo_items()
         y_from = int(self.year_from_edit.text()) if self.year_from_edit.text().isdigit() else None
         y_to = int(self.year_to_edit.text()) if self.year_to_edit.text().isdigit() else None
         br_min = (
@@ -1968,8 +2044,33 @@ class MainWindow(QMainWindow):
             audit=self.audit_combo.currentText(),
         )
         self.proxy.set_criteria(criteria)
+        self._update_refresh_filters_button()
         self._update_more_filters_button_label()
         self.update_stats()
+
+    def refresh_filters(self):
+        """Re-apply current filters and unpin edited rows so fixed items drop out cleanly."""
+        self.apply_filters()
+
+    def _update_refresh_filters_button(self):
+        btn = getattr(self, "refresh_filters_btn", None)
+        if btn is None:
+            return
+        n = self.proxy.pinned_count()
+        btn.setEnabled(n > 0)
+        if n > 0:
+            noun = "song" if n == 1 else "songs"
+            btn.setToolTip(
+                f"Refresh Filters — re-apply current filters ({n} edited {noun} kept visible)"
+            )
+        else:
+            btn.setToolTip("Refresh Filters — no edited rows pinned")
+
+    def _pin_edited_tracks_if_filtered(self, updated_pairs: list[tuple[str, Track]]):
+        if not updated_pairs:
+            return
+        self.proxy.pin_visible_paths([old_p for old_p, _ in updated_pairs])
+        self._update_refresh_filters_button()
 
     # --- Selection & Stats ---
 
@@ -2984,6 +3085,7 @@ class MainWindow(QMainWindow):
                     after_tags=after_tags,
                 )
             )
+        self._pin_edited_tracks_if_filtered(updated_pairs)
         self.model.apply_updated_tracks(updated_pairs)
         self.crate_panel.apply_updated_tracks(updated_pairs)
         self._refresh_filter_combos_from_model()
@@ -3127,6 +3229,7 @@ class MainWindow(QMainWindow):
                     if act.before_art:
                         self._record_undo(act)
             self._pending_undo_action = None
+            self._pin_edited_tracks_if_filtered(updated_pairs)
             self.model.apply_updated_tracks(updated_pairs)
             self.crate_panel.apply_updated_tracks(updated_pairs)
             self._refresh_filter_combos_from_model()
@@ -3195,6 +3298,8 @@ class MainWindow(QMainWindow):
             self.cancel_scan()
         before = list(self.model.all_tracks())
         self.model.set_tracks([])
+        self.proxy.clear_pinned_paths()
+        self._update_refresh_filters_button()
         if before:
             self._record_undo(
                 MainListSnapshotAction(
@@ -3232,7 +3337,9 @@ class MainWindow(QMainWindow):
 
         before = list(self.model.all_tracks())
         paths_to_remove = {t.abs_path for t in tracks}
+        self.proxy.unpin_paths(paths_to_remove)
         self.model.remove_by_paths(paths_to_remove)
+        self._update_refresh_filters_button()
         after = list(self.model.all_tracks())
 
         self._record_undo(
@@ -4129,6 +4236,7 @@ class MainWindow(QMainWindow):
                 {old_track.abs_path: core_before}, [(old_track.abs_path, updated_track)]
             )
         self._record_undo(action)
+        self._pin_edited_tracks_if_filtered([(old_track.abs_path, updated_track)])
         self.model.apply_updated_tracks([(old_track.abs_path, updated_track)])
         self.crate_panel.apply_updated_tracks([(old_track.abs_path, updated_track)])
         self._refresh_filter_combos_from_model()
@@ -4326,8 +4434,10 @@ class MainWindow(QMainWindow):
 
     def _on_tracks_trashed(self, trashed_paths: list[str]):
         removed = set(trashed_paths)
+        self.proxy.unpin_paths(removed)
         self.model.mark_trashed_paths(removed)
         self.crate_panel.remove_by_paths(removed)
+        self._update_refresh_filters_button()
         self.table.clearSelection()
         self.table.setCurrentIndex(QModelIndex())
         self.table.viewport().update()

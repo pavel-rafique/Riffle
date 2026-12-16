@@ -535,6 +535,48 @@ def _freedesktop_move_to_trash(target: Path) -> tuple[bool, str]:
     return False, ""
 
 
+def _windows_move_to_trash(target: Path) -> bool:
+    """Move a file or directory to the Windows Recycle Bin via SHFileOperationW."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", wintypes.HWND),
+                ("wFunc", wintypes.UINT),
+                ("pFrom", wintypes.LPCWSTR),
+                ("pTo", wintypes.LPCWSTR),
+                ("fFlags", ctypes.c_uint16),
+                ("fAnyOperationsAborted", wintypes.BOOL),
+                ("hNameMappings", ctypes.c_void_p),
+                ("lpszProgressTitle", wintypes.LPCWSTR),
+            ]
+
+        FO_DELETE = 3
+        FOF_SILENT = 0x0004
+        FOF_NOCONFIRMATION = 0x0010
+        FOF_ALLOWUNDO = 0x0040
+        FOF_NOERRORUI = 0x0400
+
+        op = SHFILEOPSTRUCTW()
+        op.hwnd = None
+        op.wFunc = FO_DELETE
+        op.pFrom = str(target) + "\0\0"
+        op.pTo = None
+        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
+        op.fAnyOperationsAborted = False
+        op.hNameMappings = None
+        op.lpszProgressTitle = None
+
+        res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        return res == 0 and not op.fAnyOperationsAborted and not target.exists()
+    except Exception:
+        return False
+
+
 def move_path_to_trash(path: str | Path) -> tuple[bool, str]:
     """Move a file or directory (empty or non-empty) to OS System Trash and return (ok, trash_loc)."""
     target = Path(path)
@@ -547,7 +589,7 @@ def move_path_to_trash(path: str | Path) -> tuple[bool, str]:
         if ok:
             loc_str = str(trash_loc) if trash_loc else ""
             if not loc_str or not Path(loc_str).exists():
-                loc_str = _locate_trashed_file(target)
+                loc_str = _locate_trashed_file(target) if sys.platform.startswith("linux") else ""
             return True, loc_str
 
     # Directories (and Linux fallback for files): FreeDesktop Trash spec directly
@@ -571,7 +613,12 @@ def move_path_to_trash(path: str | Path) -> tuple[bool, str]:
                 pass
         return False, ""
 
-    # Non-Linux fallback for directories
+    # Windows fallback for directories (and files if QFile.moveToTrash failed)
+    if sys.platform == "win32":
+        if _windows_move_to_trash(target):
+            return True, ""
+
+    # Non-Linux fallback (macOS / other)
     ok, trash_loc = QFile.moveToTrash(str(target))
     return bool(ok), (str(trash_loc) if ok and trash_loc else "")
 
@@ -579,7 +626,13 @@ def move_path_to_trash(path: str | Path) -> tuple[bool, str]:
 def restore_from_trash(orig_path: str | Path, trash_path: str | Path) -> None:
     """Restore a trashed file back to orig_path, recreating missing parent folders safely."""
     orig = Path(orig_path)
-    trashed = Path(trash_path)
+    raw_trash = str(trash_path or "").strip()
+    if not raw_trash:
+        raise FileNotFoundError(
+            "OS Recycle Bin did not return a restorable path — "
+            "please restore this item directly from your system Recycle Bin / Trash."
+        )
+    trashed = Path(raw_trash)
     if not trashed.exists():
         raise FileNotFoundError(f"Trashed file is no longer in Trash: {trashed}")
     if orig.exists():
