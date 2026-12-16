@@ -30,19 +30,25 @@ Daft Punk's album *Random Access Memories* has Pharrell Williams featured on *Ge
 
   * Track 8: Album Artist = Daft Punk; Pharrell Williams
 
-### Scenario C: Joint / Split Album by Two Specific Artists
+### Scenario C: Joint / Split Album by Two or Three Specific Artists
 
-Suppose an album has 5 songs by Artist A and 5 songs by Artist B (or every song is a duet by both), released as a joint album by A & B.
+Suppose an album has 5 songs by Artist A and 5 songs by Artist B (plus a duet by both), released as a joint album by A & B.
 
-* **Good:**
+* **Best of Both Worlds (Modern Apps + Older DAPs — Recommended):**
 
-  * Tracks 1–5: Artist = Artist A | Album Artist = Artist A; Artist B
+  * Tracks 1–5: Artist = Artist A | Album Artist = Artist A & Artist B
 
-  * Tracks 6–10: Artist = Artist B | Album Artist = Artist A; Artist B
+  * Tracks 6–9: Artist = Artist B | Album Artist = Artist A & Artist B
 
-* **Alternative for older hardware DAPs** (if your DAP only reads the first artist in ; multi-value Album Artist):
+  * Track 10 (duet): Artist = Artist A; Artist B | Album Artist = Artist A & Artist B
 
-  * All 10 tracks: Album Artist = Artist A & Artist B
+  * For 3 artists: Artist = Bismil; Salim–Sulaiman; Khan Bros | Album Artist = Bismil, Salim–Sulaiman & Khan Bros
+
+  * For 4+ artists / big ensembles: Album Artist = Various Artists *(keeps folder names short and tidy)*
+
+* **Modern-Apps-Only Alternative:**
+
+  * All tracks: Album Artist = Artist A; Artist B *(some older hardware DAPs only read the first artist when Album Artist uses `;`)*
 
 * **Bad (splits the album in half!):**
 
@@ -52,19 +58,25 @@ Suppose an album has 5 songs by Artist A and 5 songs by Artist B (or every song 
 
 ### Scenario D: Movie Soundtrack (OST) / Compilation / Mixed Album
 
-Different singers on different tracks (e.g. a Bollywood/Bangla film soundtrack or a "90s Hits" compilation).
+* **Single-Composer Film Soundtrack** *(one music director composed the whole movie, e.g. Rockstar by A. R. Rahman, Yeh Jawaani Hai Deewani by Pritam):*
 
-* **Good:**
+  * Set **Album Artist** to the **Music Director** (not Various Artists, and do **not** mix singers into Album Artist).
 
-  * Track 1: Artist = Arijit Singh | Album Artist = Various Artists | Composer = Pritam
+  * Track 1: Artist = Mohit Chauhan | Album Artist = A. R. Rahman | Composer = A. R. Rahman
 
-  * Track 2: Artist = Arijit Singh; Shreya Ghoshal | Album Artist = Various Artists | Composer = Pritam
+  * Track 2: Artist = A. R. Rahman; Javed Ali; Mohit Chauhan | Album Artist = A. R. Rahman | Composer = A. R. Rahman
 
-  * Track 3: Artist = Mohit Chauhan | Album Artist = Various Artists | Composer = Pritam
+  * Keeps the whole movie grouped as one album AND lets you browse folders by composer (`A. R. Rahman/Rockstar/`).
+
+* **Multi-Composer Film Soundtrack or Mixed Compilation** *(4–5 different composers like Aashiqui 2, or a "90s Hits" compilation):*
+
+  * Track 1: Artist = Arijit Singh | Album Artist = Various Artists | Composer = Mithoon
+
+  * Track 2: Artist = Arijit Singh; Palak Muchhal | Album Artist = Various Artists | Composer = Jeet Gannguli
 
 * **Bad:**
 
-  * Putting each track's singer into Album Artist (creates 8 separate 1-song albums).
+  * Putting each track's singer(s) into Album Artist (e.g. `A. R. Rahman, Kumar Sanu & Alka Yagnik`) — splits one movie into separate albums and folders!
 
 ### Scenario E: Loose Single (No Full Album)
 
@@ -96,13 +108,15 @@ Riffle writes `; `-separated names as true multi-value tags in FLAC, Opus, MP3 (
 
 > **Tip in Riffle:** Use **More Filters ▸ Audit: Multiple Artists (Suspected)** to instantly find messy single-string collaborations and clean them into `; ` format.
 
-### Never Split Real Band / Duo Names
+### Never Split Real Band / Duo Names or Name Suffixes
 
-If &, /, ,, or + is part of the artist's actual name, keep it as **one** artist:
+If &, /, ,, or + is part of the artist's actual name (or a suffix like Jr. / Sr.), keep it as **one** artist:
 
-* **Keep intact:** AC/DC, Simon & Garfunkel, Earth, Wind & Fire, Tyler, The Creator, Florence + The Machine, Crosby, Stills & Nash, Hall & Oates, Above & Beyond
+* **Keep intact:** AC/DC *(no spaces around `/`)*, Simon & Garfunkel, Earth, Wind & Fire, Tyler, The Creator, Florence + The Machine, Crosby, Stills & Nash, Hall & Oates, Above & Beyond, Grover Washington, Jr., Sammy Davis, Jr.
 
-* **Bad:** AC; DC or Simon; Garfunkel
+* **FAT32 / Windows Note:** Use a normal period `.` inside tags (`Grover Washington, Jr.`). Riffle's **Tag → File** organizer automatically strips trailing dots and sanitizes `/` when creating folders/filenames on disk.
+
+* **Bad:** AC; DC, AC / DC, or Simon; Garfunkel
 
 ### Featured Artists (feat. / ft.) — Pick One Style
 
@@ -130,11 +144,11 @@ Keep it clean, with meaningful version qualifiers in parentheses:
 
 ### Album
 
-Identical spelling and capitalization across all tracks of the album. Put edition info in parentheses only if you distinguish editions:
+Identical spelling and capitalization across all tracks of the album. Put edition info in parentheses only if you distinguish editions, and drop long streaming suffixes like `(Original Motion Picture Soundtrack)`:
 
-* **Good:** The Dark Side of the Moon or The Dark Side of the Moon (2011 Remaster)
+* **Good:** The Dark Side of the Moon, The Dark Side of the Moon (2011 Remaster), Rang *(or short Rang (OST) if you prefer a marker)*
 
-* **Bad:** Track 1 has Dark Side Of The Moon and Track 2 has The Dark Side of the Moon (creates 2 albums!).
+* **Bad:** Rang (Original Motion Picture Soundtrack), or Track 1 having Dark Side Of The Moon while Track 2 has The Dark Side of the Moon (creates 2 albums!).
 
 ### Track # & Disc #
 
@@ -168,7 +182,21 @@ Keep a small, consistent personal vocabulary (around 15–30 genres) and use at 
 
 * **Good:** Rock, Rock; Progressive Rock, Jazz; Fusion, Pop, Classical, Soundtrack
 
-* **Bad:** Alternative Indie Post-Punk Revival 2000s Guitar Rock or having both Hip-Hop, Hip Hop, and Rap/Hip-Hop as separate genres.
+* **Movie Soundtracks (Desktop + Phone Friendly):**
+
+  * Always use **Soundtrack** as the universal base genre — don't write long phrases like `Original Motion Picture Soundtrack` or `Hindi Movie Soundtracks` (the **Language** tag already stores `Hindi`, `Bangla`, `English`, etc.).
+
+  * If you browse by Genre on phone apps (which often lack a Languages tab), add a short second tag only for categories you have many songs in:
+
+    * Hindi movies: `Soundtrack; Bollywood` *(Bollywood is the standard genre/industry name; Language = Hindi)*
+
+    * Bangla movies: `Soundtrack; Bangla`
+
+    * Anime / Korean / Tamil: `Soundtrack; Anime`, `Soundtrack; K-Drama`, `Soundtrack; Tamil`
+
+    * Other / occasional languages: plain `Soundtrack`
+
+* **Bad:** Original Motion Picture Soundtrack, Hindi Movie Soundtracks, Alternative Indie Post-Punk Revival 2000s Guitar Rock, or having both Hip-Hop, Hip Hop, and Rap/Hip-Hop as separate genres.
 
 ### Language
 
@@ -200,49 +228,51 @@ Use consistent full English names; separate bilingual songs with ; :
 
 ## 7. Folder & Filename Structure
 
-Always organize folders by **Album Artist** (never Artist) so guest features and soundtracks stay in one folder. Zero-pad track numbers (01, 02, …, 10) so file managers sort tracks in order.
+Always organize folders by **Album Artist** (never Artist) so guest features, joint albums, and soundtracks stay in one folder. Zero-pad track numbers (`$num(%track%,2)` → 01, 02, …, 10) so file managers sort tracks in order.
 
-### Standard Album
+* **Filename artist:** Put **`$join(%artist%)`** (the track's actual singer(s), not Album Artist) in the filename. Riffle's `$join(%artist%)` leaves `; ` intact inside your tags while writing natural filenames on disk (`Alka Yagnik & Kumar Sanu`, `A. R. Rahman, Javed Ali & Mohit Chauhan`).
+
+### Recommended Universal Pattern (All Albums & Soundtracks)
 
 ```
 Music/
-└── Pink Floyd/
-    └── 1973 - The Dark Side of the Moon/
-        ├── 01 - Speak to Me.flac
-        ├── 02 - Breathe (In the Air).flac
-        └── ...
+├── Pink Floyd/
+│   └── The Dark Side of the Moon/
+│       ├── 01 - Speak to Me - Pink Floyd.flac
+│       └── 02 - Breathe (In the Air) - Pink Floyd.flac
+├── A. R. Rahman/
+│   └── Rockstar/
+│       ├── 01 - Phir Se Ud Chala - Mohit Chauhan.flac
+│       └── 03 - Kun Faya Kun - A. R. Rahman, Javed Ali & Mohit Chauhan.flac
+├── Artist A & Artist B/
+│   └── Midnight Sessions/
+│       ├── 01 - Song One - Artist A.flac
+│       └── 10 - Finale - Artist A & Artist B.flac
+└── Various Artists/
+    └── Aashiqui 2/
+        ├── 01 - Tum Hi Ho - Arijit Singh.flac
+        └── 02 - Meri Aashiqui - Arijit Singh & Palak Muchhal.flac
 ```
 
-Riffle Tag→File pattern: %albumartist%/%year% - %album%/%track% - %title%
+Riffle Tag→File pattern: `%albumartist%/%album%/$num(%track%,2) - %title% - $join(%artist%)`
+
+*(Optional: include year in folder name with `%albumartist%/%year% - %album%/$num(%track%,2) - %title% - $join(%artist%)`)*
 
 ### Multi-Disc Album
 
 ```
 Music/
 └── Pink Floyd/
-    └── 1979 - The Wall/
+    └── The Wall/
         ├── Disc 1/
-        │   ├── 01 - In the Flesh?.flac
+        │   ├── 01 - In the Flesh - Pink Floyd.flac
         │   └── ...
         └── Disc 2/
-            ├── 01 - Hey You.flac
+            ├── 01 - Hey You - Pink Floyd.flac
             └── ...
 ```
 
-Riffle Tag→File pattern: %albumartist%/%year% - %album%/Disc %disc%/%track% - %title%
-
-### Compilation / Soundtrack
-
-```
-Music/
-└── Various Artists/
-    └── 2013 - Yeh Jawaani Hai Deewani/
-        ├── 01 - Pritam - Badtameez Dil.flac
-        ├── 02 - Benny Dayal; Shalmali Kholgade - Balam Pichkari.flac
-        └── ...
-```
-
-Riffle Tag→File pattern: %albumartist%/%year% - %album%/%track% - %artist% - %title%
+Riffle Tag→File pattern: `%albumartist%/%album%/Disc %disc%/$num(%track%,2) - %title% - $join(%artist%)`
 
 ## 8. ReplayGain (Volume Normalization)
 
@@ -258,14 +288,14 @@ Riffle Tag→File pattern: %albumartist%/%year% - %album%/%track% - %artist% - %
 
 1. Artist has actual track performer(s), separated with ; (real band names intact).
 
-2. Album Artist is identical on every track of the album (Various Artists for soundtracks/compilations).
+2. Album Artist is identical on every track of the album (Music Director for single-composer soundtracks, `A & B` / `A, B & C` for 2–3 artist joint albums, `Various Artists` for multi-composer soundtracks & compilations).
 
-3. Album, Title, Track # (and Disc # if multi-disc) are clean and consistent.
+3. Album (drop `(Original Motion Picture Soundtrack)`), Title, Track # (and Disc # if multi-disc) are clean and consistent.
 
-4. Year/Date (YYYY or YYYY-MM-DD), Genre, and Language are filled.
+4. Year/Date (YYYY or YYYY-MM-DD), Genre (`Soundtrack` / `Soundtrack; Bollywood` for film music), and Language are filled.
 
 5. Square JPEG cover art (600–1500 px, < 2 MB) is embedded.
 
 6. ReplayGain scanned (Album mode for albums, Track mode for singles).
 
-7. Organized into %albumartist%/%year% - %album%/... folders.
+7. Organized with `%albumartist%/%album%/$num(%track%,2) - %title% - $join(%artist%)`.

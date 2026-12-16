@@ -45,12 +45,12 @@ _SUSPECTED_MULTI_ARTIST_RE = re.compile(
 )
 
 _SUSPECTED_MULTI_ALBUM_ARTIST_RE = re.compile(
-    r"\S\s*,\s*\S"
-    r"|\b(?:featuring|feat|ft)(?:\.|\b)"
+    r"\b(?:featuring|feat|ft)(?:\.|\b)"
     r"|\s+(?:and|\+|x|×|vs\.?|with|/)\s+",
     re.IGNORECASE,
 )
 
+_COMMA_SEP_RE = re.compile(r"\S\s*,\s*\S")
 _ALBUM_ARTIST_AMP_RE = re.compile(r"\S\s+&\s+\S")
 
 
@@ -66,14 +66,17 @@ def has_multiple_artists(track: Track) -> bool:
 def has_suspected_multiple_artists(track: Track) -> bool:
     """True when Artist or Album Artist contains unsplit collab separators.
 
-    Note: ' & ' is allowed as intentional in Album Artist (e.g. 'Artist A & Artist B'
-    for joint-album DAP compatibility), while still flagged in Artist for cleanup.
+    Note: ' & ' and 'A, B & C' list formatting are allowed as intentional in
+    Album Artist (for joint-album DAP compatibility), while plain comma lists
+    without '&' and all unsplit separators in Artist are still flagged.
     """
     for token in _split_tag_tokens(track.artist):
         if _SUSPECTED_MULTI_ARTIST_RE.search(token):
             return True
     for token in _split_tag_tokens(track.album_artist):
         if _SUSPECTED_MULTI_ALBUM_ARTIST_RE.search(token):
+            return True
+        if _COMMA_SEP_RE.search(token) and not _ALBUM_ARTIST_AMP_RE.search(token):
             return True
     return False
 

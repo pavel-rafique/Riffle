@@ -4813,6 +4813,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             _make_track(abs_path="/m/multi_a.flac", title="Duet", artist="Arijit Singh; Shreya Ghoshal", album_artist=""),
             _make_track(abs_path="/m/multi_aa.flac", title="AlbumCollab", artist="Miles Davis", album_artist="Miles Davis; John Coltrane"),
             _make_track(abs_path="/m/joint_amp.flac", title="JointAmp", artist="Artist A; Artist B", album_artist="Artist A & Artist B"),
+            _make_track(abs_path="/m/joint_three.flac", title="JointThree", artist="Bismil; Salim–Sulaiman; Khan Bros", album_artist="Bismil, Salim–Sulaiman & Khan Bros"),
             _make_track(abs_path="/m/feat.flac", title="FeatSong", artist="Daft Punk feat. Pharrell Williams", album_artist="Daft Punk"),
             _make_track(abs_path="/m/comma_aa.flac", title="CommaAA", artist="Sia", album_artist="Sia, Diplo"),
             _make_track(abs_path="/m/amp.flac", title="AmpSong", artist="Simon & Garfunkel", album_artist=""),
@@ -4831,7 +4832,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             model.track_at(proxy.mapToSource(proxy.index(r, 0)).row()).title
             for r in range(proxy.rowCount())
         }
-        self.assertEqual(strict_titles, {"Duet", "AlbumCollab", "JointAmp", "Partial"})
+        self.assertEqual(strict_titles, {"Duet", "AlbumCollab", "JointAmp", "JointThree", "Partial"})
 
         # Broad: Multiple Artists (Suspected)
         proxy.set_criteria(FilterCriteria(audit="Multiple Artists (Suspected)"))
@@ -4840,7 +4841,8 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             for r in range(proxy.rowCount())
         }
         self.assertEqual(suspected_titles, {"FeatSong", "CommaAA", "AmpSong", "SlashSong", "TimesSong", "Partial"})
-        self.assertNotIn("JointAmp", suspected_titles)  # '&' in Album Artist accepted as clean
+        self.assertNotIn("JointAmp", suspected_titles)    # '&' in Album Artist accepted as clean
+        self.assertNotIn("JointThree", suspected_titles)  # 'A, B & C' in Album Artist accepted as clean
         self.assertNotIn("Thunder", suspected_titles)  # AC/DC spared
         self.assertNotIn("Duet", suspected_titles)     # clean ';' split not flagged
 
@@ -5028,6 +5030,45 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
                 [(back_trk.abs_path, t3)],
             )
             self.assertFalse(model.is_session_edited(t3.abs_path))
+
+    def test_organizer_join_function_formats_multi_artists(self):
+        from riffle.organizer import evaluate_pattern
+
+        pat = "%albumartist%/%album%/$num(%track%,2) - %title% - $join(%artist%)"
+
+        t1 = _make_track(abs_path="/tmp/a.flac", album_artist="A. R. Rahman", album="Roja", track_num=1, title="Solo", artist="Hariharan")
+        t2 = _make_track(abs_path="/tmp/b.flac", album_artist="Nadeem–Shravan", album="Phool Aur Kaante", track_num=8, title="Tumse Milne Ko Dil", artist="Alka Yagnik; Kumar Sanu")
+        t3 = _make_track(abs_path="/tmp/c.flac", album_artist="A. R. Rahman", album="Rockstar", track_num=3, title="Kun Faya Kun", artist="A. R. Rahman; Javed Ali; Mohit Chauhan")
+        t4 = _make_track(abs_path="/tmp/d.flac", album_artist="Various Artists", album="Mix", track_num=4, title="Collab", artist="A; B; C; D")
+
+        self.assertEqual(
+            evaluate_pattern(pat, t1, base_dir="/Music").dst,
+            Path("/Music/A. R. Rahman/Roja/01 - Solo - Hariharan.flac"),
+        )
+        self.assertEqual(
+            evaluate_pattern(pat, t2, base_dir="/Music").dst,
+            Path("/Music/Nadeem–Shravan/Phool Aur Kaante/08 - Tumse Milne Ko Dil - Alka Yagnik & Kumar Sanu.flac"),
+        )
+        self.assertEqual(
+            evaluate_pattern(pat, t3, base_dir="/Music").dst,
+            Path("/Music/A. R. Rahman/Rockstar/03 - Kun Faya Kun - A. R. Rahman, Javed Ali & Mohit Chauhan.flac"),
+        )
+        self.assertEqual(
+            evaluate_pattern(pat, t4, base_dir="/Music").dst,
+            Path("/Music/Various Artists/Mix/04 - Collab - A, B, C & D.flac"),
+        )
+
+        # Single-quoted comma literals (Puddletag/Mp3tag syntax) for pure "A, B, C" output
+        pat_comma = "%albumartist%/%album%/$num(%track%,2) - %title% - $replace(%artist%,; ,', ')"
+        self.assertEqual(
+            evaluate_pattern(pat_comma, t3, base_dir="/Music").dst,
+            Path("/Music/A. R. Rahman/Rockstar/03 - Kun Faya Kun - A. R. Rahman, Javed Ali, Mohit Chauhan.flac"),
+        )
+        pat_join_comma = "%albumartist%/%album%/$num(%track%,2) - %title% - $join(%artist%,', ',', ')"
+        self.assertEqual(
+            evaluate_pattern(pat_join_comma, t3, base_dir="/Music").dst,
+            Path("/Music/A. R. Rahman/Rockstar/03 - Kun Faya Kun - A. R. Rahman, Javed Ali, Mohit Chauhan.flac"),
+        )
 
 
 if __name__ == "__main__":

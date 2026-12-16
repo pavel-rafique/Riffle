@@ -702,30 +702,41 @@ class GoogleSearchDialog(QDialog):
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
-        # Preset selector row
-        preset_row = QHBoxLayout()
-        preset_row.addWidget(QLabel("Saved Presets:"))
+        # Aligned Preset & Template rows
+        form_grid = QGridLayout()
+        form_grid.setHorizontalSpacing(8)
+        form_grid.setVerticalSpacing(6)
+        form_grid.setColumnStretch(1, 1)
+
+        preset_lbl = QLabel("Saved Presets:")
+        preset_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.preset_combo = QComboBox()
         self.preset_combo.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
+        preset_btns = QHBoxLayout()
+        preset_btns.setContentsMargins(0, 0, 0, 0)
+        preset_btns.setSpacing(4)
         self.save_preset_btn = QPushButton("Save Preset")
         self.save_preset_btn.clicked.connect(self._save_preset)
         self.remove_preset_btn = QPushButton("Remove")
         self.remove_preset_btn.clicked.connect(self._remove_preset)
-        preset_row.addWidget(self.preset_combo, 1)
-        preset_row.addWidget(self.save_preset_btn)
-        preset_row.addWidget(self.remove_preset_btn)
-        layout.addLayout(preset_row)
+        preset_btns.addWidget(self.save_preset_btn)
+        preset_btns.addWidget(self.remove_preset_btn)
 
-        # Template edit row
-        tpl_row = QHBoxLayout()
-        tpl_row.addWidget(QLabel("Search Template:"))
+        form_grid.addWidget(preset_lbl, 0, 0)
+        form_grid.addWidget(self.preset_combo, 0, 1)
+        form_grid.addLayout(preset_btns, 0, 2)
+
+        tpl_lbl = QLabel("Search Template:")
+        tpl_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.template_edit = QLineEdit()
         self.template_edit.setClearButtonEnabled(True)
         self.template_edit.setPlaceholderText(DEFAULT_GOOGLE_SEARCH_TEMPLATE)
-        tpl_row.addWidget(self.template_edit, 1)
-        layout.addLayout(tpl_row)
+
+        form_grid.addWidget(tpl_lbl, 1, 0)
+        form_grid.addWidget(self.template_edit, 1, 1, 1, 2)
+        layout.addLayout(form_grid)
 
         # Clickable tag chips (2 rows or wrapping horizontal strip)
         chips_grid = QGridLayout()

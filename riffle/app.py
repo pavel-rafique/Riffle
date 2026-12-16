@@ -655,7 +655,7 @@ class MainWindow(QMainWindow):
         )
         self.refresh_filters_btn.setFixedWidth(30)
         self.refresh_filters_btn.setEnabled(False)
-        self.refresh_filters_btn.setToolTip("Refresh Filters — no edited rows pinned")
+        self.refresh_filters_btn.setToolTip("Refresh Filters (Ctrl+R) — no edited rows pinned")
         self.refresh_filters_btn.clicked.connect(self.refresh_filters)
         right_row.addWidget(self.refresh_filters_btn)
 
@@ -1025,12 +1025,12 @@ class MainWindow(QMainWindow):
         )
         self.tag_to_file_btn.setToolTip(
             "Quick Tag → File using your saved folder & pattern (Ctrl+Shift+T)\n"
-            "Click the arrow for Preview & Pattern editor (Ctrl+R)"
+            "Click the arrow for Preview & Pattern editor (Ctrl+P)"
         )
         self.tag_to_file_btn.clicked.connect(self.run_quick_tag_to_file)
 
         ttf_menu = QMenu(self.tag_to_file_btn)
-        self.ttf_preview_act = QAction("Preview && Edit Pattern...\tCtrl+R", ttf_menu)
+        self.ttf_preview_act = QAction("Preview && Edit Pattern...\tCtrl+P", ttf_menu)
         self.ttf_preview_act.setIcon(
             ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
         )
@@ -1202,8 +1202,13 @@ class MainWindow(QMainWindow):
         deselect_shortcut = QShortcut(QKeySequence("Ctrl+Shift+A"), self)
         deselect_shortcut.activated.connect(self.deselect_all_tracks)
 
-        ttf_preview_shortcut = QShortcut(QKeySequence("Ctrl+R"), self)
+        ttf_preview_shortcut = QShortcut(QKeySequence("Ctrl+P"), self)
         ttf_preview_shortcut.activated.connect(lambda: self.open_tag_to_file_dialog())
+
+        refresh_filters_shortcut = QShortcut(QKeySequence("Ctrl+R"), self)
+        refresh_filters_shortcut.activated.connect(
+            lambda: self.refresh_filters() if self.refresh_filters_btn.isEnabled() else None
+        )
 
         ttf_quick_shortcut = QShortcut(QKeySequence("Ctrl+Shift+T"), self)
         ttf_quick_shortcut.activated.connect(self.run_quick_tag_to_file)
@@ -1804,6 +1809,7 @@ class MainWindow(QMainWindow):
         self.model.set_tracks(tracks)
         self._refresh_filter_combos_from_model(preserve_active=False)
         self.apply_filters()
+        self.table.scrollToTop()
         self._refresh_artwork_panel()
         if self._open_spotify_after_scan:
             self._open_spotify_after_scan = False
@@ -2043,7 +2049,10 @@ class MainWindow(QMainWindow):
             dur_max=dur_max,
             audit=self.audit_combo.currentText(),
         )
+        criteria_changed = criteria != self.proxy.criteria
         self.proxy.set_criteria(criteria)
+        if criteria_changed:
+            self.table.scrollToTop()
         self._update_refresh_filters_button()
         self._update_more_filters_button_label()
         self.update_stats()
@@ -2061,10 +2070,10 @@ class MainWindow(QMainWindow):
         if n > 0:
             noun = "song" if n == 1 else "songs"
             btn.setToolTip(
-                f"Refresh Filters — re-apply current filters ({n} edited {noun} kept visible)"
+                f"Refresh Filters (Ctrl+R) — re-apply current filters ({n} edited {noun} kept visible)"
             )
         else:
-            btn.setToolTip("Refresh Filters — no edited rows pinned")
+            btn.setToolTip("Refresh Filters (Ctrl+R) — no edited rows pinned")
 
     def _pin_edited_tracks_if_filtered(self, updated_pairs: list[tuple[str, Track]]):
         if not updated_pairs:
@@ -2539,7 +2548,7 @@ class MainWindow(QMainWindow):
         ttf_quick_ctx.triggered.connect(self.run_quick_tag_to_file)
         org_menu.addAction(ttf_quick_ctx)
 
-        ttf_prev_ctx = QAction("Tag → File (Preview & Pattern)...\tCtrl+R", self)
+        ttf_prev_ctx = QAction("Tag → File (Preview & Pattern)...\tCtrl+P", self)
         ttf_prev_ctx.setIcon(
             ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
         )

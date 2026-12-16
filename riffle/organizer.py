@@ -35,6 +35,7 @@ TAG_CHIPS: list[tuple[str, str]] = [
     ("%year%", "Year"),
     ("%genre%", "Genre"),
     ("$if2(%albumartist%,%artist%)", "Fallback"),
+    ("$join(%artist%)", "Artists (&)"),
     ("[$num(%track%,2) - ]", "Optional"),
 ]
 
@@ -160,6 +161,17 @@ class _PatternEvaluator:
             ch = p[pos]
             if ch in stop_chars:
                 break
+
+            if ch == "'":
+                end = p.find("'", pos + 1)
+                if end != -1:
+                    if end == pos + 1:
+                        # Escaped literal ''
+                        out.append("'")
+                    else:
+                        out.append(p[pos + 1 : end])
+                    pos = end + 1
+                    continue
 
             if ch == "%":
                 end = p.find("%", pos + 1)
@@ -315,6 +327,21 @@ class _PatternEvaluator:
             if not old_sub:
                 return args[0][0], args[0][1]
             return args[0][0].replace(old_sub, new_sub), args[0][1]
+
+        if name == "join":
+            if not args:
+                return "", []
+            raw_val, missing = args[0]
+            sep = args[1][0] if len(args) >= 2 else ", "
+            last_sep = args[2][0] if len(args) >= 3 else " & "
+            parts = [p.strip() for p in raw_val.split(";") if p.strip()]
+            if not parts:
+                return "", missing
+            if len(parts) == 1:
+                return parts[0], missing
+            if len(parts) == 2:
+                return f"{parts[0]}{last_sep}{parts[1]}", missing
+            return f"{sep.join(parts[:-1])}{last_sep}{parts[-1]}", missing
 
         # Unknown function: return first arg if any
         return (args[0][0], args[0][1]) if args else ("", [])

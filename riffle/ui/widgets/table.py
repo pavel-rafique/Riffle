@@ -18,10 +18,13 @@ from PyQt6.QtCore import (
     pyqtSignal,
 )
 from PyQt6.QtGui import (
+    QColor,
     QDrag,
     QDragEnterEvent,
     QDropEvent,
     QMouseEvent,
+    QPainter,
+    QPalette,
 )
 from PyQt6.QtWidgets import (
     QAbstractItemDelegate,
@@ -29,6 +32,8 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCompleter,
     QLineEdit,
+    QStyle,
+    QStyleOptionViewItem,
     QStyledItemDelegate,
     QTableView,
     QWidget,
@@ -161,6 +166,39 @@ class TagItemDelegate(QStyledItemDelegate):
     ):
         super().__init__(parent)
         self._suggestions_fn = suggestions_fn
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex):
+        view = option.widget if isinstance(option.widget, QAbstractItemView) else self.parent()
+        is_current = isinstance(view, QAbstractItemView) and view.currentIndex() == index
+        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        has_focus = bool(option.state & QStyle.StateFlag.State_HasFocus)
+
+        opt = QStyleOptionViewItem(option)
+        opt.state &= ~QStyle.StateFlag.State_HasFocus
+        if is_current and is_selected:
+            pal = QPalette(opt.palette)
+            hl = pal.color(QPalette.ColorRole.Highlight)
+            pal.setColor(
+                QPalette.ColorRole.Highlight,
+                hl.darker(118 if has_focus else 108),
+            )
+            opt.palette = pal
+
+        super().paint(painter, opt, index)
+
+        if not is_current or is_selected:
+            return
+
+        rect = option.rect.adjusted(1, 1, -1, -1)
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+
+        painter.save()
+        hl = QColor(option.palette.color(QPalette.ColorRole.Highlight))
+        wash = QColor(hl)
+        wash.setAlpha(36 if has_focus else 20)
+        painter.fillRect(option.rect, wash)
+        painter.restore()
 
     def createEditor(self, parent: QWidget, option, index: QModelIndex) -> QWidget:
         suggestions = self._suggestions_fn(index.column())
