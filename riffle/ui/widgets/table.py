@@ -176,10 +176,10 @@ class TagItemDelegate(QStyledItemDelegate):
 
         opt = QStyleOptionViewItem(option)
         opt.state &= ~QStyle.StateFlag.State_HasFocus
-        active_orange = QColor(147, 93, 201) if has_focus else QColor(174, 103, 245)
+        active_purple = QColor(147, 93, 201) if has_focus else QColor(174, 103, 245)
         if is_current and is_selected:
             pal = QPalette(opt.palette)
-            pal.setColor(QPalette.ColorRole.Highlight, active_orange)
+            pal.setColor(QPalette.ColorRole.Highlight, active_purple)
             pal.setColor(QPalette.ColorRole.HighlightedText, QColor(255, 255, 255))
             opt.palette = pal
 
@@ -193,7 +193,7 @@ class TagItemDelegate(QStyledItemDelegate):
             return
 
         painter.save()
-        wash = QColor(active_orange)
+        wash = QColor(active_purple)
         wash.setAlpha(48 if has_focus else 26)
         painter.fillRect(option.rect, wash)
         painter.restore()
