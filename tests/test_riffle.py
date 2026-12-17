@@ -5070,6 +5070,57 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             Path("/Music/A. R. Rahman/Rockstar/03 - Kun Faya Kun - A. R. Rahman, Javed Ali, Mohit Chauhan.flac"),
         )
 
+    def test_table_mouse_release_after_proxy_invalidation_does_not_crash(self):
+        """Regression: TrackTableView._press_index must be QPersistentModelIndex so proxy rebuilds never SIGSEGV on mouseReleaseEvent."""
+        from PyQt6.QtCore import QEvent, QItemSelectionModel, QPersistentModelIndex, QPointF
+        from PyQt6.QtGui import QMouseEvent
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "press_idx.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            t1 = _make_track(abs_path="/tmp/t1.flac", title="Alpha", artist="Artist A")
+            t2 = _make_track(abs_path="/tmp/t2.flac", title="Beta", artist="Artist B")
+            win.model.set_tracks([t1, t2])
+            win.show()
+            app.processEvents()
+
+            # Select row 0 and simulate left-button press on already-selected row 0
+            idx0 = win.proxy.index(0, 1)
+            win.table.selectionModel().select(
+                idx0,
+                QItemSelectionModel.SelectionFlag.ClearAndSelect
+                | QItemSelectionModel.SelectionFlag.Rows,
+            )
+            rect0 = win.table.visualRect(idx0)
+            pt = QPointF(rect0.center())
+            press = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            win.table.mousePressEvent(press)
+            self.assertIsInstance(win.table._press_index, QPersistentModelIndex)
+            self.assertTrue(win.table._pending_collapse_on_release)
+
+            # Invalidate/rebuild the proxy model before mouseReleaseEvent (previously caused SIGSEGV)
+            win.model.set_tracks([t2])
+            app.processEvents()
+
+            release = QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            win.table.mouseReleaseEvent(release)
+            self.assertFalse(win.table._pending_collapse_on_release)
+            self.assertFalse(win.table._press_index.isValid())
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

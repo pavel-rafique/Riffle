@@ -11,6 +11,7 @@ from PyQt6.QtCore import (
     QMimeData,
     QModelIndex,
     QObject,
+    QPersistentModelIndex,
     QPoint,
     QStringListModel,
     QTimer,
@@ -175,13 +176,11 @@ class TagItemDelegate(QStyledItemDelegate):
 
         opt = QStyleOptionViewItem(option)
         opt.state &= ~QStyle.StateFlag.State_HasFocus
+        active_orange = QColor(147, 93, 201) if has_focus else QColor(174, 103, 245)
         if is_current and is_selected:
             pal = QPalette(opt.palette)
-            hl = pal.color(QPalette.ColorRole.Highlight)
-            pal.setColor(
-                QPalette.ColorRole.Highlight,
-                hl.darker(118 if has_focus else 108),
-            )
+            pal.setColor(QPalette.ColorRole.Highlight, active_orange)
+            pal.setColor(QPalette.ColorRole.HighlightedText, QColor(255, 255, 255))
             opt.palette = pal
 
         super().paint(painter, opt, index)
@@ -194,9 +193,8 @@ class TagItemDelegate(QStyledItemDelegate):
             return
 
         painter.save()
-        hl = QColor(option.palette.color(QPalette.ColorRole.Highlight))
-        wash = QColor(hl)
-        wash.setAlpha(36 if has_focus else 20)
+        wash = QColor(active_orange)
+        wash.setAlpha(48 if has_focus else 26)
         painter.fillRect(option.rect, wash)
         painter.restore()
 
@@ -260,7 +258,7 @@ class TrackTableView(QTableView):
         self.setDefaultDropAction(Qt.DropAction.CopyAction)
         self._selected_paths_provider: Optional[Callable[[], list[str]]] = None
         self._press_pos: Optional[QPoint] = None
-        self._press_index: QModelIndex = QModelIndex()
+        self._press_index: QPersistentModelIndex = QPersistentModelIndex()
         self._drag_mode: str = ""  # "", "select", or "crate"
         self._pending_collapse_on_release: bool = False
         self._last_drag_pos: Optional[QPoint] = None
@@ -275,7 +273,12 @@ class TrackTableView(QTableView):
     def _select_range_to_pos(self, pos: QPoint):
         model = self.model()
         sel_model = self.selectionModel()
-        if model is None or sel_model is None or not self._press_index.isValid():
+        if (
+            model is None
+            or sel_model is None
+            or not self._press_index.isValid()
+            or self._press_index.model() is not model
+        ):
             return
         vp = self.viewport()
         clamped_x = max(0, min(pos.x(), max(0, vp.width() - 1)))
@@ -318,7 +321,7 @@ class TrackTableView(QTableView):
         self._autoscroll_timer.stop()
         self._drag_mode = ""
         self._press_pos = None
-        self._press_index = QModelIndex()
+        self._press_index = QPersistentModelIndex()
         self._pending_collapse_on_release = False
         self._last_drag_pos = None
 
@@ -343,7 +346,7 @@ class TrackTableView(QTableView):
 
         self.setFocus()
         self._press_pos = pos
-        self._press_index = idx
+        self._press_index = QPersistentModelIndex(idx)
 
         if sel_model.isRowSelected(idx.row(), idx.parent()):
             # Already-selected row -> preserve multi-selection so dragging sends all selected rows to The Crate
@@ -393,18 +396,21 @@ class TrackTableView(QTableView):
     def mouseReleaseEvent(self, event: QMouseEvent):
         self._autoscroll_timer.stop()
         if event.button() == Qt.MouseButton.LeftButton:
+            press_idx = QModelIndex(self._press_index)
             if (
                 self._pending_collapse_on_release
-                and self._press_index.isValid()
+                and press_idx.isValid()
+                and press_idx.model() is self.model()
                 and self.selectionModel() is not None
             ):
                 self.selectionModel().setCurrentIndex(
-                    self._press_index,
+                    press_idx,
                     QItemSelectionModel.SelectionFlag.ClearAndSelect
                     | QItemSelectionModel.SelectionFlag.Rows,
                 )
             self._drag_mode = ""
             self._press_pos = None
+            self._press_index = QPersistentModelIndex()
             self._pending_collapse_on_release = False
             self._last_drag_pos = None
         super().mouseReleaseEvent(event)
@@ -413,6 +419,7 @@ class TrackTableView(QTableView):
         self._autoscroll_timer.stop()
         self._drag_mode = ""
         self._press_pos = None
+        self._press_index = QPersistentModelIndex()
         self._pending_collapse_on_release = False
         self._last_drag_pos = None
         if event.button() == Qt.MouseButton.LeftButton:
