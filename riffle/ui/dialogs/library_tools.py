@@ -1569,8 +1569,8 @@ class FolderCleanerDialog(QDialog):
 
         self.junk_cb = QCheckBox("OS / Temp Junk Files")
         self.junk_cb.setToolTip(
-            ".DS_Store, Thumbs.db, desktop.ini, ._* (macOS), .directory, *.tmp, *.part, *.crdownload\n"
-            "(Never touches album art like cover.jpg or lyrics like .lrc)"
+            ".DS_Store, Thumbs.db, ehthumbs.db, ._* (macOS), *.tmp, *.part, *.crdownload\n"
+            "(Never touches folder settings like .directory / desktop.ini / .desktop, album art, or .lrc)"
         )
         self.junk_cb.setChecked(self.settings.value("cleaner_inc_junk", True, type=bool))
         self.junk_cb.toggled.connect(lambda _c: self._save_options())

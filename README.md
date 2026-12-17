@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, Tag → File organizer, drag-and-drop Crate workbench, and cross-device playlist tool</b><br>
-  Built with Python, PyQt6, and Mutagen · <b>v1.6.6</b>
+  Built with Python, PyQt6, and Mutagen · <b>v1.6.7</b>
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.6.6 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.6.7 Main Window" width="960" />
 </p>
 
 ---
@@ -57,7 +57,7 @@
   - Automatic quality ranking (**`★ Best`** badge), **Auto-Select Lower Quality**, slim inline draggable seekbar with icon-only Play/Pause & Stop (`Space`, `Ctrl+Left/Right` ±2s, `Ctrl+Shift+Left/Right` ±5s, auto-pauses on close), Right-Click actions (**Keep Only This Copy**, **Open Containing Folder**), red **`[Moved to Trash]`** marking, optional empty-folder cleanup to System Trash, and live **`Ctrl+Z` / `Ctrl+Y` Undo/Redo** right inside the window.
 
 - **Safety-First Junk & Empty Folder Cleaner (`Ctrl+Shift+K`)**
-  - Scan your library for **Empty Folders** (default checked), **OS / Temp Junk Files** (`Thumbs.db`, `.DS_Store`, `desktop.ini`, `.tmp`, `.bak`, etc. — never touching `cover.jpg` or `.lrc`), and **Orphan / Audio-less Folders** (default unchecked for safety).
+  - Scan your library for **Empty Folders** (default checked), **OS / Temp Junk Files** (`.DS_Store`, `Thumbs.db`, `ehthumbs.db`, `._*`, `.tmp`, `.part`, `.crdownload` — never touching `.directory`, `desktop.ini`, `.desktop`, `cover.jpg`, or `.lrc`), and **Orphan / Audio-less Folders** (default unchecked for safety).
   - Every cleaned file and folder is moved to **OS System Trash** (never permanently deleted) with protected-root & symlink guards and full **`Ctrl+Z` / `Ctrl+Y` Undo/Redo**.
 
 - **The Crate (Standalone Playlist Editor & Staging Panel)**

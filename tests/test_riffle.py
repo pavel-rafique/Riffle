@@ -4024,13 +4024,19 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
 
     def test_folder_cleaner_categories_safety_and_undo_redo(self):
         from riffle.app import FolderCleanerDialog
-        from riffle.cleaner import CleanExecuteWorker, scan_for_junk_and_empty
+        from riffle.cleaner import CleanExecuteWorker, is_os_junk_file, scan_for_junk_and_empty
+
+        # OS folder-customization/localization & launcher files must NEVER be treated as junk
+        for keep_name in (".directory", "desktop.ini", "Desktop.ini", ".localized", "Riffle.desktop", "cover.jpg"):
+            self.assertFalse(is_os_junk_file(keep_name), f"{keep_name} must not be flagged as OS junk")
+        for junk_name in (".DS_Store", "Thumbs.db", "ehthumbs.db", "._01 Track.flac", "dl.tmp", "dl.part", "dl.crdownload"):
+            self.assertTrue(is_os_junk_file(junk_name), f"{junk_name} should be flagged as OS junk")
 
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
-            # 1. Valid album folder: audio + cover.jpg + .DS_Store
+            # 1. Valid album folder: audio + cover.jpg + .DS_Store + folder-customization files
             valid_album = root / "Pink Floyd" / "DSOTM"
             valid_album.mkdir(parents=True)
             audio_f = valid_album / "01 Time.wav"
@@ -4039,6 +4045,14 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             cover_f.write_bytes(b"fakejpg")
             ds_f = valid_album / ".DS_Store"
             ds_f.write_bytes(b"junk")
+            kde_dir_f = valid_album / ".directory"
+            kde_dir_f.write_text("[Desktop Entry]\nIcon=folder-music\n")
+            win_ini_f = valid_album / "desktop.ini"
+            win_ini_f.write_text("[.ShellClassInfo]\nIconResource=icon.ico,0\n")
+            mac_loc_f = valid_album / ".localized"
+            mac_loc_f.write_bytes(b"")
+            launcher_f = valid_album / "Shortcut.desktop"
+            launcher_f.write_text("[Desktop Entry]\nType=Application\n")
 
             # 2. Strictly empty nested folder
             empty_nested = root / "EmptyArtist" / "EmptyAlbum"
@@ -4069,11 +4083,15 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             # Orphan folders MUST be unchecked by default for safety
             self.assertFalse(by_cat["orphan_dir"][0].default_checked)
 
-            # Audio & valid album folder are NEVER flagged
+            # Audio, valid album folder & OS folder-customization files are NEVER flagged
             flagged_paths = {c.path for c in cands}
             self.assertNotIn(audio_f, flagged_paths)
             self.assertNotIn(cover_f, flagged_paths)
             self.assertNotIn(valid_album, flagged_paths)
+            self.assertNotIn(kde_dir_f, flagged_paths)
+            self.assertNotIn(win_ini_f, flagged_paths)
+            self.assertNotIn(mac_loc_f, flagged_paths)
+            self.assertNotIn(launcher_f, flagged_paths)
 
             # 4. Headless FolderCleanerDialog + clean safe items + Ctrl+Z Undo & Ctrl+Y Redo
             win = MainWindow()

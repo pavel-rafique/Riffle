@@ -13,9 +13,6 @@ OS_JUNK_EXACT = {
     ".ds_store",
     "thumbs.db",
     "ehthumbs.db",
-    "desktop.ini",
-    ".directory",
-    ".localized",
 }
 OS_JUNK_SUFFIXES = (".tmp", ".part", ".crdownload")
 
