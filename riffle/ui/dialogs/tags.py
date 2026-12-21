@@ -534,18 +534,10 @@ class TagToFileDialog(QDialog):
         self.summary_label.setText("  •  ".join(parts))
         self.apply_btn.setEnabled(n_action > 0 and self.worker is None)
 
-    def _start_organize(self):
+    def _start_organize(self, _checked: bool = False, *, confirm: bool = True):
         if self.current_plan is None or self.current_plan.actionable_count == 0:
             return
         self._persist_settings()
-
-        active_tracks = [
-            it.track
-            for it in self.current_plan.items
-            if it.enabled and it.status in {"move", "rename", "copy"}
-        ]
-        if self.before_start_cb is not None and active_tracks:
-            self.before_start_cb(active_tracks)
 
         mode = str(self.mode_combo.currentData())
         has_space, req_b, free_b = check_organize_disk_space(self.current_plan, mode)
@@ -559,7 +551,55 @@ class TagToFileDialog(QDialog):
             return
 
         prune_empty = self.prune_chk.isChecked() and mode == "move"
+        move_comp = self.companions_chk.isChecked() and mode == "move"
         base_dir = self.dest_edit.text().strip()
+        pattern = self.pattern_combo.currentText().strip()
+
+        if confirm:
+            n_move = sum(1 for it in self.current_plan.items if it.enabled and it.status == "move")
+            n_rename = sum(1 for it in self.current_plan.items if it.enabled and it.status == "rename")
+            n_copy = sum(1 for it in self.current_plan.items if it.enabled and it.status == "copy")
+            action_parts: list[str] = []
+            if n_move:
+                action_parts.append(f"Move <b>{n_move}</b>")
+            if n_rename:
+                action_parts.append(f"Rename <b>{n_rename}</b>")
+            if n_copy:
+                action_parts.append(f"Copy <b>{n_copy}</b>")
+            action_summary = " &amp; ".join(action_parts) + " track(s)"
+            dest_display = base_dir if not is_absolute_pattern(pattern) else pattern
+
+            extras: list[str] = []
+            if move_comp:
+                extras.append("Move companion files")
+            if prune_empty:
+                extras.append("Remove emptied source folders")
+            extras_html = "<br>Options: " + " · ".join(extras) if extras else ""
+
+            confirm_box = QMessageBox(self)
+            confirm_box.setIcon(QMessageBox.Icon.Information)
+            confirm_box.setWindowTitle("Confirm Tag → File")
+            confirm_box.setTextFormat(Qt.TextFormat.RichText)
+            confirm_box.setText(
+                f"{action_summary} into:<br>"
+                f"<b style='color:#935dc9; font-size:13px;'>{html.escape(dest_display)}</b>"
+                f"<br><br>Pattern: <code>{html.escape(pattern)}</code>"
+                f"{extras_html}"
+            )
+            proceed_btn = confirm_box.addButton("Proceed", QMessageBox.ButtonRole.AcceptRole)
+            cancel_btn = confirm_box.addButton(QMessageBox.StandardButton.Cancel)
+            confirm_box.setDefaultButton(proceed_btn)
+            confirm_box.exec()
+            if confirm_box.clickedButton() != proceed_btn:
+                return
+
+        active_tracks = [
+            it.track
+            for it in self.current_plan.items
+            if it.enabled and it.status in {"move", "rename", "copy"}
+        ]
+        if self.before_start_cb is not None and active_tracks:
+            self.before_start_cb(active_tracks)
         protected: list[Path] = []
         if self.library_root:
             protected.append(Path(self.library_root))

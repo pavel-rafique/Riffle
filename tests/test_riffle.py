@@ -1198,6 +1198,16 @@ class TestPlaylistPathEditor(unittest.TestCase):
         self.assertEqual(detect_common_path_prefix(["a.flac", "b.flac"]), "")
         # Relative paths in a shared subfolder should not auto-fill Old Prefix
         self.assertEqual(detect_common_path_prefix(["Rock/a.flac", "Rock/b.flac"]), "")
+        # Android/DAP FAT32/exFAT volume-ID prefixes (XXXX-XXXX/...) ARE detected
+        self.assertEqual(
+            detect_common_path_prefix(
+                [
+                    "EAFB-167A/Music/Library/Rock/a.flac",
+                    "EAFB-167A/Music/Library/Jazz/b.flac",
+                ]
+            ),
+            "EAFB-167A/Music/Library",
+        )
 
         # Root "/" as old_prefix (strip leading slash) and as new_prefix
         self.assertEqual(
@@ -1311,6 +1321,69 @@ class TestPlaylistPathEditor(unittest.TestCase):
             self.assertIn("/storage/SD/Music/Rock/a.flac", text_out)
             self.assertIn("/storage/SD/Music/Jazz/b.flac", text_out)
 
+            # Separate Browse / New Prefix / Save As directories (and Save As keeps source_path intact)
+            dir_browse = root / "browse_dir"
+            dir_new_pref = root / "new_pref_dir"
+            dir_save_as = root / "save_as_dir"
+            for d in (dir_browse, dir_new_pref, dir_save_as):
+                d.mkdir()
+            pl2 = dir_browse / "other.m3u8"
+            pl2.write_text("#EXTM3U\n/custom/remembered/old/Rock/song.flac\n", encoding="utf-8")
+
+            dlg2 = PlaylistPathEditorDialog(settings)
+            dlg2.load_playlist(pl2)
+            self.assertEqual(dlg2._current_old_prefix(), "/custom/remembered/old/Rock")
+
+            from unittest.mock import patch
+            with patch(
+                "riffle.ui.dialogs.playlists.QFileDialog.getOpenFileName",
+                return_value=(str(pl2), ""),
+            ) as m_open:
+                dlg2._pick_playlist_file()
+                self.assertEqual(settings.value("pl_edit_browse_dir", "", type=str), str(dir_browse))
+                dlg2._pick_playlist_file()
+                self.assertEqual(m_open.call_args[0][2], str(dir_browse))
+
+            with patch(
+                "riffle.ui.dialogs.playlists.QFileDialog.getExistingDirectory",
+                return_value=str(dir_new_pref),
+            ) as m_dir:
+                dlg2._pick_new_prefix_folder()
+                self.assertEqual(
+                    settings.value("pl_edit_new_prefix_browse_dir", "", type=str),
+                    str(dir_new_pref),
+                )
+                dlg2._pick_new_prefix_folder()
+                self.assertEqual(m_dir.call_args[0][2], str(dir_new_pref))
+
+            out_saved = dir_save_as / "out.m3u8"
+            with (
+                patch(
+                    "riffle.ui.dialogs.playlists.QFileDialog.getSaveFileName",
+                    return_value=(str(out_saved), ""),
+                ) as m_save,
+                patch("riffle.ui.dialogs.playlists.QMessageBox.information"),
+            ):
+                dlg2._save_as()
+                self.assertEqual(settings.value("pl_edit_save_as_dir", "", type=str), str(dir_save_as))
+                # Save As must NOT switch source_path or clobber Browse dir
+                self.assertEqual(dlg2.source_path, pl2)
+                dlg2._save_as()
+                self.assertEqual(Path(m_save.call_args[0][2]).parent, dir_save_as)
+            self.assertEqual(settings.value("pl_edit_browse_dir", "", type=str), str(dir_browse))
+
+            # Saved prefix takes precedence over deeper single-song subfolder on Android/DAP volume-ID playlist
+            pl_dap = dir_browse / "50s.m3u8"
+            pl_dap.write_text(
+                "#EXTM3U\n"
+                "EAFB-167A/Music/Library/Nat King Cole/Sings For Two In Love/05 - Autumn Leaves.flac\n",
+                encoding="utf-8",
+            )
+            dlg2._remember_prefix("EAFB-167A/Music/Library")
+            dlg2.load_playlist(pl_dap)
+            self.assertEqual(dlg2._current_old_prefix(), "EAFB-167A/Music/Library")
+            dlg2.close()
+
             # Verify Old & New prefix Save / Remove / Empty-option / Remembered persistence
             dlg.old_prefix_combo.setCurrentText("/home/pavel/Music")
             dlg._save_old_prefix()
@@ -1396,7 +1469,22 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             )
             win.on_scan_finished([t1])
             win.crate_panel.add_tracks([t1])
-            # Duplicates are allowed in The Crate
+            # Default: Allow Duplicates in Crate menu action is unchecked -> skips duplicate
+            self.assertFalse(win.crate_panel.allow_duplicates())
+            added_skip, skipped_skip = win.crate_panel.add_tracks([t1])
+            self.assertEqual((added_skip, skipped_skip), (0, 1))
+            self.assertEqual(win.crate_panel.count(), 1)
+            # Loading a playlist into an empty Crate preserves intentional duplicates 1-to-1
+            win.crate_panel.clear_all()
+            added_pl, skipped_pl = win._load_tracks_into_crate_with_prompt(
+                [t1, t1], "dup.m3u8", preserve_duplicates_if_empty=True
+            )
+            self.assertEqual((added_pl, skipped_pl), (2, 0))
+            self.assertEqual(win.crate_panel.count(), 2)
+            # When Allow Duplicates is checked -> allows duplicate add
+            win.crate_panel.clear_all()
+            win.crate_panel.add_tracks([t1])
+            win.crate_panel.allow_duplicates_act.setChecked(True)
             added_dup, skipped_dup = win.crate_panel.add_tracks([t1])
             self.assertEqual((added_dup, skipped_dup), (1, 0))
             self.assertEqual(win.model.rowCount(), 1)
@@ -2028,6 +2116,11 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertTrue(bool(win.proxy.flags(first_idx) & Qt.ItemFlag.ItemIsDragEnabled))
             win._on_tracks_dropped_to_crate([str(f1.resolve()), str(f2.resolve())], -1)
             self.assertEqual(win.crate_panel.count(), 2)
+            # Duplicate drop is skipped while Allow duplicates is unchecked
+            win._on_tracks_dropped_to_crate([str(f2.resolve())], 0)
+            self.assertEqual(win.crate_panel.count(), 2)
+            # Enabling Allow duplicates inserts f2 at row 0
+            win.crate_panel.allow_duplicates_act.setChecked(True)
             win._on_tracks_dropped_to_crate([str(f2.resolve())], 0)
             self.assertEqual(win.crate_panel.count(), 3)
             self.assertEqual(
@@ -2632,10 +2725,32 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             win._refresh_undo_buttons()
             win.table.selectRow(0)
 
-            # 1. Quick Tag -> File runs cleanly without opening dialog
-            with patch.object(win, "open_tag_to_file_dialog") as mock_open:
-                win.run_quick_tag_to_file()
+            # 1. Quick Tag -> File shows destination confirmation with bold base path and runs cleanly
+            from PyQt6.QtWidgets import QMessageBox
+            quick_texts: list[str] = []
+
+            def _fake_quick_exec(box_self):
+                quick_texts.append(box_self.text())
+                for b in box_self.buttons():
+                    if b.text() == "Proceed":
+                        box_self._clicked_override = b
+                        break
+                return 0
+
+            with (
+                patch.object(win, "open_tag_to_file_dialog") as mock_open,
+                patch.object(QMessageBox, "exec", new=_fake_quick_exec),
+                patch.object(
+                    QMessageBox,
+                    "clickedButton",
+                    new=lambda b_self: getattr(b_self, "_clicked_override", None),
+                ),
+            ):
+                # Trigger via button click (emits False) to ensure Qt clicked(bool) never bypasses confirm
+                win.tag_to_file_btn.click()
                 mock_open.assert_not_called()
+                self.assertEqual(len(quick_texts), 1)
+                self.assertIn(str(lib_dir), quick_texts[0])
                 self.assertIsNotNone(win.organize_worker)
                 win.organize_worker.wait(5000)
                 app.processEvents()
@@ -2735,7 +2850,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
 
             # 2. Run Quick Tag -> File (moves file to NewArtist/MyAlbum/01 - Song - NewArtist.wav)
             win.table.selectRow(0)
-            win.run_quick_tag_to_file()
+            win.run_quick_tag_to_file(confirm=False)
             win.organize_worker.wait(5000)
             app.processEvents()
             moved_path = (lib / "NewArtist" / "MyAlbum" / "01 - Song - NewArtist.wav").resolve()
@@ -3148,7 +3263,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
 
             # Move t1 via Tag -> File -> stays in Edited This Session under new path!
             win.table.selectRow(0)
-            win.run_quick_tag_to_file()
+            win.run_quick_tag_to_file(confirm=False)
             win.organize_worker.wait(5000)
             app.processEvents()
             self.assertEqual(win.proxy.rowCount(), 1)
@@ -5138,6 +5253,872 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertFalse(win.table._pending_collapse_on_release)
             self.assertFalse(win.table._press_index.isValid())
             win.close()
+
+    def test_repair_playlist_exact_move_map(self):
+        """Tier 2: Session move map relinks completely renamed/re-tagged tracks with 100% accuracy and preserves absolute paths."""
+        from riffle.playlist import (
+            analyze_playlist_repair,
+            save_repaired_playlist,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Music"
+            new_dir = lib / "Pink Floyd" / "The Dark Side of the Moon"
+            new_dir.mkdir(parents=True)
+            new_file = new_dir / "04 - Time - Pink Floyd.flac"
+            new_file.write_bytes(b"fake-flac")
+
+            old_path = str(lib / "Unsorted" / "Track01.flac")
+            pl_path = root / "favs.m3u8"
+            pl_path.write_text(
+                f"#EXTM3U\n#EXTINF:413,Unknown - Track01\n{old_path}\n",
+                encoding="utf-8",
+            )
+
+            lib_track = _make_track(
+                abs_path=str(new_file.resolve()),
+                rel_path="Pink Floyd/The Dark Side of the Moon/04 - Time - Pink Floyd.flac",
+                title="Time",
+                artist="Pink Floyd",
+                album="The Dark Side of the Moon",
+                duration=413,
+                fmt="FLAC",
+            )
+            move_map = {old_path: str(new_file.resolve())}
+
+            analysis = analyze_playlist_repair(
+                pl_path, [lib_track], move_map=move_map, library_root=lib
+            )
+            self.assertEqual(len(analysis.entries), 1)
+            self.assertEqual(analysis.entries[0].status, "moved_exact")
+            self.assertEqual(analysis.entries[0].matched_track, lib_track)
+            self.assertEqual(analysis.path_style, "absolute")
+
+            decisions = {1: ("apply", lib_track)}
+            stats = save_repaired_playlist(pl_path, pl_path, analysis, decisions)
+            self.assertEqual(stats["repaired"], 1)
+            repaired_text = pl_path.read_text(encoding="utf-8")
+            self.assertIn(str(new_file.resolve()), repaired_text)
+            self.assertIn("#EXTINF:413,Pink Floyd - Time", repaired_text)
+
+    def test_repair_playlist_folder_restructure_filename_match(self):
+        """Tier 3: Without move map, moving a file to a new folder with the same filename relinks via exact filename match."""
+        from riffle.playlist import analyze_playlist_repair
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Music"
+            new_dir = lib / "Pink Floyd" / "Wish You Were Here"
+            new_dir.mkdir(parents=True)
+            new_file = new_dir / "01 - Shine On.flac"
+            new_file.write_bytes(b"fake")
+
+            old_path = str(lib / "Downloads" / "Rock" / "01 - Shine On.flac")
+            pl_path = root / "rock.m3u8"
+            pl_path.write_text(
+                f"#EXTM3U\n#EXTINF:810,Pink Floyd - Shine On\n{old_path}\n",
+                encoding="utf-8",
+            )
+
+            lib_track = _make_track(
+                abs_path=str(new_file.resolve()),
+                rel_path="Pink Floyd/Wish You Were Here/01 - Shine On.flac",
+                title="Shine On",
+                artist="Pink Floyd",
+                album="Wish You Were Here",
+                duration=810,
+                fmt="FLAC",
+            )
+
+            analysis = analyze_playlist_repair(pl_path, [lib_track], library_root=lib)
+            self.assertEqual(analysis.entries[0].status, "matched_high")
+            self.assertEqual(analysis.entries[0].matched_track, lib_track)
+            self.assertGreaterEqual(analysis.entries[0].score, 0.95)
+
+    def test_repair_playlist_tag_and_filename_change_fuzzy(self):
+        """Tier 4: Without move map, changing both folder and filename relinks via #EXTINF + path fuzzy matching."""
+        from riffle.playlist import analyze_playlist_repair
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Music"
+            new_dir = lib / "Pink Floyd" / "The Dark Side of the Moon"
+            new_dir.mkdir(parents=True)
+            new_file = new_dir / "04 - Time - Pink Floyd.flac"
+            new_file.write_bytes(b"fake")
+
+            other_dir = lib / "Daft Punk" / "Discovery"
+            other_dir.mkdir(parents=True)
+            other_file = other_dir / "01 - One More Time.flac"
+            other_file.write_bytes(b"fake")
+
+            old_path = str(lib / "Old Rock" / "Dark Side" / "04 Time.flac")
+            pl_path = root / "classic.m3u8"
+            pl_path.write_text(
+                f"#EXTM3U\n#EXTINF:414,Pink Floyd - Time\n{old_path}\n",
+                encoding="utf-8",
+            )
+
+            t_target = _make_track(
+                abs_path=str(new_file.resolve()),
+                rel_path="Pink Floyd/The Dark Side of the Moon/04 - Time - Pink Floyd.flac",
+                title="Time",
+                artist="Pink Floyd",
+                album="The Dark Side of the Moon",
+                duration=413,
+                fmt="FLAC",
+            )
+            t_other = _make_track(
+                abs_path=str(other_file.resolve()),
+                rel_path="Daft Punk/Discovery/01 - One More Time.flac",
+                title="One More Time",
+                artist="Daft Punk",
+                album="Discovery",
+                duration=320,
+                fmt="FLAC",
+            )
+
+            analysis = analyze_playlist_repair(pl_path, [t_other, t_target], library_root=lib)
+            entry = analysis.entries[0]
+            self.assertIn(entry.status, {"matched_high", "matched_fuzzy"})
+            self.assertEqual(entry.matched_track, t_target)
+            self.assertGreaterEqual(entry.score, 0.85)
+
+    def test_repair_playlist_preserves_format_and_refreshes_extinf(self):
+        """Preserves CRLF, custom phone/DAP prefix, comments, keep/remove decisions, and optional #EXTINF refresh."""
+        from riffle.playlist import (
+            analyze_playlist_repair,
+            save_repaired_playlist,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Music"
+            f1 = lib / "Artist A" / "Album 1" / "01 - KeepMe.flac"
+            f2 = lib / "Artist B" / "Album 2" / "02 - MovedSong.flac"
+            f1.parent.mkdir(parents=True)
+            f2.parent.mkdir(parents=True)
+            f1.write_bytes(b"fake1")
+            f2.write_bytes(b"fake2")
+
+            pl_path = root / "phone.m3u8"
+            raw_content = (
+                "#EXTM3U\r\n"
+                "# Custom comment preserved\r\n"
+                "#EXTINF:200,Old Typo Artist - KeepMe\r\n"
+                "/storage/SD/Music/Artist A/Album 1/01 - KeepMe.flac\r\n"
+                "#EXTINF:240,Artist B - MovedSong\r\n"
+                "/storage/SD/Music/OldFolder/02 - MovedSong.flac\r\n"
+                "#EXTINF:180,Ghost - Deleted Song\r\n"
+                "/storage/SD/Music/Gone/99 - Deleted.flac\r\n"
+            )
+            pl_path.write_bytes(raw_content.encode("utf-8"))
+
+            t1 = _make_track(
+                abs_path=str(f1.resolve()),
+                rel_path="Artist A/Album 1/01 - KeepMe.flac",
+                title="KeepMe",
+                artist="Artist A",
+                album="Album 1",
+                duration=200,
+                fmt="FLAC",
+            )
+            t2 = _make_track(
+                abs_path=str(f2.resolve()),
+                rel_path="Artist B/Album 2/02 - MovedSong.flac",
+                title="MovedSong",
+                artist="Artist B",
+                album="Album 2",
+                duration=240,
+                fmt="FLAC",
+            )
+
+            analysis = analyze_playlist_repair(pl_path, [t1, t2], library_root=lib)
+            self.assertEqual(analysis.path_style, "custom_prefix")
+            self.assertEqual(analysis.prefix, "/storage/SD/Music")
+            self.assertTrue(analysis.use_crlf)
+            self.assertEqual(analysis.entries[0].status, "ok")
+            self.assertEqual(analysis.entries[1].status, "matched_high")
+            self.assertEqual(analysis.entries[2].status, "missing")
+
+            decisions = {
+                1: ("keep", None),
+                2: ("apply", t2),
+                3: ("remove", None),
+            }
+            stats = save_repaired_playlist(
+                pl_path, pl_path, analysis, decisions, refresh_extinf=True
+            )
+            self.assertEqual(stats["repaired"], 1)
+            self.assertEqual(stats["removed"], 1)
+            self.assertEqual(stats["refreshed_extinf"], 1)
+
+            raw_after = pl_path.read_bytes()
+            self.assertIn(b"\r\n", raw_after)
+            text_after = raw_after.decode("utf-8")
+            self.assertIn("# Custom comment preserved", text_after)
+            self.assertIn("#EXTINF:200,Artist A - KeepMe", text_after)
+            self.assertIn("/storage/SD/Music/Artist B/Album 2/02 - MovedSong.flac", text_after)
+            self.assertNotIn("99 - Deleted.flac", text_after)
+
+    def test_refresh_playlist_dialog_headless_save_and_undo(self):
+        """Headless RefreshPlaylistDialog saves repaired playlist and wires into MainWindow Ctrl+Z Undo."""
+        from unittest.mock import patch
+        from riffle.ui.dialogs.playlists import RefreshPlaylistDialog
+        from riffle.undo import PlaylistFileAction
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Music"
+            new_file = lib / "Band" / "Album" / "01 - Track.flac"
+            new_file.parent.mkdir(parents=True)
+            new_file.write_bytes(b"fake")
+
+            old_path = str(lib / "Old" / "01 - Track.flac")
+            pl_path = root / "mix.m3u8"
+            orig_bytes = f"#EXTM3U\n#EXTINF:210,Band - Track\n{old_path}\n".encode("utf-8")
+            pl_path.write_bytes(orig_bytes)
+
+            trk = _make_track(
+                abs_path=str(new_file.resolve()),
+                rel_path="Band/Album/01 - Track.flac",
+                title="Track",
+                artist="Band",
+                album="Album",
+                duration=210,
+                fmt="FLAC",
+            )
+
+            settings = QSettings(str(root / "repair_ui.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.library_root = str(lib)
+            win.model.set_tracks([trk])
+            win._on_tracks_moved([(old_path, new_file)])
+            self.assertEqual(win._session_move_map.get(old_path), str(new_file.resolve()))
+
+            dlg = RefreshPlaylistDialog(
+                library_tracks=win.model.active_tracks(),
+                library_root=win.library_root,
+                settings=settings,
+                move_map=win._session_move_map,
+                initial_playlist_path=pl_path,
+                parent=win,
+            )
+            if dlg.worker is not None:
+                dlg.worker.wait(5000)
+            app.processEvents()
+            dlg.file_overwritten.connect(
+                lambda p, b, a: win._record_undo(
+                    PlaylistFileAction(label=f"Repair {p.name}", path=p, before_bytes=b, after_bytes=a)
+                )
+            )
+            self.assertTrue(dlg.save_btn.isEnabled())
+            with patch("riffle.ui.dialogs.playlists.QMessageBox.information"):
+                dlg._save(save_as=False)
+            if dlg.worker is not None:
+                dlg.worker.wait(5000)
+            app.processEvents()
+
+            self.assertIn(str(new_file.resolve()), pl_path.read_text(encoding="utf-8"))
+            self.assertTrue(win.undo_manager.can_undo())
+
+            # Ctrl+Z restores exact original bytes
+            win.undo_last_action()
+            self.assertEqual(pl_path.read_bytes(), orig_bytes)
+            dlg.close()
+            win.close()
+
+    def test_refresh_playlist_dialog_ux_extinf_only_fuzzy_first_save_and_settings(self):
+        """Covers #EXTINF default ON, #EXTINF-only refresh, persisted settings, fuzzy first-time save, and Check All Valid Matches."""
+        from unittest.mock import patch
+        from riffle.ui.dialogs.playlists import RefreshPlaylistDialog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Music"
+            f_ok = lib / "Band A" / "Alb A" / "01 - Valid Song.flac"
+            f_fuzzy = lib / "Pink Floyd" / "Dark Side" / "04 - Time - Pink Floyd.flac"
+            f_ok.parent.mkdir(parents=True)
+            f_fuzzy.parent.mkdir(parents=True)
+            f_ok.write_bytes(b"a")
+            f_fuzzy.write_bytes(b"b")
+
+            t_ok = _make_track(
+                abs_path=str(f_ok.resolve()),
+                rel_path="Band A/Alb A/01 - Valid Song.flac",
+                title="Valid Song",
+                artist="Band A",
+                album="Alb A",
+                duration=200,
+                fmt="FLAC",
+            )
+            t_fuzzy = _make_track(
+                abs_path=str(f_fuzzy.resolve()),
+                rel_path="Pink Floyd/Dark Side/04 - Time - Pink Floyd.flac",
+                title="Time",
+                artist="Pink Floyd",
+                album="Dark Side",
+                duration=413,
+                fmt="FLAC",
+            )
+
+            # Entry 1: valid path but outdated #EXTINF
+            # Entry 2: fuzzy match (folder & filename changed, slight artist/title variance)
+            # Entry 3: truly missing
+            old_fuzzy = str(lib / "Misc" / "Time_Live_Old.flac")
+            old_missing = str(lib / "Gone" / "Nonexistent_Track_999.flac")
+            pl_path = root / "test.m3u8"
+            pl_path.write_text(
+                "#EXTM3U\n"
+                f"#EXTINF:200,Old Typo Band - Valid Song\n{f_ok.resolve()}\n"
+                f"#EXTINF:405,Floyd - Time\n{old_fuzzy}\n"
+                f"#EXTINF:180,Ghost - Totally Deleted\n{old_missing}\n",
+                encoding="utf-8",
+            )
+
+            settings = QSettings(str(root / "prefs.ini"), QSettings.Format.IniFormat)
+            dlg = RefreshPlaylistDialog(
+                library_tracks=[t_ok, t_fuzzy],
+                library_root=str(lib),
+                settings=settings,
+                initial_playlist_path=pl_path,
+            )
+            if dlg.worker is not None:
+                dlg.worker.wait(5000)
+            app.processEvents()
+
+            # 1. #EXTINF refresh enabled by default & outdated #EXTINF detected
+            self.assertTrue(dlg.refresh_extinf_cb.isChecked())
+            self.assertTrue(dlg.analysis.entries[0].extinf_outdated)
+            self.assertTrue(dlg.refresh_extinf_only_btn.isEnabled())
+
+            # 2. Refresh #EXTINF Only updates valid #EXTINF without touching broken paths
+            with patch("riffle.ui.dialogs.playlists.QMessageBox.information"):
+                dlg._save(save_as=False, extinf_only=True)
+            if dlg.worker is not None:
+                dlg.worker.wait(5000)
+            app.processEvents()
+            after_ext_only = pl_path.read_text(encoding="utf-8")
+            self.assertIn("#EXTINF:200,Band A - Valid Song", after_ext_only)
+            self.assertIn(old_fuzzy, after_ext_only)
+            self.assertIn(old_missing, after_ext_only)
+
+            # 3. Check All Valid Matches checks fuzzy row (and skips missing row) and saves on FIRST click
+            dlg._uncheck_all_rows()
+            dlg._check_all_valid_matches()
+            self.assertTrue(dlg._row_checks[1].isChecked())
+            self.assertFalse(dlg._row_checks[2].isChecked())
+            with patch("riffle.ui.dialogs.playlists.QMessageBox.information"):
+                dlg._save(save_as=False, extinf_only=False)
+            if dlg.worker is not None:
+                dlg.worker.wait(5000)
+            app.processEvents()
+            after_first_save = pl_path.read_text(encoding="utf-8")
+            self.assertIn(str(f_fuzzy.resolve()), after_first_save)
+            self.assertIn(old_missing, after_first_save)
+
+            # 4. Persisted settings restored on new dialog instance
+            dlg.only_broken_cb.setChecked(False)
+            dlg.refresh_extinf_cb.setChecked(False)
+            dlg.close()
+
+            dlg2 = RefreshPlaylistDialog(
+                library_tracks=[t_ok, t_fuzzy],
+                library_root=str(lib),
+                settings=settings,
+            )
+            self.assertFalse(dlg2.only_broken_cb.isChecked())
+            self.assertFalse(dlg2.refresh_extinf_cb.isChecked())
+            dlg2.close()
+
+    def test_show_crate_track_in_main_list_shortcut_and_filter_clear(self):
+        """Ctrl+M / Show in Main List locates selected Crate track in main table, clearing filters if hidden."""
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "show_main.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            t1 = _make_track(abs_path="/tmp/a1.flac", title="Alpha Song", artist="Artist One")
+            t2 = _make_track(abs_path="/tmp/b2.flac", title="Beta Song", artist="Artist Two")
+            t_ext = _make_track(abs_path="/tmp/missing_ext.flac", title="External Song", artist="Other")
+            win.model.set_tracks([t1, t2])
+            win.crate_panel.add_tracks([t2, t_ext])
+            win.show()
+            app.processEvents()
+
+            # 1. Shortcut is scoped to CratePanel (WidgetWithChildrenShortcut) and ignored when Crate is closed
+            self.assertEqual(
+                win._show_crate_in_main_shortcut.context(),
+                Qt.ShortcutContext.WidgetWithChildrenShortcut,
+            )
+            self.assertIs(win._show_crate_in_main_shortcut.parent(), win.crate_panel)
+
+            win.search_edit.setText("Alpha")
+            win.apply_filters()
+            self.assertEqual(win.proxy.rowCount(), 1)
+
+            item_t2 = win.crate_panel.tree.topLevelItem(0)
+            win.crate_panel.tree.setCurrentItem(item_t2)
+            item_t2.setSelected(True)
+
+            win.crate_panel.setVisible(False)
+            win.show_selected_crate_track_in_main_list()
+            self.assertEqual(win.search_edit.text(), "Alpha")  # ignored while closed
+
+            # 2. When Crate is open, Ctrl+M clears filters and selects t2
+            win.crate_panel.setVisible(True)
+            win.show_selected_crate_track_in_main_list()
+            app.processEvents()
+
+            self.assertEqual(win.search_edit.text(), "")
+            self.assertEqual([t.abs_path for t in win.selected_tracks()], [t2.abs_path])
+
+            # 3. Track not in main list returns False cleanly
+            self.assertFalse(win.show_track_in_main_list(t_ext))
+            win.close()
+
+    def test_crate_and_main_list_spacebar_and_transport_play_pause(self):
+        """Spacebar works in both Main Table and Crate; Transport Play/Pause switches to newly selected track when paused."""
+        from unittest.mock import patch
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "play_sync.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            t1 = _make_track(abs_path="/tmp/m1.flac", title="Main One", artist="A")
+            t2 = _make_track(abs_path="/tmp/c1.flac", title="Crate One", artist="B")
+            win.model.set_tracks([t1, t2])
+            win.crate_panel.add_tracks([t2])
+            win.crate_panel.setVisible(True)
+            win.show()
+            app.processEvents()
+
+            played: list[str] = []
+            toggled: list[str] = []
+
+            def _fake_play(trk):
+                win.player_bar.current_track = trk
+                played.append(trk.abs_path)
+
+            def _fake_toggle():
+                toggled.append(win.player_bar.current_track.abs_path if win.player_bar.current_track else "")
+
+            # Select t1 in Main Table (find its sorted proxy row), t2 in Crate
+            t1_proxy = win.proxy.mapFromSource(win.model.index(0, 1))
+            win.table.setCurrentIndex(t1_proxy)
+            c_item = win.crate_panel.tree.topLevelItem(0)
+            win.crate_panel.tree.setCurrentItem(c_item)
+            c_item.setSelected(True)
+
+            with (
+                patch.object(win.player_bar, "play_track", side_effect=_fake_play),
+                patch.object(win.player_bar, "toggle_play_pause", side_effect=_fake_toggle),
+                patch.object(win.player_bar, "is_playing", return_value=False),
+            ):
+                # 1. Spacebar in Crate plays Crate track and marks crate active
+                win._on_crate_space_pressed()
+                self.assertEqual(played[-1], t2.abs_path)
+                self.assertEqual(win._last_active_list, "crate")
+
+                # 2. Spacebar again on same Crate track toggles play/pause
+                win._on_crate_space_pressed()
+                self.assertEqual(toggled[-1], t2.abs_path)
+
+                # 3. Spacebar in Main Table switches to Main track and marks table active
+                win._on_space_pressed()
+                self.assertEqual(played[-1], t1.abs_path)
+                self.assertEqual(win._last_active_list, "table")
+
+                # 4. Paused on Main track -> select Crate -> Transport Play switches to Crate track
+                win._mark_active_list("crate")
+                win._play_selected_from_active_list()
+                self.assertEqual(played[-1], t2.abs_path)
+
+                # 5. Paused on same Crate track -> Transport Play resumes it
+                win._play_selected_from_active_list()
+                self.assertEqual(toggled[-1], t2.abs_path)
+
+                # 6. Crate closed -> Transport Play falls back to Main Table track
+                win.crate_panel.setVisible(False)
+                win._play_selected_from_active_list()
+                self.assertEqual(played[-1], t1.abs_path)
+
+                # 7. Transport buttons & sliders never steal keyboard focus (so Spacebar keeps working)
+                for ctrl in (
+                    win.player_bar.prev_btn,
+                    win.player_bar.play_btn,
+                    win.player_bar.next_btn,
+                    win.player_bar.stop_btn,
+                    win.player_bar.seek_slider,
+                    win.player_bar.rg_btn,
+                    win.player_bar.auto_next_btn,
+                    win.player_bar.mute_btn,
+                    win.player_bar.vol_slider,
+                ):
+                    self.assertEqual(ctrl.focusPolicy(), Qt.FocusPolicy.NoFocus)
+
+            win.close()
+
+    def test_alt_s_scrolls_to_selected_track_preserving_selection(self):
+        """Alt+S / Alt+Shift+S scrolls to and cycles through selected songs in visual order without altering selection."""
+        from unittest.mock import patch
+        from PyQt6.QtCore import QItemSelectionModel
+        from PyQt6.QtWidgets import QAbstractItemView
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "alt_s.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            tracks = [
+                _make_track(abs_path=f"/tmp/s{i:02d}.flac", title=f"Song {i:02d}", artist=f"Artist {50 - i:02d}")
+                for i in range(50)
+            ]
+            win.model.set_tracks(tracks)
+            win.resize(900, 320)
+            win.show()
+            app.processEvents()
+
+            # Nothing selected -> returns False
+            win.table.clearSelection()
+            self.assertFalse(win.scroll_to_selected_track())
+
+            # Select 3 scattered rows (0, 20, 45)
+            sel_model = win.table.selectionModel()
+            sel_model.setCurrentIndex(
+                win.proxy.index(0, 1),
+                QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+            )
+            for r in (20, 45):
+                sel_model.select(
+                    win.proxy.index(r, 1),
+                    QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                )
+            selected_before = {t.abs_path for t in win.selected_tracks()}
+
+            # Row 0 is currently in view -> Alt+S cycles to row 20, then 45, then wraps to 0
+            with patch.object(win.table, "scrollTo", wraps=win.table.scrollTo) as spy_scroll:
+                self.assertTrue(win.scroll_to_selected_track(1))
+                self.assertEqual(win.table.currentIndex().row(), 20)
+                self.assertEqual(spy_scroll.call_args[0][1], QAbstractItemView.ScrollHint.PositionAtCenter)
+
+            app.processEvents()
+            self.assertTrue(win.scroll_to_selected_track(1))
+            self.assertEqual(win.table.currentIndex().row(), 45)
+
+            app.processEvents()
+            self.assertTrue(win.scroll_to_selected_track(1))
+            self.assertEqual(win.table.currentIndex().row(), 0)
+
+            # Alt+Shift+S cycles backward (0 -> 45)
+            app.processEvents()
+            self.assertTrue(win.scroll_to_selected_track(-1))
+            self.assertEqual(win.table.currentIndex().row(), 45)
+
+            # Multi-selection is preserved intact
+            self.assertEqual({t.abs_path for t in win.selected_tracks()}, selected_before)
+
+            # Crate cycling when Crate is focused: add 30 tracks, select rows 0, 15, 28
+            win.crate_panel.setVisible(True)
+            win.crate_panel.add_tracks(tracks[:30])
+            tree = win.crate_panel.tree
+            tree.clearSelection()
+            for r in (0, 15, 28):
+                tree.topLevelItem(r).setSelected(True)
+            tree.setCurrentItem(tree.topLevelItem(0), 1, QItemSelectionModel.SelectionFlag.NoUpdate)
+            tree.setFocus()
+            app.processEvents()
+
+            with patch.object(win, "_is_crate_focused", return_value=True):
+                self.assertTrue(win.scroll_to_selected_track(1))
+                self.assertEqual(tree.indexOfTopLevelItem(tree.currentItem()), 15)
+                app.processEvents()
+                self.assertTrue(win.scroll_to_selected_track(1))
+                self.assertEqual(tree.indexOfTopLevelItem(tree.currentItem()), 28)
+                app.processEvents()
+                self.assertTrue(win.scroll_to_selected_track(-1))
+                self.assertEqual(tree.indexOfTopLevelItem(tree.currentItem()), 15)
+
+            crate_sel_rows = sorted({tree.indexOfTopLevelItem(it) for it in tree.selectedItems()})
+            self.assertEqual(crate_sel_rows, [0, 15, 28])
+            win.close()
+
+    def test_add_to_crate_and_drag_preserve_selection_click_order(self):
+        """Ctrl+Clicking songs in a custom order adds/drags them to The Crate in that exact selection sequence."""
+        from PyQt6.QtCore import QItemSelectionModel
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "sel_order.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            tracks = [
+                _make_track(abs_path=f"/tmp/k{i:02d}.flac", title=f"Track {i:02d}", artist="Artist")
+                for i in range(10)
+            ]
+            win.model.set_tracks(tracks)
+            win.show()
+            app.processEvents()
+
+            sel_model = win.table.selectionModel()
+            # Simulate Ctrl+Click sequence: row 7 -> row 2 -> row 5 -> row 0
+            click_rows = [7, 2, 5, 0]
+            expected_paths = []
+            for idx_pos, r in enumerate(click_rows):
+                p_idx = win.proxy.index(r, 1)
+                trk = win._track_from_proxy_index(p_idx)
+                expected_paths.append(trk.abs_path)
+                flag = (
+                    QItemSelectionModel.SelectionFlag.ClearAndSelect
+                    if idx_pos == 0
+                    else QItemSelectionModel.SelectionFlag.Select
+                ) | QItemSelectionModel.SelectionFlag.Rows
+                sel_model.select(p_idx, flag)
+
+            # Drag provider preserves click order
+            self.assertEqual(win.table._selected_paths_provider(), expected_paths)
+
+            # Add to Crate preserves click order
+            win.add_selected_to_crate()
+            self.assertEqual([t.abs_path for t in win.crate_panel.tracks()], expected_paths)
+
+            # Deselecting row 2 and re-selecting it moves it to the end of selection order
+            p2 = win.proxy.index(2, 1)
+            sel_model.select(p2, QItemSelectionModel.SelectionFlag.Deselect | QItemSelectionModel.SelectionFlag.Rows)
+            sel_model.select(p2, QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+            reordered_expected = [expected_paths[0], expected_paths[2], expected_paths[3], expected_paths[1]]
+            self.assertEqual(
+                [t.abs_path for t in win.selected_tracks_in_selection_order()],
+                reordered_expected,
+            )
+            win.close()
+
+    def test_alt_f_toggles_focus_between_main_list_and_crate(self):
+        """Alt+F cycles focus & active list between Main Table and Crate (without opening a closed Crate)."""
+        from unittest.mock import patch
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "alt_f.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.crate_panel.setVisible(True)
+            win.show()
+            app.processEvents()
+
+            # Main focused -> Alt+F moves to Crate
+            with patch.object(win, "_is_crate_focused", return_value=False):
+                win.toggle_main_crate_focus()
+                self.assertEqual(win._last_active_list, "crate")
+
+            # Crate focused -> Alt+F moves back to Main Table
+            with patch.object(win, "_is_crate_focused", return_value=True):
+                win.toggle_main_crate_focus()
+                self.assertEqual(win._last_active_list, "table")
+
+            # Crate hidden -> Alt+F stays on Main Table and keeps Crate hidden
+            win.crate_panel.setVisible(False)
+            with patch.object(win, "_is_crate_focused", return_value=False):
+                win.toggle_main_crate_focus()
+                self.assertEqual(win._last_active_list, "table")
+                self.assertFalse(win.crate_panel.isVisible())
+            win.close()
+
+    def test_drop_playlist_file_into_crate(self):
+        """Dropping a .m3u/.m3u8 file onto The Crate loads it and sets the loaded playlist bar."""
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f1 = root / "01 - Dropped.wav"
+            _write_silent_wav(f1, seconds=1)
+            pl = root / "dropped.m3u8"
+            pl.write_text(f"#EXTM3U\n#EXTINF:1,Artist - Dropped\n{f1.resolve()}\n", encoding="utf-8")
+
+            settings = QSettings(str(root / "drop_pl.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win._on_playlist_files_dropped_to_crate([pl])
+            app.processEvents()
+
+            self.assertEqual(win.crate_panel.count(), 1)
+            self.assertEqual(win._loaded_crate_playlist_path, pl)
+            self.assertFalse(win.crate_panel.loaded_pl_bar.isHidden())
+            win.close()
+
+    def test_foreign_prefix_zero_scan_resolution_and_notice_dialog(self):
+        """Foreign playlist paths resolve against folder_edit without scanning and notify the user of the base folder."""
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QMessageBox
+        from riffle.playlist import load_playlist_tracks_standalone
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_lib = root / "LocalMusic"
+            song = local_lib / "Pink Floyd" / "Dark Side" / "04 - Time.wav"
+            song.parent.mkdir(parents=True)
+            _write_silent_wav(song, seconds=1)
+
+            pl = root / "phone.m3u8"
+            pl.write_text(
+                "#EXTM3U\n"
+                "#EXTINF:1,Pink Floyd - Time\n"
+                "/storage/emulated/0/Music/Pink Floyd/Dark Side/04 - Time.wav\n",
+                encoding="utf-8",
+            )
+
+            # 1. Core zero-scan resolution
+            info: dict = {}
+            loaded, disk_n, offline_n = load_playlist_tracks_standalone(
+                pl, library_tracks=[], fallback_base_dir=local_lib, resolution_info=info
+            )
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(disk_n, 1)
+            self.assertEqual(offline_n, 0)
+            self.assertEqual(Path(loaded[0].abs_path).resolve(), song.resolve())
+            self.assertEqual(info["remapped_count"], 1)
+            self.assertEqual(Path(info["base_dir"]).resolve(), local_lib.resolve())
+
+            # 2. Dropping onto empty Main List triggers notice dialog showing local_lib and loads the real track
+            settings = QSettings(str(root / "foreign_drop.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.folder_edit.setText(str(local_lib))
+            dialog_texts: list[str] = []
+
+            def _fake_exec(box_self):
+                dialog_texts.append(box_self.text())
+                box_self.setProperty("_test_ok", True)
+                # Simulate clicking default Continue button
+                for b in box_self.buttons():
+                    if b.text() == "Continue":
+                        box_self._clicked_override = b
+                        break
+                return 0
+
+            with (
+                patch.object(QMessageBox, "exec", new=_fake_exec),
+                patch.object(
+                    QMessageBox,
+                    "clickedButton",
+                    new=lambda b_self: getattr(b_self, "_clicked_override", None),
+                ),
+            ):
+                win.on_files_dropped_to_table([pl])
+                app.processEvents()
+
+            self.assertEqual(len(dialog_texts), 1)
+            self.assertIn(str(local_lib.resolve()), dialog_texts[0])
+            self.assertEqual(win.model.rowCount(), 1)
+            self.assertEqual(Path(win.model.active_tracks()[0].abs_path).resolve(), song.resolve())
+            win.close()
+
+    def test_audit_fixes_crate_active_foreign_retry_selection_order_and_root_prefix(self):
+        """Regression tests for the 4 audit fixes: Crate active row, foreign 0-match retry, selection order remap/clear, and bare '/' saved prefix."""
+        from unittest.mock import patch
+        from PyQt6.QtCore import QItemSelectionModel
+        from PyQt6.QtWidgets import QFileDialog, QMessageBox
+        from riffle.ui.dialogs.playlists import PlaylistPathEditorDialog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_lib = root / "LocalLib"
+            empty_dir = root / "EmptyDir"
+            local_lib.mkdir()
+            empty_dir.mkdir()
+
+            f1 = local_lib / "01 - Alpha.wav"
+            f2 = local_lib / "02 - Beta.wav"
+            f3 = local_lib / "03 - Gamma.wav"
+            for f in (f1, f2, f3):
+                _write_silent_wav(f, seconds=1)
+
+            t1 = read_track_metadata(f1, local_lib)
+            t2 = read_track_metadata(f2, local_lib)
+            t3 = read_track_metadata(f3, local_lib)
+
+            settings = QSettings(str(root / "audit.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.library_root = str(local_lib)
+            win.model.set_tracks([t1, t2, t3])
+            win.crate_panel.add_tracks([t1, t2, t3])
+
+            # 1. Crate active-row preference when multiple rows are selected
+            it0 = win.crate_panel.tree.topLevelItem(0)
+            it1 = win.crate_panel.tree.topLevelItem(1)
+            it2 = win.crate_panel.tree.topLevelItem(2)
+            it0.setSelected(True)
+            it1.setSelected(True)
+            it2.setSelected(True)
+            win.crate_panel.tree.setCurrentItem(it1, 1, QItemSelectionModel.SelectionFlag.NoUpdate)
+            self.assertEqual(win._selected_crate_track().abs_path, t2.abs_path)
+            emitted: list[str] = []
+            win.crate_panel.show_in_main_list_requested.connect(lambda trk: emitted.append(trk.abs_path))
+            win.crate_panel._emit_show_selected_in_main()
+            self.assertEqual(emitted, [t2.abs_path])
+
+            # 2. Foreign playlist Choose Different Folder -> 0 matches keeps dialog open instead of silent load
+            pl = root / "foreign.m3u8"
+            pl.write_text(
+                "#EXTM3U\n/storage/emulated/0/Music/01 - Alpha.wav\n",
+                encoding="utf-8",
+            )
+            win.folder_edit.setText(str(local_lib))
+            win.library_root = ""
+            win.model.set_tracks([])
+            seen_dialogs: list[str] = []
+
+            def _fake_exec(box_self):
+                seen_dialogs.append(box_self.text())
+                target_label = "Choose Different Folder..." if len(seen_dialogs) == 1 else "Cancel"
+                for b in box_self.buttons():
+                    if b.text() == target_label:
+                        box_self._clicked_override = b
+                        break
+                return 0
+
+            with (
+                patch.object(QMessageBox, "exec", new=_fake_exec),
+                patch.object(
+                    QMessageBox,
+                    "clickedButton",
+                    new=lambda b_self: getattr(b_self, "_clicked_override", None),
+                ),
+                patch.object(QFileDialog, "getExistingDirectory", return_value=str(empty_dir)),
+            ):
+                res = win._load_playlist_with_foreign_notice(pl)
+            self.assertIsNone(res)
+            self.assertEqual(len(seen_dialogs), 2)
+            self.assertIn("Resolved <b>0</b> song(s)", seen_dialogs[1])
+
+            # 3. _selection_order remapped on _on_tracks_moved and cleared on clear_scan / on_scan_finished
+            win.library_root = str(local_lib)
+            win.model.set_tracks([t1, t2])
+            win._selection_order = [t2.abs_path, t1.abs_path]
+            f2_new = local_lib / "02 - Beta Renamed.wav"
+            f2.rename(f2_new)
+            win._on_tracks_moved([(t2.abs_path, f2_new)])
+            self.assertEqual(win._selection_order, [str(f2_new.resolve()), t1.abs_path])
+            win.clear_scan()
+            self.assertEqual(win._selection_order, [])
+            win._selection_order = [t1.abs_path]
+            win.on_scan_finished([t1])
+            self.assertEqual(win._selection_order, [])
+            win.close()
+
+            # 4. Bare '/' in recent_prefixes must NOT override auto-detected common_prefix
+            pl_linux = root / "linux.m3u8"
+            pl_linux.write_text(
+                "#EXTM3U\n"
+                "/home/pavel/Music/ArtistA/01.flac\n"
+                "/home/pavel/Music/ArtistB/02.flac\n",
+                encoding="utf-8",
+            )
+            ed_settings = QSettings(str(root / "ed_root.ini"), QSettings.Format.IniFormat)
+            ed_settings.setValue("recent_prefixes", ["/"])
+            ed_settings.sync()
+            dlg = PlaylistPathEditorDialog(settings=ed_settings)
+            dlg.load_playlist(pl_linux)
+            self.assertEqual(dlg._current_old_prefix(), "/home/pavel/Music")
+            dlg.close()
 
 
 if __name__ == "__main__":

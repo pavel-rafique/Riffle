@@ -42,6 +42,8 @@ from PyQt6.QtWidgets import (
 )
 from pathlib import Path
 from riffle.playlist import (
+    PlaylistRepairAnalysis,
+    analyze_playlist_repair,
     analyze_playlist_sync,
     analyze_playlist_update,
     append_to_playlist,
@@ -51,6 +53,7 @@ from riffle.playlist import (
     format_track_path,
     inspect_playlist_entries,
     rewrite_playlist_lines,
+    save_repaired_playlist,
     save_rewritten_playlist,
     sync_playlist,
 )
@@ -1099,28 +1102,35 @@ class PlaylistPathEditorDialog(QDialog):
             self._refresh_preview()
 
     def _pick_playlist_file(self):
-        last_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)
-        start_open = (
-            str(self.source_path)
-            if (self.source_path and self.source_path.exists())
-            else last_dir
-        )
+        saved_dir = self.settings.value("pl_edit_browse_dir", "", type=str).strip()
+        if not saved_dir or not Path(saved_dir).is_dir():
+            if self.source_path and self.source_path.parent.is_dir():
+                saved_dir = str(self.source_path.parent)
+            else:
+                saved_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)
         path_str, _ = QFileDialog.getOpenFileName(
             self,
             "Select Playlist to Edit",
-            start_open,
+            saved_dir,
             "Playlists (*.m3u8 *.m3u);;All Files (*)",
         )
         if not path_str:
             return
-        self.load_playlist(Path(path_str))
+        picked = Path(path_str)
+        self.settings.setValue("pl_edit_browse_dir", str(picked.parent))
+        self.load_playlist(picked)
 
     def _pick_new_prefix_folder(self):
-        start_dir = self._current_new_prefix().strip()
+        start_dir = self.settings.value("pl_edit_new_prefix_browse_dir", "", type=str).strip()
         if not start_dir or not Path(start_dir).is_dir():
-            start_dir = str(self.source_path.parent) if self.source_path else str(Path.home())
+            cur_new = self._current_new_prefix().strip()
+            if cur_new and Path(cur_new).is_dir():
+                start_dir = cur_new
+            else:
+                start_dir = str(self.source_path.parent) if self.source_path else str(Path.home())
         chosen = QFileDialog.getExistingDirectory(self, "Choose New Base Folder", start_dir)
         if chosen:
+            self.settings.setValue("pl_edit_new_prefix_browse_dir", chosen)
             self.new_prefix_combo.setCurrentText(chosen)
 
     def load_playlist(self, playlist_path: Path, update_text: bool = True):
@@ -1141,8 +1151,28 @@ class PlaylistPathEditorDialog(QDialog):
         self.settings.setValue("last_playlist_dir", str(playlist_path.parent))
         self.settings.setValue("pl_last_edit_path", str(playlist_path))
 
+        # Prefer the most-specific saved prefix that matches >= 1 entry (avoids extra subfolders
+        # on 1-song / single-album playlists), else fall back to auto-detected common_prefix.
+        chosen_old = info["common_prefix"]
+        saved_prefixes = sorted(
+            self._load_saved_prefixes(), key=lambda p: len(p), reverse=True
+        )
+        for pref in saved_prefixes:
+            if pref.strip() in {"/", "\\"}:
+                continue
+            _, probe = rewrite_playlist_lines(
+                self._loaded_lines,
+                old_prefix=pref,
+                new_prefix="__riffle_probe__",
+                separator_mode="/",
+                case_insensitive=self.case_cb.isChecked(),
+            )
+            if probe["changed"] > 0:
+                chosen_old = pref
+                break
+
         self.old_prefix_combo.blockSignals(True)
-        self.old_prefix_combo.setCurrentText(info["common_prefix"])
+        self.old_prefix_combo.setCurrentText(chosen_old)
         self.old_prefix_combo.blockSignals(False)
 
         self._loaded_use_crlf = info["use_crlf"]
@@ -1220,15 +1250,20 @@ class PlaylistPathEditorDialog(QDialog):
             self._remember_prefix(new_prefix)
             self.settings.setValue("pl_edit_last_old_prefix", old_prefix.strip())
             self.settings.setValue("pl_edit_last_new_prefix", new_prefix.strip())
-            self.settings.setValue("last_playlist_dir", str(dest_path.parent))
-            self.settings.setValue("pl_last_edit_path", str(dest_path))
+            is_save_as = dest_path != self.source_path
+            if is_save_as:
+                self.settings.setValue("pl_edit_save_as_dir", str(dest_path.parent))
+            else:
+                self.settings.setValue("last_playlist_dir", str(dest_path.parent))
+                self.settings.setValue("pl_last_edit_path", str(dest_path))
             QMessageBox.information(
                 self,
                 "Playlist Saved",
                 f"Updated {stats['changed']} of {stats['total']} entries "
                 f"({stats['unchanged']} unchanged) in:\n{dest_path}",
             )
-            self.load_playlist(dest_path)
+            if not is_save_as:
+                self.load_playlist(dest_path)
         except Exception as exc:
             QMessageBox.critical(self, "Save Error", str(exc))
 
@@ -1240,10 +1275,15 @@ class PlaylistPathEditorDialog(QDialog):
     def _save_as(self):
         if self.source_path is None:
             return
+        saved_dir = self.settings.value("pl_edit_save_as_dir", "", type=str).strip()
+        if saved_dir and Path(saved_dir).is_dir():
+            start_save = str(Path(saved_dir) / self.source_path.name)
+        else:
+            start_save = str(self.source_path)
         path_str, _ = QFileDialog.getSaveFileName(
             self,
             "Save Edited Playlist As",
-            str(self.source_path),
+            start_save,
             "M3U8 Playlist (*.m3u8);;M3U Playlist (*.m3u)",
         )
         if not path_str:
@@ -1251,6 +1291,7 @@ class PlaylistPathEditorDialog(QDialog):
         dest_path = Path(path_str)
         if dest_path.suffix.lower() not in {".m3u", ".m3u8"}:
             dest_path = dest_path.with_suffix(self.source_path.suffix or ".m3u8")
+        self.settings.setValue("pl_edit_save_as_dir", str(dest_path.parent))
         self._write_to_dest(dest_path)
 
 
@@ -1607,4 +1648,908 @@ class SpotifyImportDialog(QDialog):
             return
         self.chosen_action = "playlist"
         self.accept()
+
+
+class _LibraryTrackPickerDialog(QDialog):
+    """Searchable modal picker to manually choose a replacement track from the scanned library."""
+
+    def __init__(self, library_tracks: list[Track], initial_query: str = "", parent=None):
+        super().__init__(parent)
+        self.library_tracks = library_tracks
+        self.selected_track: Optional[Track] = None
+
+        self.setWindowTitle("Pick Replacement Track from Library")
+        self.setMinimumSize(680, 440)
+
+        layout = QVBoxLayout(self)
+        self.search_edit = QLineEdit(initial_query)
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setPlaceholderText("Filter by title, artist, album, or path...")
+        self.search_edit.textChanged.connect(self._populate)
+        layout.addWidget(self.search_edit)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Title", "Artist", "Album", "Relative Path"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table.itemDoubleClicked.connect(lambda *_: self._accept_current())
+        layout.addWidget(self.table, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        pick_btn = QPushButton("Select Track")
+        pick_btn.setDefault(True)
+        pick_btn.clicked.connect(self._accept_current)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setAutoDefault(False)
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(pick_btn)
+        btn_row.addWidget(cancel_btn)
+        layout.addLayout(btn_row)
+
+        self._filtered: list[Track] = []
+        self._populate()
+
+    def _populate(self):
+        q = self.search_edit.text().strip().lower()
+        tokens = [tok for tok in q.split() if tok]
+        matched: list[Track] = []
+        for trk in self.library_tracks:
+            if tokens:
+                hay = f"{trk.title} {trk.artist} {trk.album_artist} {trk.album} {trk.rel_path}".lower()
+                if not all(tok in hay for tok in tokens):
+                    continue
+            matched.append(trk)
+            if len(matched) >= 300:
+                break
+        self._filtered = matched
+        self.table.setRowCount(len(matched))
+        for row, trk in enumerate(matched):
+            self.table.setItem(row, 0, QTableWidgetItem(trk.title))
+            self.table.setItem(row, 1, QTableWidgetItem(trk.artist))
+            self.table.setItem(row, 2, QTableWidgetItem(trk.album))
+            self.table.setItem(row, 3, QTableWidgetItem(trk.rel_path))
+        if matched:
+            self.table.selectRow(0)
+
+    def _accept_current(self):
+        row = self.table.currentRow()
+        if 0 <= row < len(self._filtered):
+            self.selected_track = self._filtered[row]
+            self.accept()
+
+
+class PlaylistRepairWorker(QThread):
+    """Runs analyze_playlist_repair off the GUI thread so large playlists/libraries never freeze the UI."""
+
+    progress = pyqtSignal(int, int)  # (done, total)
+    finished_ok = pyqtSignal(object, object)  # (Path, PlaylistRepairAnalysis)
+    failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        playlist_path: Path,
+        library_tracks: list[Track],
+        move_map: dict[str, str],
+        library_root: Optional[Path],
+    ):
+        super().__init__()
+        self.playlist_path = playlist_path
+        self.library_tracks = list(library_tracks)
+        self.move_map = dict(move_map)
+        self.library_root = library_root
+
+    def run(self):
+        try:
+            analysis = analyze_playlist_repair(
+                playlist_path=self.playlist_path,
+                library_tracks=self.library_tracks,
+                move_map=self.move_map,
+                library_root=self.library_root,
+                progress_cb=lambda done, total: self.progress.emit(done, total),
+            )
+            self.finished_ok.emit(self.playlist_path, analysis)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class RefreshPlaylistDialog(QDialog):
+    """Inspect and repair broken/moved track paths in any existing .m3u/.m3u8 playlist."""
+
+    file_overwritten = pyqtSignal(object, bytes, bytes)  # (Path, before_bytes, after_bytes)
+
+    def __init__(
+        self,
+        library_tracks: list[Track],
+        library_root: Optional[str],
+        settings: QSettings,
+        move_map: Optional[dict[str, str]] = None,
+        initial_playlist_path: Optional[Path] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.library_tracks = library_tracks
+        self.library_root = Path(library_root) if library_root else None
+        self.settings = settings
+        self.move_map = dict(move_map or {})
+        self.source_path: Optional[Path] = None
+        self.analysis: Optional[PlaylistRepairAnalysis] = None
+        self.worker: Optional[PlaylistRepairWorker] = None
+        self._row_combos: dict[int, QComboBox] = {}
+        self._row_checks: dict[int, QCheckBox] = {}
+        self._row_prev_combo_idx: dict[int, int] = {}
+        self._suppress_row_signals = False
+        self.last_saved_path: Optional[Path] = None
+
+        self._saved_only_broken: bool = self.settings.value(
+            "refresh_pl_only_broken", True, type=bool
+        )
+        self._saved_refresh_extinf: bool = self.settings.value(
+            "refresh_pl_refresh_extinf", True, type=bool
+        )
+
+        self.setWindowTitle("Refresh / Repair Playlist Paths (.m3u / .m3u8)")
+        self.setMinimumSize(940, 580)
+
+        layout = QVBoxLayout(self)
+
+        # 1. Playlist File Bar
+        file_group = QGroupBox("1. Playlist File")
+        fg_layout = QVBoxLayout(file_group)
+        file_row = QHBoxLayout()
+        self.target_edit = QLineEdit()
+        self.target_edit.setPlaceholderText("Select an existing .m3u or .m3u8 playlist file...")
+        self.target_edit.returnPressed.connect(self._load_from_edit)
+
+        self.browse_btn = QPushButton("Browse Playlist...")
+        self.browse_btn.setAutoDefault(False)
+        self.browse_btn.setIcon(ui_icon("document-open", QStyle.StandardPixmap.SP_DialogOpenButton))
+        self.browse_btn.clicked.connect(self._pick_playlist_file)
+
+        self.rescan_btn = QPushButton("Analyze")
+        self.rescan_btn.setAutoDefault(False)
+        self.rescan_btn.setIcon(ui_icon("view-refresh", QStyle.StandardPixmap.SP_BrowserReload))
+        self.rescan_btn.clicked.connect(self._load_from_edit)
+
+        file_row.addWidget(self.target_edit, 1)
+        file_row.addWidget(self.browse_btn)
+        file_row.addWidget(self.rescan_btn)
+        fg_layout.addLayout(file_row)
+
+        # Standard Riffle status + determinate progress bar row
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(8)
+        self.summary_label = QLabel(
+            f"Choose a playlist to check against <b>{len(library_tracks)}</b> scanned library track(s)."
+            if library_tracks
+            else "<b>Note:</b> No music folder is scanned yet — scan your library first so moved/renamed tracks can be matched automatically."
+        )
+        self.summary_label.setWordWrap(True)
+        prog_row.addWidget(self.summary_label, 1)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedWidth(180)
+        self.progress_bar.setVisible(False)
+        prog_row.addWidget(self.progress_bar)
+        fg_layout.addLayout(prog_row)
+        layout.addWidget(file_group)
+
+        # 2. Options & Quick-Select Row
+        opt_row = QHBoxLayout()
+        self.only_broken_cb = QCheckBox("Show broken / changed entries only")
+        self.only_broken_cb.setChecked(self._saved_only_broken)
+        self.only_broken_cb.toggled.connect(self._on_only_broken_toggled)
+
+        self.refresh_extinf_cb = QCheckBox("Also refresh #EXTINF artist/title metadata")
+        self.refresh_extinf_cb.setChecked(self._saved_refresh_extinf)
+        self.refresh_extinf_cb.setToolTip(
+            "Updates #EXTINF duration and Artist - Title lines for all valid tracks using current tags"
+        )
+        self.refresh_extinf_cb.toggled.connect(self._on_refresh_extinf_toggled)
+
+        self.format_badge = QLabel("")
+        self.format_badge.setStyleSheet("color: #666; font-size: 11px;")
+
+        opt_row.addWidget(self.only_broken_cb)
+        opt_row.addSpacing(12)
+        opt_row.addWidget(self.refresh_extinf_cb)
+        opt_row.addStretch()
+        opt_row.addWidget(self.format_badge)
+        layout.addLayout(opt_row)
+
+        quick_row = QHBoxLayout()
+        quick_row.setSpacing(6)
+        self.select_all_valid_btn = QPushButton("Check All Valid Matches")
+        self.select_all_valid_btn.setAutoDefault(False)
+        self.select_all_valid_btn.setToolTip(
+            "Check every broken entry that has a valid match in your library (Exact, Moved, and Fuzzy)"
+        )
+        self.select_all_valid_btn.setEnabled(False)
+        self.select_all_valid_btn.clicked.connect(self._check_all_valid_matches)
+
+        self.uncheck_all_btn = QPushButton("Uncheck All")
+        self.uncheck_all_btn.setAutoDefault(False)
+        self.uncheck_all_btn.setEnabled(False)
+        self.uncheck_all_btn.clicked.connect(self._uncheck_all_rows)
+
+        self.remove_missing_btn = QPushButton("Remove Missing")
+        self.remove_missing_btn.setAutoDefault(False)
+        self.remove_missing_btn.setToolTip(
+            "Mark all unmatched Missing entries for removal from the playlist"
+        )
+        self.remove_missing_btn.setEnabled(False)
+        self.remove_missing_btn.clicked.connect(lambda: self._set_missing_action("remove"))
+
+        self.keep_missing_btn = QPushButton("Keep Missing")
+        self.keep_missing_btn.setAutoDefault(False)
+        self.keep_missing_btn.setToolTip("Keep all unmatched Missing entries untouched")
+        self.keep_missing_btn.setEnabled(False)
+        self.keep_missing_btn.clicked.connect(lambda: self._set_missing_action("keep"))
+
+        quick_row.addWidget(self.select_all_valid_btn)
+        quick_row.addWidget(self.uncheck_all_btn)
+        quick_row.addSpacing(8)
+        quick_row.addWidget(self.remove_missing_btn)
+        quick_row.addWidget(self.keep_missing_btn)
+        quick_row.addStretch()
+        layout.addLayout(quick_row)
+
+        # 3. Review Table
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["Apply", "#", "Status", "Playlist Entry", "Matched Library Track / Action", "Info"]
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(30)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(0, 48)
+        self.table.setColumnWidth(1, 42)
+        self.table.setColumnWidth(2, 125)
+        self.table.setColumnWidth(5, 135)
+        layout.addWidget(self.table, 1)
+
+        # 4. Action Buttons
+        btn_row = QHBoxLayout()
+
+        self.refresh_extinf_only_btn = QPushButton("Refresh #EXTINF Only")
+        self.refresh_extinf_only_btn.setAutoDefault(False)
+        self.refresh_extinf_only_btn.setIcon(
+            ui_icon("view-refresh", QStyle.StandardPixmap.SP_BrowserReload)
+        )
+        self.refresh_extinf_only_btn.setToolTip(
+            "Update only the #EXTINF metadata lines for valid tracks without changing any file paths"
+        )
+        self.refresh_extinf_only_btn.setEnabled(False)
+        self.refresh_extinf_only_btn.clicked.connect(lambda: self._save(save_as=False, extinf_only=True))
+
+        btn_row.addWidget(self.refresh_extinf_only_btn)
+        btn_row.addStretch()
+
+        self.save_btn = QPushButton("Save Repaired Playlist")
+        self.save_btn.setAutoDefault(False)
+        self.save_btn.setIcon(ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton))
+        self.save_btn.setEnabled(False)
+        self.save_btn.clicked.connect(lambda: self._save(save_as=False, extinf_only=False))
+
+        self.save_as_btn = QPushButton("Save As...")
+        self.save_as_btn.setAutoDefault(False)
+        self.save_as_btn.setIcon(
+            ui_icon("document-save-as", QStyle.StandardPixmap.SP_DialogSaveButton)
+        )
+        self.save_as_btn.setEnabled(False)
+        self.save_as_btn.clicked.connect(lambda: self._save(save_as=True, extinf_only=False))
+
+        close_btn = QPushButton("Close")
+        close_btn.setAutoDefault(False)
+        close_btn.clicked.connect(self.reject)
+
+        btn_row.addWidget(self.save_btn)
+        btn_row.addWidget(self.save_as_btn)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        if initial_playlist_path and initial_playlist_path.is_file():
+            self.target_edit.setText(str(initial_playlist_path))
+            self.load_playlist(initial_playlist_path)
+
+    def _on_only_broken_toggled(self, checked: bool):
+        self._saved_only_broken = checked
+        self.settings.setValue("refresh_pl_only_broken", checked)
+        self._apply_row_visibility()
+
+    def _on_refresh_extinf_toggled(self, checked: bool):
+        if self.refresh_extinf_cb.isEnabled():
+            self._saved_refresh_extinf = checked
+            self.settings.setValue("refresh_pl_refresh_extinf", checked)
+        self._update_save_buttons()
+
+    def _stop_worker(self):
+        if self.worker is not None:
+            if self.worker.isRunning():
+                self.worker.wait(5000)
+            self.worker.deleteLater()
+            self.worker = None
+
+    def closeEvent(self, event):
+        self._stop_worker()
+        super().closeEvent(event)
+
+    def reject(self):
+        self._stop_worker()
+        super().reject()
+
+    def _pick_playlist_file(self):
+        last_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Playlist to Refresh / Repair",
+            last_dir,
+            "Playlists (*.m3u8 *.m3u);;All Files (*)",
+        )
+        if not path_str:
+            return
+        pl_path = Path(path_str)
+        self.settings.setValue("last_playlist_dir", str(pl_path.parent))
+        self.target_edit.setText(str(pl_path))
+        self.load_playlist(pl_path)
+
+    def _load_from_edit(self):
+        raw = self.target_edit.text().strip()
+        if not raw:
+            return
+        pl_path = Path(raw).expanduser()
+        if not pl_path.is_file():
+            QMessageBox.warning(self, "File Not Found", f"Playlist file not found:\n{pl_path}")
+            return
+        self.load_playlist(pl_path)
+
+    def load_playlist(self, playlist_path: Path):
+        if self.worker is not None and self.worker.isRunning():
+            return
+        self._stop_worker()
+        self.browse_btn.setEnabled(False)
+        self.rescan_btn.setEnabled(False)
+        self.save_btn.setEnabled(False)
+        self.save_as_btn.setEnabled(False)
+        self.refresh_extinf_only_btn.setEnabled(False)
+        self.select_all_valid_btn.setEnabled(False)
+        self.uncheck_all_btn.setEnabled(False)
+        self.remove_missing_btn.setEnabled(False)
+        self.keep_missing_btn.setEnabled(False)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+        self.summary_label.setText(
+            f"Analyzing <b>{html.escape(playlist_path.name)}</b> against "
+            f"<b>{len(self.library_tracks)}</b> library track(s)..."
+        )
+        self.worker = PlaylistRepairWorker(
+            playlist_path=playlist_path,
+            library_tracks=self.library_tracks,
+            move_map=self.move_map,
+            library_root=self.library_root,
+        )
+        self.worker.progress.connect(self._on_analysis_progress)
+        self.worker.finished_ok.connect(self._on_analysis_ok)
+        self.worker.failed.connect(self._on_analysis_failed)
+        self.worker.start()
+
+    def _on_analysis_progress(self, done: int, total: int):
+        self.progress_bar.setRange(0, max(1, total))
+        self.progress_bar.setValue(min(done, max(1, total)))
+
+    def _on_analysis_ok(self, playlist_path: Path, analysis: PlaylistRepairAnalysis):
+        self.browse_btn.setEnabled(True)
+        self.rescan_btn.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.source_path = playlist_path
+        self.analysis = analysis
+        self.format_badge.setText(f"Format: {analysis.format_description()}")
+        self.refresh_extinf_cb.blockSignals(True)
+        self.refresh_extinf_cb.setEnabled(analysis.has_extinf)
+        self.refresh_extinf_cb.setChecked(
+            self._saved_refresh_extinf if analysis.has_extinf else False
+        )
+        self.refresh_extinf_cb.blockSignals(False)
+        self._populate_table()
+
+    def _on_analysis_failed(self, err: str):
+        self.browse_btn.setEnabled(True)
+        self.rescan_btn.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.summary_label.setText(f"<span style='color:#c62828;'>Error: {html.escape(err)}</span>")
+        QMessageBox.critical(self, "Read Error", f"Could not analyze playlist:\n{err}")
+        self._update_save_buttons()
+
+    @staticmethod
+    def _format_entry_display(entry) -> str:
+        """Returns a clean, scannable label for a playlist entry (full path stays in tooltip)."""
+        norm = entry.raw_path.replace("\\", "/")
+        parts = [p for p in norm.split("/") if p]
+        short_path = "/".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else entry.raw_path)
+        if entry.extinf_line and "," in entry.extinf_line:
+            ext_disp = entry.extinf_line.split(",", 1)[1].strip()
+            if ext_disp:
+                return f"{ext_disp}   [{short_path}]"
+        return short_path
+
+    def _make_checkbox_cell(self, checked: bool, enabled: bool, row: int) -> tuple[QWidget, QCheckBox]:
+        wrap = QWidget()
+        lay = QHBoxLayout(wrap)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cb = QCheckBox()
+        cb.setChecked(checked)
+        cb.setEnabled(enabled)
+        if enabled:
+            cb.toggled.connect(lambda state, r=row: self._on_checkbox_toggled(r, state))
+        lay.addWidget(cb)
+        return wrap, cb
+
+    def _populate_table(self):
+        self._row_combos.clear()
+        self._row_checks.clear()
+        self._row_prev_combo_idx.clear()
+
+        if self.analysis is None:
+            self.table.setRowCount(0)
+            self._update_save_buttons()
+            return
+
+        entries = self.analysis.entries
+        ok_n = sum(1 for e in entries if e.status == "ok")
+        outdated_n = sum(1 for e in entries if e.status == "ok" and e.extinf_outdated)
+        exact_n = sum(1 for e in entries if e.status in {"moved_exact", "matched_high"})
+        fuzzy_n = sum(1 for e in entries if e.status == "matched_fuzzy")
+        miss_n = sum(1 for e in entries if e.status == "missing")
+
+        parts = [
+            f"<b>{html.escape(self.analysis.playlist_path.name)}</b>: <b>{len(entries)}</b> entries",
+            f"<span style='color:#2e7d32;'><b>{ok_n}</b> OK</span>",
+        ]
+        if outdated_n:
+            parts.append(f"<span style='color:#00796b;'><b>{outdated_n}</b> #EXTINF outdated</span>")
+        if exact_n:
+            parts.append(f"<span style='color:#1565c0;'><b>{exact_n}</b> exact/high</span>")
+        if fuzzy_n:
+            parts.append(f"<span style='color:#b46e00;'><b>{fuzzy_n}</b> fuzzy</span>")
+        if miss_n:
+            parts.append(f"<span style='color:#c62828;'><b>{miss_n}</b> missing</span>")
+        self.summary_label.setText(" · ".join(parts))
+
+        has_valid_matches = any(
+            e.status in {"moved_exact", "matched_high", "matched_fuzzy"} and bool(e.candidates)
+            for e in entries
+        )
+        has_broken = any(e.status != "ok" for e in entries)
+        self.select_all_valid_btn.setEnabled(has_valid_matches)
+        self.uncheck_all_btn.setEnabled(has_broken)
+        self.remove_missing_btn.setEnabled(miss_n > 0)
+        self.keep_missing_btn.setEnabled(miss_n > 0)
+
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
+        self._suppress_row_signals = True
+        try:
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(entries))
+            for row, entry in enumerate(entries):
+                is_ok = entry.status == "ok"
+                auto_check = entry.status in {"moved_exact", "matched_high"}
+                cb_wrap, cb = self._make_checkbox_cell(
+                    checked=auto_check, enabled=not is_ok, row=row
+                )
+                self.table.setCellWidget(row, 0, cb_wrap)
+                self._row_checks[row] = cb
+
+                num_item = QTableWidgetItem(str(entry.index))
+                num_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                num_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.table.setItem(row, 1, num_item)
+
+                row_tint: Optional[QColor] = None
+                if is_ok and entry.extinf_outdated:
+                    st_text, st_color = "#EXTINF Outdated", QColor(0, 121, 107)
+                    row_tint = QColor(0, 121, 107, 18)
+                elif is_ok:
+                    st_text, st_color = "OK", QColor(46, 125, 50)
+                elif entry.status == "moved_exact":
+                    st_text, st_color = "Moved (100%)", QColor(21, 101, 192)
+                    row_tint = QColor(21, 101, 192, 16)
+                elif entry.status == "matched_high":
+                    st_text, st_color = f"Exact ({int(entry.score * 100)}%)", QColor(46, 125, 50)
+                    row_tint = QColor(46, 125, 50, 16)
+                elif entry.status == "matched_fuzzy":
+                    st_text, st_color = f"Fuzzy ({int(entry.score * 100)}%)", QColor(180, 110, 0)
+                    row_tint = QColor(217, 119, 6, 22)
+                else:
+                    st_text, st_color = "Missing", QColor(198, 40, 40)
+                    row_tint = QColor(198, 40, 40, 20)
+
+                st_item = QTableWidgetItem(st_text)
+                st_item.setForeground(QBrush(st_color))
+                st_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.table.setItem(row, 2, st_item)
+
+                old_disp = self._format_entry_display(entry)
+                old_item = QTableWidgetItem(old_disp)
+                old_item.setToolTip(
+                    f"Path: {entry.raw_path}\n{entry.extinf_line}"
+                    if entry.extinf_line
+                    else f"Path: {entry.raw_path}"
+                )
+                old_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.table.setItem(row, 3, old_item)
+
+                if is_ok:
+                    if entry.matched_track is not None:
+                        mt = entry.matched_track
+                        if entry.extinf_outdated:
+                            old_lbl = (
+                                entry.extinf_line.split(",", 1)[1].strip()
+                                if entry.extinf_line and "," in entry.extinf_line
+                                else "(missing #EXTINF)"
+                            )
+                            new_lbl = f"{mt.artist} - {mt.title}" if mt.artist else mt.title
+                            lbl = f"{old_lbl}  →  {new_lbl}"
+                        else:
+                            lbl = f"{mt.artist} — {mt.title} [{mt.fmt}] ({mt.rel_path})"
+                    else:
+                        lbl = "— Valid on disk —"
+                    ok_item = QTableWidgetItem(lbl)
+                    ok_item.setToolTip(lbl)
+                    ok_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    self.table.setItem(row, 4, ok_item)
+                else:
+                    combo = QComboBox()
+                    combo.setSizeAdjustPolicy(
+                        QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+                    )
+                    combo.setMinimumContentsLength(18)
+                    for cand_trk, cand_sc in entry.candidates:
+                        pct = int(round(cand_sc * 100))
+                        lbl = f"[{pct}%] {cand_trk.artist} — {cand_trk.title} [{cand_trk.fmt}] ({cand_trk.rel_path})"
+                        combo.addItem(lbl, ("apply", cand_trk))
+                    keep_idx = combo.count()
+                    combo.addItem("Keep old path (no change)", ("keep", None))
+                    combo.addItem("Remove entry from playlist", ("remove", None))
+                    if self.library_tracks:
+                        combo.addItem("Pick from library...", ("__pick__", None))
+
+                    if entry.status == "missing" or not entry.candidates:
+                        combo.setCurrentIndex(keep_idx)
+                    else:
+                        combo.setCurrentIndex(0)
+
+                    self._row_prev_combo_idx[row] = combo.currentIndex()
+                    combo.activated.connect(
+                        lambda idx, r=row: self._on_combo_activated(r, idx)
+                    )
+                    self._row_combos[row] = combo
+                    self.table.setCellWidget(row, 4, combo)
+
+                info_item = QTableWidgetItem(entry.reason)
+                info_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.table.setItem(row, 5, info_item)
+
+                if row_tint is not None:
+                    tint_brush = QBrush(row_tint)
+                    for col_i in (1, 2, 3, 4, 5):
+                        it = self.table.item(row, col_i)
+                        if it is not None:
+                            it.setBackground(tint_brush)
+
+            # Apply visibility while updates are still paused
+            any_visible_changed = any(
+                (e.status != "ok") or e.extinf_outdated for e in entries
+            )
+            self.only_broken_cb.blockSignals(True)
+            if not any_visible_changed and len(entries) > 0:
+                self.only_broken_cb.setChecked(False)
+            else:
+                self.only_broken_cb.setChecked(self._saved_only_broken)
+            self.only_broken_cb.blockSignals(False)
+            hide_ok = self.only_broken_cb.isChecked()
+            for row, entry in enumerate(entries):
+                is_clean_ok = entry.status == "ok" and not entry.extinf_outdated
+                self.table.setRowHidden(row, hide_ok and is_clean_ok)
+        finally:
+            self._suppress_row_signals = False
+            self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
+
+        self._update_save_buttons()
+
+    def _apply_row_visibility(self):
+        if self.analysis is None:
+            return
+        self.table.setUpdatesEnabled(False)
+        try:
+            hide_ok = self.only_broken_cb.isChecked()
+            for row, entry in enumerate(self.analysis.entries):
+                is_clean_ok = entry.status == "ok" and not entry.extinf_outdated
+                self.table.setRowHidden(row, hide_ok and is_clean_ok)
+        finally:
+            self.table.setUpdatesEnabled(True)
+
+    def _on_checkbox_toggled(self, row: int, checked: bool):
+        if self._suppress_row_signals:
+            return
+        combo = self._row_combos.get(row)
+        cb = self._row_checks.get(row)
+        if combo is None or cb is None:
+            self._update_save_buttons()
+            return
+        data = combo.currentData()
+        if checked and isinstance(data, tuple) and data[0] == "keep":
+            # Checking a row currently set to "Keep old path": pick best candidate if available, else open library picker
+            first_data = combo.itemData(0) if combo.count() > 0 else None
+            if isinstance(first_data, tuple) and first_data[0] == "apply":
+                self._suppress_row_signals = True
+                try:
+                    combo.setCurrentIndex(0)
+                    self._row_prev_combo_idx[row] = 0
+                finally:
+                    self._suppress_row_signals = False
+            elif self.library_tracks:
+                self._open_picker_for_row(row)
+                return
+            else:
+                self._suppress_row_signals = True
+                try:
+                    cb.setChecked(False)
+                finally:
+                    self._suppress_row_signals = False
+        self._update_save_buttons()
+
+    def _open_picker_for_row(self, row: int):
+        combo = self._row_combos.get(row)
+        cb = self._row_checks.get(row)
+        if combo is None or cb is None:
+            return
+        entry = (
+            self.analysis.entries[row]
+            if self.analysis and row < len(self.analysis.entries)
+            else None
+        )
+        seed = Path(entry.raw_path).stem if entry else ""
+        picker = _LibraryTrackPickerDialog(self.library_tracks, initial_query=seed, parent=self)
+        self._suppress_row_signals = True
+        try:
+            if picker.exec() == QDialog.DialogCode.Accepted and picker.selected_track is not None:
+                picked = picker.selected_track
+                lbl = f"[Manual] {picked.artist} — {picked.title} [{picked.fmt}] ({picked.rel_path})"
+                combo.insertItem(0, lbl, ("apply", picked))
+                combo.setCurrentIndex(0)
+                self._row_prev_combo_idx[row] = 0
+                cb.setChecked(True)
+            else:
+                prev = self._row_prev_combo_idx.get(row, 0)
+                combo.setCurrentIndex(prev)
+                prev_data = combo.itemData(prev)
+                if not (isinstance(prev_data, tuple) and prev_data[0] in {"apply", "remove"}):
+                    cb.setChecked(False)
+        finally:
+            self._suppress_row_signals = False
+        self._update_save_buttons()
+
+    def _on_combo_activated(self, row: int, idx: int):
+        if self._suppress_row_signals:
+            return
+        combo = self._row_combos.get(row)
+        cb = self._row_checks.get(row)
+        if combo is None or cb is None:
+            return
+        data = combo.itemData(idx)
+        if not isinstance(data, tuple):
+            return
+        action, _trk = data
+        if action == "__pick__":
+            self._open_picker_for_row(row)
+            return
+
+        self._row_prev_combo_idx[row] = idx
+        self._suppress_row_signals = True
+        try:
+            cb.setChecked(action in {"apply", "remove"})
+        finally:
+            self._suppress_row_signals = False
+        self._update_save_buttons()
+
+    def _check_all_valid_matches(self):
+        if self.analysis is None:
+            return
+        self._suppress_row_signals = True
+        try:
+            for row, entry in enumerate(self.analysis.entries):
+                if entry.status not in {"moved_exact", "matched_high", "matched_fuzzy"}:
+                    continue
+                combo = self._row_combos.get(row)
+                cb = self._row_checks.get(row)
+                if combo is None or cb is None:
+                    continue
+                first_data = combo.itemData(0) if combo.count() > 0 else None
+                if isinstance(first_data, tuple) and first_data[0] == "apply":
+                    cur_data = combo.currentData()
+                    if not (isinstance(cur_data, tuple) and cur_data[0] == "apply"):
+                        combo.setCurrentIndex(0)
+                        self._row_prev_combo_idx[row] = 0
+                    cb.setChecked(True)
+        finally:
+            self._suppress_row_signals = False
+        self._update_save_buttons()
+
+    def _uncheck_all_rows(self):
+        if self.analysis is None:
+            return
+        self._suppress_row_signals = True
+        try:
+            for row, cb in self._row_checks.items():
+                if cb.isEnabled():
+                    cb.setChecked(False)
+        finally:
+            self._suppress_row_signals = False
+        self._update_save_buttons()
+
+    def _set_missing_action(self, target_action: str):
+        if self.analysis is None:
+            return
+        self._suppress_row_signals = True
+        try:
+            for row, entry in enumerate(self.analysis.entries):
+                if entry.status != "missing":
+                    continue
+                combo = self._row_combos.get(row)
+                cb = self._row_checks.get(row)
+                if combo is None or cb is None:
+                    continue
+                for i in range(combo.count()):
+                    d = combo.itemData(i)
+                    if isinstance(d, tuple) and d[0] == target_action:
+                        combo.setCurrentIndex(i)
+                        self._row_prev_combo_idx[row] = i
+                        cb.setChecked(target_action == "remove")
+                        break
+        finally:
+            self._suppress_row_signals = False
+        self._update_save_buttons()
+
+    def collect_decisions(self) -> dict[int, tuple[str, Optional[Track]]]:
+        """Returns {1-based entry_index: (action, Track|None)} for all rows."""
+        decisions: dict[int, tuple[str, Optional[Track]]] = {}
+        if self.analysis is None:
+            return decisions
+        for row, entry in enumerate(self.analysis.entries):
+            if entry.status == "ok":
+                decisions[entry.index] = ("keep", None)
+                continue
+            cb = self._row_checks.get(row)
+            combo = self._row_combos.get(row)
+            if cb is None or not cb.isChecked() or combo is None:
+                decisions[entry.index] = ("keep", None)
+                continue
+            data = combo.currentData()
+            if isinstance(data, tuple) and data[0] in {"apply", "remove"}:
+                decisions[entry.index] = data
+            else:
+                decisions[entry.index] = ("keep", None)
+        return decisions
+
+    def _pending_change_counts(self) -> tuple[int, int]:
+        """Returns (path_changes_count, extinf_outdated_count)."""
+        if self.analysis is None:
+            return 0, 0
+        decisions = self.collect_decisions()
+        path_changes = sum(1 for act, _ in decisions.values() if act in {"apply", "remove"})
+        ext_outdated = (
+            sum(1 for e in self.analysis.entries if e.status == "ok" and e.extinf_outdated)
+            if self.analysis.has_extinf
+            else 0
+        )
+        return path_changes, ext_outdated
+
+    def _update_save_buttons(self):
+        has_file = self.source_path is not None and self.analysis is not None
+        path_changes, ext_outdated = self._pending_change_counts()
+        ext_enabled = bool(
+            has_file and self.analysis is not None and self.analysis.has_extinf and self.refresh_extinf_cb.isChecked()
+        )
+        total_changes = path_changes + (ext_outdated if ext_enabled else 0)
+        self.save_btn.setText(
+            f"Save Repaired Playlist ({total_changes})"
+            if total_changes > 0
+            else "Save Repaired Playlist"
+        )
+        self.save_btn.setEnabled(has_file and (path_changes > 0 or (ext_enabled and ext_outdated > 0)))
+        self.save_as_btn.setEnabled(has_file)
+        self.refresh_extinf_only_btn.setText(
+            f"Refresh #EXTINF Only ({ext_outdated})"
+            if ext_outdated > 0
+            else "Refresh #EXTINF Only"
+        )
+        self.refresh_extinf_only_btn.setEnabled(
+            has_file and self.analysis is not None and self.analysis.has_extinf and ext_outdated > 0
+        )
+
+    def _save(self, save_as: bool = False, extinf_only: bool = False):
+        if self.source_path is None or self.analysis is None:
+            return
+        dest_path = self.source_path
+        if save_as:
+            suggested = str(
+                self.source_path.with_name(
+                    f"{self.source_path.stem}_repaired{self.source_path.suffix}"
+                )
+            )
+            path_str, _ = QFileDialog.getSaveFileName(
+                self,
+                "Save Repaired Playlist As",
+                suggested,
+                "M3U8 Playlist (*.m3u8);;M3U Playlist (*.m3u)",
+            )
+            if not path_str:
+                return
+            dest_path = Path(path_str)
+            if dest_path.suffix.lower() not in {".m3u", ".m3u8"}:
+                dest_path = dest_path.with_suffix(".m3u8")
+
+        if extinf_only:
+            decisions = {e.index: ("keep", None) for e in self.analysis.entries}
+            refresh_ext = True
+        else:
+            decisions = self.collect_decisions()
+            refresh_ext = self.refresh_extinf_cb.isChecked()
+
+        existed = dest_path.is_file()
+        before_bytes = dest_path.read_bytes() if existed else None
+
+        try:
+            stats = save_repaired_playlist(
+                source_path=self.source_path,
+                dest_path=dest_path,
+                analysis=self.analysis,
+                decisions=decisions,
+                refresh_extinf=refresh_ext,
+            )
+            after_bytes = dest_path.read_bytes()
+            if existed and before_bytes is not None and before_bytes != after_bytes:
+                self.file_overwritten.emit(dest_path, before_bytes, after_bytes)
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Error", f"Could not save playlist:\n{exc}")
+            return
+
+        self.last_saved_path = dest_path
+        parts = []
+        if stats["repaired"]:
+            parts.append(f"{stats['repaired']} path(s) repaired")
+        if stats["removed"]:
+            parts.append(f"{stats['removed']} removed")
+        if stats["refreshed_extinf"]:
+            parts.append(f"{stats['refreshed_extinf']} #EXTINF refreshed")
+        summary = ", ".join(parts) if parts else "No changes needed"
+        QMessageBox.information(
+            self,
+            "Playlist Saved",
+            f"Saved playlist to:\n{dest_path}\n\n{summary}.",
+        )
+        if not save_as:
+            self.load_playlist(dest_path)
 

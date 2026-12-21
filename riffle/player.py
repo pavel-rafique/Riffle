@@ -205,7 +205,7 @@ class PreviewPlayerBar(QFrame):
             _theme_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay)
         )
         self.play_btn.setToolTip("Play / Pause (Space)")
-        self.play_btn.clicked.connect(self.toggle_play_pause)
+        self.play_btn.clicked.connect(self.play_requested.emit)
 
         self.next_btn = QToolButton()
         self.next_btn.setIcon(
@@ -276,6 +276,19 @@ class PreviewPlayerBar(QFrame):
         self.vol_slider.setValue(clamped_vol)
         self.vol_slider.valueChanged.connect(self._on_volume_changed)
 
+        for ctrl in (
+            self.prev_btn,
+            self.play_btn,
+            self.next_btn,
+            self.stop_btn,
+            self.seek_slider,
+            self.rg_btn,
+            self.auto_next_btn,
+            self.mute_btn,
+            self.vol_slider,
+        ):
+            ctrl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
         layout.addWidget(self.prev_btn)
         layout.addWidget(self.play_btn)
         layout.addWidget(self.next_btn)
@@ -321,11 +334,17 @@ class PreviewPlayerBar(QFrame):
         self.player.setSource(QUrl.fromLocalFile(track.abs_path))
         self.player.play()
 
+    def is_playing(self) -> bool:
+        return (
+            self.player is not None
+            and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        )
+
     def toggle_play_pause(self):
         if self.current_track is None or self.player is None:
             self.play_requested.emit()
             return
-        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+        if self.is_playing():
             self.player.pause()
         else:
             self.player.play()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 
 from PyQt6.QtCore import (
     QSize,
@@ -52,25 +53,52 @@ class CrateTreeWidget(QTreeWidget):
 
     reordered = pyqtSignal()
     tracks_dropped = pyqtSignal(list, int)  # (abs_paths, insert_row; -1 = append)
+    playlist_files_dropped = pyqtSignal(list)  # list[Path] (.m3u / .m3u8)
 
     def minimumSizeHint(self) -> QSize:
         return QSize(80, 44)
 
+    @staticmethod
+    def _extract_playlist_paths(mime_data) -> list[Path]:
+        if mime_data is None or not mime_data.hasUrls():
+            return []
+        valid: list[Path] = []
+        for url in mime_data.urls():
+            if not url.isLocalFile():
+                continue
+            p = Path(url.toLocalFile())
+            try:
+                if p.is_file() and p.suffix.lower() in {".m3u", ".m3u8"}:
+                    valid.append(p)
+            except OSError:
+                continue
+        return valid
+
     def dragEnterEvent(self, event: QDragEnterEvent):
-        if event.mimeData().hasFormat(RIFFLE_TRACKS_MIME):
+        if event.mimeData().hasFormat(RIFFLE_TRACKS_MIME) or self._extract_playlist_paths(
+            event.mimeData()
+        ):
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
             return
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event):
-        if event.mimeData().hasFormat(RIFFLE_TRACKS_MIME):
+        if event.mimeData().hasFormat(RIFFLE_TRACKS_MIME) or self._extract_playlist_paths(
+            event.mimeData()
+        ):
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
             return
         super().dragMoveEvent(event)
 
     def dropEvent(self, event):
+        pl_paths = self._extract_playlist_paths(event.mimeData())
+        if pl_paths:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            self.playlist_files_dropped.emit(pl_paths)
+            return
         if event.mimeData().hasFormat(RIFFLE_TRACKS_MIME):
             try:
                 raw = bytes(event.mimeData().data(RIFFLE_TRACKS_MIME)).decode("utf-8")
@@ -112,6 +140,8 @@ class CratePanel(QFrame):
     load_playlist_requested = pyqtSignal()
     import_spotify_requested = pyqtSignal()
     detach_loaded_playlist_requested = pyqtSignal()
+    show_in_main_list_requested = pyqtSignal(object)  # Track
+    allow_duplicates_changed = pyqtSignal(bool)
     crate_mutated = pyqtSignal(str, list, list)  # (label, before_tracks, after_tracks)
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -171,6 +201,20 @@ class CratePanel(QFrame):
         self.move_crate_act.setIcon(make_move_icon())
         self.move_crate_act.triggered.connect(self.move_requested.emit)
 
+        self.show_in_main_act = QAction("Show Selected in Main List\tCtrl+M", crate_menu)
+        self.show_in_main_act.setIcon(
+            ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView)
+        )
+        self.show_in_main_act.triggered.connect(self._emit_show_selected_in_main)
+
+        self.allow_duplicates_act = QAction("Allow Duplicates in Crate", crate_menu)
+        self.allow_duplicates_act.setCheckable(True)
+        self.allow_duplicates_act.setChecked(False)
+        self.allow_duplicates_act.setToolTip(
+            "When unchecked, songs already in The Crate are skipped when adding or dragging"
+        )
+        self.allow_duplicates_act.toggled.connect(self.allow_duplicates_changed.emit)
+
         crate_menu.addAction(self.load_file_act)
         crate_menu.addAction(self.load_spotify_act)
         crate_menu.addSeparator()
@@ -179,6 +223,10 @@ class CratePanel(QFrame):
         crate_menu.addSeparator()
         crate_menu.addAction(self.copy_crate_act)
         crate_menu.addAction(self.move_crate_act)
+        crate_menu.addSeparator()
+        crate_menu.addAction(self.show_in_main_act)
+        crate_menu.addSeparator()
+        crate_menu.addAction(self.allow_duplicates_act)
 
         self.crate_actions_btn.setMenu(crate_menu)
         # Keep alias for backwards compatibility
@@ -241,6 +289,8 @@ class CratePanel(QFrame):
 
         self.tree.itemDoubleClicked.connect(self._on_item_double_clicked)
         self.tree.reordered.connect(self._on_reordered)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._show_item_context_menu)
         layout.addWidget(self.tree, 1)
 
         ord_row = QHBoxLayout()
@@ -382,21 +432,47 @@ class CratePanel(QFrame):
     def count(self) -> int:
         return self.tree.topLevelItemCount()
 
+    def allow_duplicates(self) -> bool:
+        return self.allow_duplicates_act.isChecked()
+
+    def set_allow_duplicates(self, enabled: bool):
+        self.allow_duplicates_act.blockSignals(True)
+        self.allow_duplicates_act.setChecked(bool(enabled))
+        self.allow_duplicates_act.blockSignals(False)
+
+    @staticmethod
+    def _norm_track_key(abs_path: str) -> str:
+        return os.path.normcase(os.path.normpath(abs_path))
+
     def add_tracks(
         self,
         new_tracks: list[Track],
         undo_label: str = "",
         insert_at: int = -1,
+        allow_duplicates_override: Optional[bool] = None,
     ) -> tuple[int, int]:
-        """Adds tracks to The Crate (duplicates are allowed; optional insert_at row)."""
+        """Adds tracks to The Crate (respects Allow Duplicates menu toggle; optional insert_at row)."""
         if not new_tracks:
             return 0, 0
         before = self.tracks()
+        allow_dups = (
+            self.allow_duplicates()
+            if allow_duplicates_override is None
+            else bool(allow_duplicates_override)
+        )
+        existing_keys = set() if allow_dups else {self._norm_track_key(t.abs_path) for t in before}
         base_num = self.tree.topLevelItemCount()
         added = 0
+        skipped = 0
         use_insert = 0 <= insert_at < base_num
         pos = insert_at
         for track in new_tracks:
+            key = self._norm_track_key(track.abs_path) if not allow_dups else ""
+            if not allow_dups and key in existing_keys:
+                skipped += 1
+                continue
+            if not allow_dups:
+                existing_keys.add(key)
             added += 1
             item = self._make_item(base_num + added, track)
             if use_insert:
@@ -404,13 +480,13 @@ class CratePanel(QFrame):
                 pos += 1
             else:
                 self.tree.addTopLevelItem(item)
-        if use_insert:
+        if use_insert and added:
             self._renumber_rows()
         if added:
             lbl = undo_label or f"Add {added} song(s) to Crate"
             self._emit_mutation(lbl, before)
             self.changed.emit()
-        return added, 0
+        return added, skipped
 
     def remove_by_paths(self, abs_paths: set[str]):
         if not abs_paths:
@@ -539,6 +615,69 @@ class CratePanel(QFrame):
         self._emit_mutation("Reorder Crate", before)
         self.changed.emit()
 
+    def _emit_show_selected_in_main(self):
+        cur = self.tree.currentItem()
+        if cur is not None and cur.isSelected():
+            item = cur
+        else:
+            sel = self.tree.selectedItems()
+            item = sel[0] if sel else cur
+        if item is None:
+            return
+        trk = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(trk, Track):
+            self.show_in_main_list_requested.emit(trk)
+
+    def _show_item_context_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        if item is not None and not item.isSelected():
+            self.tree.clearSelection()
+            item.setSelected(True)
+            self.tree.setCurrentItem(item)
+        sel = self.tree.selectedItems()
+        active_item = item or (sel[0] if sel else self.tree.currentItem())
+        trk = (
+            active_item.data(0, Qt.ItemDataRole.UserRole)
+            if active_item is not None
+            else None
+        )
+        if not isinstance(trk, Track):
+            return
+
+        menu = QMenu(self)
+        show_act = QAction("Show in Main List\tCtrl+M", menu)
+        show_act.setIcon(
+            ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView)
+        )
+        show_act.triggered.connect(lambda: self.show_in_main_list_requested.emit(trk))
+        menu.addAction(show_act)
+
+        play_act = QAction("Play in Preview", menu)
+        play_act.setIcon(
+            ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay)
+        )
+        play_act.triggered.connect(lambda: self.play_requested.emit(trk))
+        menu.addAction(play_act)
+
+        menu.addSeparator()
+        up_act = QAction("Move Up", menu)
+        up_act.setIcon(ui_icon("go-up", QStyle.StandardPixmap.SP_ArrowUp))
+        up_act.triggered.connect(lambda: self._move_selected(-1))
+        menu.addAction(up_act)
+
+        down_act = QAction("Move Down", menu)
+        down_act.setIcon(ui_icon("go-down", QStyle.StandardPixmap.SP_ArrowDown))
+        down_act.triggered.connect(lambda: self._move_selected(1))
+        menu.addAction(down_act)
+
+        menu.addSeparator()
+        rem_act = QAction("Remove from Crate\tDel", menu)
+        rem_act.setIcon(ui_icon("list-remove", QStyle.StandardPixmap.SP_TrashIcon))
+        rem_act.triggered.connect(self.remove_selected)
+        menu.addAction(rem_act)
+
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
     def _on_item_double_clicked(self, item: QTreeWidgetItem, _column: int):
         trk = item.data(0, Qt.ItemDataRole.UserRole)
         if isinstance(trk, Track):
@@ -551,6 +690,7 @@ class CratePanel(QFrame):
         self.move_crate_act.setEnabled(has_items)
         self.save_pl_act.setEnabled(has_items)
         self.upd_pl_act.setEnabled(has_items)
+        self.show_in_main_act.setEnabled(has_items)
         if not trks:
             self.summary_label.setText("Crate is empty.")
             return

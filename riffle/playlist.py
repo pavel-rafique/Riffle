@@ -1,10 +1,19 @@
+import difflib
 import os
 import re
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from riffle.scanner import Track, read_track_metadata
+from riffle.spotify import (
+    _artist_tokens,
+    _primary_artist,
+    _quality_rank,
+    normalize_core_title,
+    normalize_match_text,
+)
 
 
 def resolve_separator(custom_prefix: str, separator_mode: str) -> str:
@@ -278,14 +287,70 @@ def _choose_base_root(filepath: Path, preferred_roots: list[Optional[Path]]) -> 
     return resolved.parent
 
 
+def _resolve_foreign_path_under_base(
+    entry_posix: str,
+    common_prefix: str,
+    base_dir: Path,
+) -> Optional[Path]:
+    """Resolves a foreign/external playlist path against a local base folder without scanning."""
+    try:
+        if not base_dir.is_dir():
+            return None
+        base_resolved = base_dir.resolve()
+    except OSError:
+        return None
+
+    clean_posix = _collapse_posix_slashes(entry_posix.strip().replace("\\", "/"))
+    parts = [p for p in clean_posix.split("/") if p and p != "."]
+    if not parts:
+        return None
+
+    # Build candidate relative paths from most-specific to least-specific
+    cand_rels: list[str] = []
+    seen: set[str] = set()
+
+    def _add_rel(rel: str):
+        r = rel.lstrip("/")
+        if not r or r in seen:
+            return
+        seen.add(r)
+        cand_rels.append(r)
+
+    # 1. Strip detected common prefix first (e.g. /storage/emulated/0/Music -> Artist/Album/Song.flac)
+    if common_prefix:
+        _add_rel(_strip_prefix_from_posix(clean_posix, common_prefix))
+
+    # 2. Progressive suffix paths (handles single-artist playlists or deeper prefixes)
+    start_i = 1 if (parts[0].endswith(":") or clean_posix.startswith("/")) else 0
+    for i in range(start_i, len(parts)):
+        _add_rel("/".join(parts[i:]))
+
+    # Prefer longer (more specific) relative matches first
+    cand_rels.sort(key=lambda s: (s.count("/"), len(s)), reverse=True)
+
+    for rel in cand_rels:
+        cand_p = base_resolved / rel
+        try:
+            if cand_p.is_file():
+                return cand_p.resolve()
+        except OSError:
+            continue
+    return None
+
+
 def load_playlist_tracks_standalone(
     playlist_path: Path,
     library_tracks: Optional[list[Track]] = None,
     library_root: Optional[Path] = None,
+    fallback_base_dir: Optional[Path] = None,
+    resolution_info: Optional[dict] = None,
 ) -> tuple[list[Track], int, int]:
     """Loads tracks from any .m3u/.m3u8 independently of whether a library is scanned.
 
     Returns (tracks, resolved_from_disk_count, offline_placeholder_count).
+    If `fallback_base_dir` is provided, foreign/external paths (e.g. /storage/emulated/0/Music/...)
+    are resolved against it in O(1) per track without requiring a library scan, and `resolution_info`
+    (when passed) is populated with remapping details.
     """
     lines, _, _ = _read_existing_playlist_lines(playlist_path)
     paired_entries: list[tuple[str, Optional[str]]] = []
@@ -327,11 +392,20 @@ def load_playlist_tracks_standalone(
         except OSError:
             common_dir = None
 
-    preferred_roots = [library_root, common_dir, playlist_dir]
+    valid_fallback_base: Optional[Path] = None
+    if fallback_base_dir is not None:
+        try:
+            if fallback_base_dir.is_dir():
+                valid_fallback_base = fallback_base_dir.resolve()
+        except OSError:
+            valid_fallback_base = None
+
+    preferred_roots = [library_root, valid_fallback_base, common_dir, playlist_dir]
 
     result: list[Track] = []
     disk_count = 0
     offline_count = 0
+    remapped_count = 0
 
     for raw_entry, extinf_line in paired_entries:
         entry_posix = raw_entry.replace("\\", "/")
@@ -387,6 +461,20 @@ def load_playlist_tracks_standalone(
             except Exception:
                 pass
 
+        # 2b. Zero-scan foreign prefix fallback against local music folder
+        if valid_fallback_base is not None:
+            remapped_path = _resolve_foreign_path_under_base(
+                entry_posix, common_prefix, valid_fallback_base
+            )
+            if remapped_path is not None:
+                try:
+                    result.append(read_track_metadata(remapped_path, valid_fallback_base))
+                    disk_count += 1
+                    remapped_count += 1
+                    continue
+                except Exception:
+                    pass
+
         # 3. Fallback: editable offline/external-device entry with common_prefix stripped from rel_path
         dur_sec, artist, title = (0, "", "")
         if extinf_line:
@@ -427,6 +515,13 @@ def load_playlist_tracks_standalone(
             )
         )
         offline_count += 1
+
+    if resolution_info is not None:
+        resolution_info["remapped_count"] = remapped_count
+        resolution_info["base_dir"] = (
+            str(valid_fallback_base) if (valid_fallback_base and remapped_count > 0) else ""
+        )
+        resolution_info["foreign_prefix"] = common_prefix
 
     return result, disk_count, offline_count
 
@@ -728,7 +823,11 @@ def append_to_playlist(
 
 
 def _is_absolute_entry(path_posix: str) -> bool:
-    return path_posix.startswith("/") or bool(re.match(r"^[A-Za-z]:/", path_posix))
+    return (
+        path_posix.startswith("/")
+        or bool(re.match(r"^[A-Za-z]:/", path_posix))
+        or bool(re.match(r"^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}/", path_posix))
+    )
 
 
 def _collapse_posix_slashes(path_posix: str) -> str:
@@ -947,4 +1046,824 @@ def save_rewritten_playlist(
             except OSError:
                 pass
         raise
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# Playlist Path Refresh & Repair Engine (4-Tier Matcher + Atomic Writer)
+# ---------------------------------------------------------------------------
+
+_LEADING_TRACK_NUM_RE = re.compile(
+    r"^\s*(?:(?:disc|cd)\s*\d+\s*[-_.\s]+)?(?:\d{1,2}\s*[-_]\s*)?\d{1,3}\s*(?:[-._)]|\s+)\s*",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class PlaylistRepairEntry:
+    index: int  # 1-based track entry index in the playlist
+    raw_path: str
+    extinf_line: Optional[str]
+    status: str  # "ok", "moved_exact", "matched_high", "matched_fuzzy", "missing"
+    matched_track: Optional[Track]
+    score: float
+    candidates: list[tuple[Track, float]] = field(default_factory=list)
+    reason: str = ""
+    extinf_outdated: bool = False
+
+
+@dataclass
+class PlaylistRepairAnalysis:
+    playlist_path: Path
+    entries: list[PlaylistRepairEntry]
+    path_style: str  # "absolute", "custom_prefix", "relative_to_file", "relative_to_library"
+    prefix: str
+    separator: str
+    use_crlf: bool
+    has_extinf: bool
+    library_root: Optional[Path] = None
+
+    def format_description(self) -> str:
+        sep_disp = self.separator if self.separator in {"/", "\\"} else "/"
+        eol_disp = "CRLF" if self.use_crlf else "LF"
+        ext_disp = " · #EXTINF" if self.has_extinf else ""
+        if self.path_style == "absolute":
+            return f"Absolute paths ({sep_disp}) · {eol_disp}{ext_disp}"
+        if self.path_style == "custom_prefix":
+            return f"Prefix: {self.prefix} ({sep_disp}) · {eol_disp}{ext_disp}"
+        if self.path_style == "relative_to_file":
+            return f"Relative to playlist ({sep_disp}) · {eol_disp}{ext_disp}"
+        return f"Relative to library ({sep_disp}) · {eol_disp}{ext_disp}"
+
+
+def _extract_path_hints(raw_path: str) -> dict:
+    """Extracts filename stem, extension, title/artist guesses, and parent folders from a raw entry."""
+    norm_posix = _collapse_posix_slashes(raw_path.strip().replace("\\", "/"))
+    parts = [p for p in norm_posix.split("/") if p and p != "."]
+    filename = parts[-1] if parts else norm_posix
+    p_name = Path(filename)
+    stem = p_name.stem
+    ext = p_name.suffix.lstrip(".").lower()
+
+    parent_dir = parts[-2] if len(parts) >= 2 else ""
+    grandparent_dir = parts[-3] if len(parts) >= 3 else ""
+    # Skip generic root-like folder names
+    if parent_dir.endswith(":") or parent_dir.lower() in {"music", "audio", "songs", "tracks", "downloads"}:
+        parent_dir = ""
+    if grandparent_dir.endswith(":") or grandparent_dir.lower() in {"music", "audio", "songs", "tracks", "downloads", "home", "users"}:
+        grandparent_dir = ""
+
+    cleaned_stem = _LEADING_TRACK_NUM_RE.sub("", stem).strip() or stem.strip()
+    stem_parts = [seg.strip() for seg in cleaned_stem.split(" - ") if seg.strip()]
+
+    title_guesses: list[str] = []
+    artist_guesses: list[str] = []
+    if len(stem_parts) >= 2:
+        # Support both "Title - Artist" (Riffle Tag->File default) and "Artist - Title"
+        title_guesses.append(stem_parts[0])
+        title_guesses.append(stem_parts[-1])
+        artist_guesses.append(stem_parts[-1])
+        artist_guesses.append(stem_parts[0])
+        if len(stem_parts) >= 3:
+            title_guesses.append(stem_parts[1])
+    elif cleaned_stem:
+        title_guesses.append(cleaned_stem)
+
+    if grandparent_dir:
+        artist_guesses.append(grandparent_dir)
+
+    return {
+        "filename": filename.lower(),
+        "stem": stem.lower(),
+        "ext": ext,
+        "parent_dir": parent_dir,
+        "grandparent_dir": grandparent_dir,
+        "title_guesses": title_guesses,
+        "artist_guesses": artist_guesses,
+    }
+
+
+@dataclass(slots=True)
+class _IndexedTrack:
+    track: Track
+    title_norm: str
+    title_tokens: frozenset[str]
+    artists: tuple[tuple[str, str, frozenset[str]], ...]  # (full_norm, prim_norm, tokens)
+    album_norm: str
+    ext: str
+    quality: tuple[int, int, int]
+
+
+def _build_indexed_tracks(
+    library_tracks: list[Track],
+) -> tuple[list[_IndexedTrack], dict[str, list[int]], dict[str, list[int]]]:
+    """Precomputes normalized text & inverted token indices once per library scan."""
+    indexed: list[_IndexedTrack] = []
+    by_title_norm: dict[str, list[int]] = defaultdict(list)
+    by_token: dict[str, list[int]] = defaultdict(list)
+
+    for idx, trk in enumerate(library_tracks):
+        t_norm = normalize_core_title(trk.title) or normalize_match_text(trk.title)
+        t_toks = frozenset(tok for tok in t_norm.split() if len(tok) >= 2)
+
+        art_entries: list[tuple[str, str, frozenset[str]]] = []
+        all_art_toks: set[str] = set()
+        for raw_a in (trk.artist, trk.album_artist):
+            if not raw_a:
+                continue
+            a_full = normalize_match_text(raw_a)
+            if not a_full:
+                continue
+            a_prim = _primary_artist(raw_a)
+            a_toks = frozenset(_artist_tokens(raw_a))
+            art_entries.append((a_full, a_prim, a_toks))
+            all_art_toks.update(a_toks)
+
+        alb_norm = normalize_match_text(trk.album) if trk.album else ""
+        ext = Path(trk.abs_path).suffix.lstrip(".").lower()
+
+        indexed.append(
+            _IndexedTrack(
+                track=trk,
+                title_norm=t_norm,
+                title_tokens=t_toks,
+                artists=tuple(art_entries),
+                album_norm=alb_norm,
+                ext=ext,
+                quality=_quality_rank(trk),
+            )
+        )
+        if t_norm:
+            by_title_norm[t_norm].append(idx)
+        for tok in t_toks | all_art_toks:
+            by_token[tok].append(idx)
+
+    return indexed, by_title_norm, by_token
+
+
+def _prepare_query_hints(
+    hints: dict,
+    ext_title: str,
+    ext_artist: str,
+) -> tuple[list[str], list[tuple[str, str, frozenset[str]]], str, set[str]]:
+    """Precomputes normalized title/artist/album query hints once per broken entry."""
+    title_queries: list[str] = []
+    query_tokens: set[str] = set()
+    if ext_title:
+        t_norm = normalize_core_title(ext_title) or normalize_match_text(ext_title)
+        if t_norm:
+            title_queries.append(t_norm)
+            query_tokens.update(tok for tok in t_norm.split() if len(tok) >= 2)
+    for g in hints["title_guesses"]:
+        g_norm = normalize_core_title(g) or normalize_match_text(g)
+        if g_norm and g_norm not in title_queries:
+            title_queries.append(g_norm)
+            query_tokens.update(tok for tok in g_norm.split() if len(tok) >= 2)
+
+    artist_queries: list[tuple[str, str, frozenset[str]]] = []
+    seen_aq: set[str] = set()
+    for aq in ([ext_artist] if ext_artist else []) + list(hints["artist_guesses"]):
+        if not aq:
+            continue
+        aq_full = normalize_match_text(aq)
+        if not aq_full or aq_full in seen_aq:
+            continue
+        seen_aq.add(aq_full)
+        aq_prim = _primary_artist(aq)
+        aq_toks = frozenset(_artist_tokens(aq))
+        artist_queries.append((aq_full, aq_prim, aq_toks))
+        query_tokens.update(aq_toks)
+
+    parent_norm = normalize_match_text(hints["parent_dir"]) if hints["parent_dir"] else ""
+    return title_queries, artist_queries, parent_norm, query_tokens
+
+
+def _score_indexed_candidate(
+    title_queries: list[str],
+    artist_queries: list[tuple[str, str, frozenset[str]]],
+    parent_norm: str,
+    old_ext: str,
+    ext_dur: int,
+    cand: _IndexedTrack,
+) -> float:
+    """Scores how well a pre-indexed library Track matches pre-normalized query hints (0.0 - 1.0)."""
+    loc_title = cand.title_norm
+    if not loc_title or not title_queries:
+        return 0.0
+
+    title_sim = 0.0
+    for q in title_queries:
+        if q == loc_title:
+            title_sim = 1.0
+            break
+        sm = difflib.SequenceMatcher(None, q, loc_title)
+        if sm.quick_ratio() <= title_sim:
+            continue
+        sim = sm.ratio()
+        if sim > title_sim:
+            title_sim = sim
+
+    if not artist_queries or not cand.artists:
+        artist_sim = 0.45
+    else:
+        artist_sim = 0.0
+        for aq_full, aq_prim, aq_toks in artist_queries:
+            for la_full, la_prim, la_toks in cand.artists:
+                if aq_full == la_full or (aq_prim and aq_prim == la_prim):
+                    artist_sim = 1.0
+                    break
+                tok_ov = (
+                    len(aq_toks & la_toks) / max(1, min(len(aq_toks), len(la_toks)))
+                    if aq_toks and la_toks
+                    else 0.0
+                )
+                cand_a_sim = tok_ov * 0.92
+                if cand_a_sim < 0.95:
+                    sm_full = difflib.SequenceMatcher(None, aq_full, la_full)
+                    if sm_full.quick_ratio() > cand_a_sim:
+                        cand_a_sim = max(cand_a_sim, sm_full.ratio())
+                    if aq_prim and la_prim:
+                        sm_prim = difflib.SequenceMatcher(None, aq_prim, la_prim)
+                        if sm_prim.quick_ratio() > cand_a_sim:
+                            cand_a_sim = max(cand_a_sim, sm_prim.ratio())
+                if cand_a_sim > artist_sim:
+                    artist_sim = cand_a_sim
+            if artist_sim >= 1.0:
+                break
+
+    if parent_norm and cand.album_norm:
+        if (
+            parent_norm == cand.album_norm
+            or parent_norm in cand.album_norm
+            or cand.album_norm in parent_norm
+        ):
+            album_sim = 1.0
+        else:
+            album_sim = difflib.SequenceMatcher(None, parent_norm, cand.album_norm).ratio()
+    else:
+        album_sim = 0.35
+
+    dur_adj = 0.0
+    cand_dur = cand.track.duration
+    if ext_dur > 0 and cand_dur > 0:
+        diff = abs(ext_dur - cand_dur)
+        if diff <= 3:
+            dur_adj = 0.12
+        elif diff <= 8:
+            dur_adj = 0.07
+        elif diff <= 20:
+            dur_adj = 0.0
+        elif diff > 30:
+            dur_adj = -0.12
+    else:
+        dur_adj = 0.03
+
+    ext_bonus = 0.03 if (old_ext and cand.ext and old_ext == cand.ext) else 0.0
+    score = 0.50 * title_sim + 0.28 * artist_sim + 0.10 * album_sim + dur_adj + ext_bonus
+    return max(0.0, min(1.0, score))
+
+
+def _detect_repair_path_style(
+    playlist_path: Path,
+    raw_entries: list[str],
+    library_tracks: list[Track],
+    library_root: Optional[Path],
+) -> tuple[str, str, str, bool, bool]:
+    """Detects (path_style, prefix, separator, use_crlf, has_extinf) for a playlist."""
+    settings = detect_playlist_settings(playlist_path, library_tracks)
+    prefix = str(settings.get("prefix") or "").strip()
+    sep = str(settings.get("separator") or "auto")
+    use_crlf = bool(settings.get("use_crlf", False))
+    has_extinf = bool(settings.get("use_extinf", False))
+    rel_to_file = bool(settings.get("relative_to_file", False))
+
+    if rel_to_file:
+        return "relative_to_file", "", sep, use_crlf, has_extinf
+
+    lib_root_resolved = library_root.resolve() if library_root and library_root.exists() else None
+    lib_root_norm = _normalize_for_match(lib_root_resolved.as_posix()).rstrip("/") if lib_root_resolved else ""
+
+    any_abs = any(
+        _is_absolute_entry(_collapse_posix_slashes(e.strip().replace("\\", "/")))
+        for e in raw_entries
+    )
+
+    if prefix:
+        pref_norm = _normalize_for_match(prefix).rstrip("/")
+        if lib_root_norm and pref_norm == lib_root_norm:
+            return "absolute", str(lib_root_resolved), sep, use_crlf, has_extinf
+        if lib_root_norm and pref_norm.startswith(lib_root_norm + "/"):
+            # Common prefix was a subfolder inside library_root (e.g. single-artist playlist)
+            return "absolute", str(lib_root_resolved), sep, use_crlf, has_extinf
+        return "custom_prefix", prefix, sep, use_crlf, has_extinf
+
+    if any_abs:
+        if lib_root_resolved is not None:
+            return "absolute", str(lib_root_resolved), sep, use_crlf, has_extinf
+        return "absolute", "", sep, use_crlf, has_extinf
+
+    return "relative_to_library", "", sep, use_crlf, has_extinf
+
+
+def format_repaired_track_path(track: Track, analysis: PlaylistRepairAnalysis) -> str:
+    """Formats a matched library Track using the playlist's detected path style."""
+    if analysis.path_style == "relative_to_file":
+        return format_track_path(
+            track,
+            custom_prefix="",
+            separator_mode=analysis.separator,
+            relative_to_dir=analysis.playlist_path.parent.resolve(),
+        )
+    if analysis.path_style == "absolute":
+        if analysis.prefix:
+            return format_track_path(
+                track,
+                custom_prefix=analysis.prefix,
+                separator_mode=analysis.separator,
+            )
+        sep = resolve_separator(track.abs_path, analysis.separator)
+        return track.abs_path.replace("/", sep).replace("\\", sep)
+    if analysis.path_style == "custom_prefix":
+        return format_track_path(
+            track,
+            custom_prefix=analysis.prefix,
+            separator_mode=analysis.separator,
+        )
+    return format_track_path(
+        track,
+        custom_prefix="",
+        separator_mode=analysis.separator,
+    )
+
+
+def analyze_playlist_repair(
+    playlist_path: Path,
+    library_tracks: list[Track],
+    move_map: Optional[dict[str, str]] = None,
+    library_root: Optional[Path] = None,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> PlaylistRepairAnalysis:
+    """Analyzes every entry in an existing .m3u/.m3u8 using a 4-tier relinking strategy."""
+    lines, _, _ = _read_existing_playlist_lines(playlist_path)
+    paired_entries: list[tuple[str, Optional[str]]] = []
+    pending_extinf: Optional[str] = None
+    for ln in lines:
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#EXTINF:"):
+            pending_extinf = stripped
+            continue
+        if stripped.startswith("#"):
+            continue
+        paired_entries.append((stripped, pending_extinf))
+        pending_extinf = None
+
+    raw_only = [raw_e for raw_e, _ in paired_entries]
+    path_style, prefix, sep, use_crlf, has_extinf = _detect_repair_path_style(
+        playlist_path, raw_only, library_tracks, library_root
+    )
+
+    # Index scanned library tracks in O(N)
+    by_abs: dict[str, Track] = {}
+    by_rel: dict[str, Track] = {}
+    by_name: dict[str, list[tuple[str, Track]]] = defaultdict(list)
+    by_stem: dict[str, list[Track]] = defaultdict(list)
+    track_idx_by_abs: dict[str, int] = {}
+    for t_i, trk in enumerate(library_tracks):
+        abs_norm = _normalize_for_match(trk.abs_path)
+        rel_norm = _normalize_for_match(trk.rel_path)
+        bname = _basename_key(rel_norm)
+        by_abs[abs_norm] = trk
+        by_rel[rel_norm] = trk
+        track_idx_by_abs[abs_norm] = t_i
+        by_name[bname].append((rel_norm, trk))
+        by_stem[Path(bname).stem.lower()].append(trk)
+    for bname in by_name:
+        by_name[bname].sort(key=lambda pair: len(pair[0]), reverse=True)
+
+    # Lazily build normalized fuzzy index only if any entry actually needs Tier 3/4 scoring
+    indexed_tracks: Optional[list[_IndexedTrack]] = None
+    by_title_norm: dict[str, list[int]] = {}
+    by_token: dict[str, list[int]] = {}
+
+    def _ensure_fuzzy_index():
+        nonlocal indexed_tracks, by_title_norm, by_token
+        if indexed_tracks is None:
+            indexed_tracks, by_title_norm, by_token = _build_indexed_tracks(library_tracks)
+
+    # Index session move_map (both normalized abs_path and relative path if library_root known)
+    move_by_abs: dict[str, str] = {}
+    move_by_rel: dict[str, str] = {}
+    lib_root_res = library_root.resolve() if library_root and library_root.exists() else None
+    lib_root_norm = _normalize_for_match(lib_root_res.as_posix()).rstrip("/") if lib_root_res else ""
+    if move_map:
+        for old_p, new_p in move_map.items():
+            old_norm = _normalize_for_match(old_p)
+            new_norm = _normalize_for_match(new_p)
+            move_by_abs[old_norm] = new_norm
+            if lib_root_norm and old_norm.startswith(lib_root_norm + "/"):
+                move_by_rel[old_norm[len(lib_root_norm) + 1 :]] = new_norm
+
+    def _follow_move(start_key: str, table: dict[str, str]) -> Optional[str]:
+        cur = table.get(start_key)
+        if not cur:
+            return None
+        seen = {start_key}
+        while cur in move_by_abs and cur not in seen:
+            seen.add(cur)
+            cur = move_by_abs[cur]
+        return cur
+
+    playlist_dir = playlist_path.parent.resolve()
+    results: list[PlaylistRepairEntry] = []
+    total_entries = len(paired_entries)
+    if progress_cb is not None:
+        progress_cb(0, max(1, total_entries))
+
+    for idx, (raw_entry, extinf_line) in enumerate(paired_entries, start=1):
+        if progress_cb is not None and (idx == 1 or idx % 5 == 0 or idx == total_entries):
+            progress_cb(idx, max(1, total_entries))
+        entry_posix = raw_entry.replace("\\", "/")
+        entry_norm = _normalize_for_match(entry_posix)
+
+        # --- Tier 1: Still Valid (ok) ---
+        valid_track: Optional[Track] = by_abs.get(entry_norm) or by_rel.get(entry_norm)
+        if valid_track is None:
+            try:
+                resolved_cand = (playlist_dir / entry_posix).resolve()
+                valid_track = by_abs.get(_normalize_for_match(resolved_cand.as_posix()))
+            except OSError:
+                valid_track = None
+        if valid_track is None:
+            bname = _basename_key(entry_norm)
+            for rel_norm, cand_trk in by_name.get(bname, ()):
+                if entry_norm == rel_norm or entry_norm.endswith("/" + rel_norm):
+                    valid_track = cand_trk
+                    break
+
+        if valid_track is not None:
+            ext_outdated = False
+            if has_extinf:
+                expected_ext = _format_extinf(valid_track)
+                ext_outdated = extinf_line is None or extinf_line.strip() != expected_ext
+            results.append(
+                PlaylistRepairEntry(
+                    index=idx,
+                    raw_path=raw_entry,
+                    extinf_line=extinf_line,
+                    status="ok",
+                    matched_track=valid_track,
+                    score=1.0,
+                    candidates=[(valid_track, 1.0)],
+                    reason="#EXTINF outdated" if ext_outdated else "Valid in library",
+                    extinf_outdated=ext_outdated,
+                )
+            )
+            continue
+
+        # Also check if raw_entry still exists directly on disk (outside scanned library)
+        disk_exists = False
+        cand_paths: list[Path] = []
+        p_raw = Path(raw_entry)
+        p_posix = Path(entry_posix)
+        if p_raw.is_absolute():
+            cand_paths.append(p_raw)
+        if p_posix.is_absolute() and p_posix != p_raw:
+            cand_paths.append(p_posix)
+        if not p_posix.is_absolute():
+            cand_paths.append(playlist_dir / entry_posix)
+        for cand_p in cand_paths:
+            try:
+                if cand_p.is_file():
+                    disk_exists = True
+                    break
+            except OSError:
+                continue
+        if disk_exists:
+            results.append(
+                PlaylistRepairEntry(
+                    index=idx,
+                    raw_path=raw_entry,
+                    extinf_line=extinf_line,
+                    status="ok",
+                    matched_track=None,
+                    score=1.0,
+                    candidates=[],
+                    reason="Valid on disk",
+                )
+            )
+            continue
+
+        # --- Tier 2: Exact Move History (moved_exact, 100%) ---
+        moved_target_norm: Optional[str] = None
+        if move_by_abs:
+            moved_target_norm = _follow_move(entry_norm, move_by_abs)
+            if moved_target_norm is None:
+                try:
+                    rel_res = _normalize_for_match((playlist_dir / entry_posix).resolve().as_posix())
+                    moved_target_norm = _follow_move(rel_res, move_by_abs)
+                except OSError:
+                    moved_target_norm = None
+            if moved_target_norm is None and move_by_rel:
+                stripped_rel = (
+                    _normalize_for_match(_strip_prefix_from_posix(entry_posix, prefix))
+                    if prefix
+                    else entry_norm.lstrip("/")
+                )
+                moved_target_norm = _follow_move(stripped_rel, move_by_rel)
+
+        if moved_target_norm and moved_target_norm in by_abs:
+            moved_trk = by_abs[moved_target_norm]
+            results.append(
+                PlaylistRepairEntry(
+                    index=idx,
+                    raw_path=raw_entry,
+                    extinf_line=extinf_line,
+                    status="moved_exact",
+                    matched_track=moved_trk,
+                    score=1.0,
+                    candidates=[(moved_trk, 1.0)],
+                    reason="Moved in session",
+                )
+            )
+            continue
+
+        # Parse #EXTINF + path hints for Tiers 3 & 4
+        ext_dur, ext_artist, ext_title = (0, "", "")
+        if extinf_line:
+            ext_dur, ext_artist, ext_title = _parse_extinf_line(extinf_line)
+        hints = _extract_path_hints(raw_entry)
+
+        # --- Tier 3: Exact Filename / Stem Match ---
+        bname = hints["filename"]
+        name_cands = [trk for _rel, trk in by_name.get(bname, ())]
+        if name_cands:
+            if len(name_cands) == 1:
+                best_t = name_cands[0]
+                results.append(
+                    PlaylistRepairEntry(
+                        index=idx,
+                        raw_path=raw_entry,
+                        extinf_line=extinf_line,
+                        status="matched_high",
+                        matched_track=best_t,
+                        score=0.98,
+                        candidates=[(best_t, 0.98)],
+                        reason="Exact filename",
+                    )
+                )
+                continue
+            _ensure_fuzzy_index()
+            t_qs, a_qs, p_norm, _q_toks = _prepare_query_hints(hints, ext_title, ext_artist)
+            scored_name: list[tuple[Track, float]] = []
+            for cand in name_cands:
+                c_i = track_idx_by_abs.get(_normalize_for_match(cand.abs_path))
+                ic = indexed_tracks[c_i] if (c_i is not None and indexed_tracks is not None) else None
+                meta_s = (
+                    _score_indexed_candidate(t_qs, a_qs, p_norm, hints["ext"], ext_dur, ic)
+                    if ic is not None
+                    else 0.0
+                )
+                combined = min(0.97, 0.88 + 0.09 * meta_s)
+                scored_name.append((cand, combined))
+            scored_name.sort(key=lambda pair: (pair[1], _quality_rank(pair[0])), reverse=True)
+            top_cands = scored_name[:5]
+            best_t, best_s = top_cands[0]
+            results.append(
+                PlaylistRepairEntry(
+                    index=idx,
+                    raw_path=raw_entry,
+                    extinf_line=extinf_line,
+                    status="matched_high",
+                    matched_track=best_t,
+                    score=best_s,
+                    candidates=top_cands,
+                    reason="Exact filename",
+                )
+            )
+            continue
+
+        stem_cands = by_stem.get(hints["stem"], [])
+        if stem_cands:
+            _ensure_fuzzy_index()
+            t_qs, a_qs, p_norm, _q_toks = _prepare_query_hints(hints, ext_title, ext_artist)
+            scored_stem: list[tuple[Track, float]] = []
+            for cand in stem_cands:
+                c_i = track_idx_by_abs.get(_normalize_for_match(cand.abs_path))
+                ic = indexed_tracks[c_i] if (c_i is not None and indexed_tracks is not None) else None
+                meta_s = (
+                    _score_indexed_candidate(t_qs, a_qs, p_norm, hints["ext"], ext_dur, ic)
+                    if ic is not None
+                    else 0.0
+                )
+                combined = min(0.95, 0.84 + 0.11 * meta_s)
+                scored_stem.append((cand, combined))
+            scored_stem.sort(key=lambda pair: (pair[1], _quality_rank(pair[0])), reverse=True)
+            top_cands = scored_stem[:5]
+            best_t, best_s = top_cands[0]
+            results.append(
+                PlaylistRepairEntry(
+                    index=idx,
+                    raw_path=raw_entry,
+                    extinf_line=extinf_line,
+                    status="matched_high" if best_s >= 0.88 else "matched_fuzzy",
+                    matched_track=best_t,
+                    score=best_s,
+                    candidates=top_cands,
+                    reason="Same filename (new format)",
+                )
+            )
+            continue
+
+        # --- Tier 4: Smart #EXTINF + Path Fuzzy Match (Token-Indexed) ---
+        _ensure_fuzzy_index()
+        assert indexed_tracks is not None
+        t_qs, a_qs, p_norm, q_toks = _prepare_query_hints(hints, ext_title, ext_artist)
+
+        shortlist_counts: Counter[int] = Counter()
+        for tq in t_qs:
+            for c_i in by_title_norm.get(tq, ()):
+                shortlist_counts[c_i] += 10
+        for tok in q_toks:
+            posting = by_token.get(tok)
+            if posting and len(posting) <= 1500:
+                for c_i in posting:
+                    shortlist_counts[c_i] += 1
+
+        if shortlist_counts:
+            cand_indices = [c_i for c_i, _cnt in shortlist_counts.most_common(120)]
+        elif len(indexed_tracks) <= 400:
+            cand_indices = list(range(len(indexed_tracks)))
+        else:
+            # Fast fallback for zero-token-overlap typos: quick_ratio pre-screen on titles
+            cand_indices = []
+            if t_qs:
+                primary_q = t_qs[0]
+                for c_i, ic in enumerate(indexed_tracks):
+                    if not ic.title_norm:
+                        continue
+                    if difflib.SequenceMatcher(None, primary_q, ic.title_norm).real_quick_ratio() >= 0.65:
+                        cand_indices.append(c_i)
+                        if len(cand_indices) >= 120:
+                            break
+
+        scored_fuzzy: list[tuple[Track, float, tuple[int, int, int]]] = []
+        for c_i in cand_indices:
+            ic = indexed_tracks[c_i]
+            sc = _score_indexed_candidate(t_qs, a_qs, p_norm, hints["ext"], ext_dur, ic)
+            if sc >= 0.45:
+                scored_fuzzy.append((ic.track, sc, ic.quality))
+        scored_fuzzy.sort(key=lambda tup: (tup[1], tup[2]), reverse=True)
+        top_fuzzy = [(trk, sc) for trk, sc, _q in scored_fuzzy[:5]]
+
+        if top_fuzzy and top_fuzzy[0][1] >= 0.65:
+            best_t, best_s = top_fuzzy[0]
+            st = "matched_high" if best_s >= 0.90 else "matched_fuzzy"
+            reason = "Metadata match" if (ext_title or ext_artist) else "Path/title match"
+            results.append(
+                PlaylistRepairEntry(
+                    index=idx,
+                    raw_path=raw_entry,
+                    extinf_line=extinf_line,
+                    status=st,
+                    matched_track=best_t,
+                    score=best_s,
+                    candidates=top_fuzzy,
+                    reason=reason,
+                )
+            )
+        else:
+            results.append(
+                PlaylistRepairEntry(
+                    index=idx,
+                    raw_path=raw_entry,
+                    extinf_line=extinf_line,
+                    status="missing",
+                    matched_track=None,
+                    score=top_fuzzy[0][1] if top_fuzzy else 0.0,
+                    candidates=top_fuzzy,
+                    reason="Not found in library",
+                )
+            )
+
+    return PlaylistRepairAnalysis(
+        playlist_path=playlist_path,
+        entries=results,
+        path_style=path_style,
+        prefix=prefix,
+        separator=sep,
+        use_crlf=use_crlf,
+        has_extinf=has_extinf,
+        library_root=library_root,
+    )
+
+
+def build_repaired_playlist_lines(
+    source_lines: list[str],
+    analysis: PlaylistRepairAnalysis,
+    decisions: dict[int, tuple[str, Optional[Track]]],
+    refresh_extinf: bool = False,
+) -> tuple[list[str], dict]:
+    """Builds repaired playlist lines while preserving comments, directives, and formatting.
+
+    decisions maps 1-based entry index -> ("apply", Track) | ("keep", None) | ("remove", None).
+    """
+    entry_by_idx = {e.index: e for e in analysis.entries}
+    out_lines: list[str] = []
+    pending_extinf: Optional[str] = None
+    track_idx = 0
+    repaired_count = 0
+    removed_count = 0
+    refreshed_extinf_count = 0
+    kept_count = 0
+
+    for ln in source_lines:
+        stripped = ln.strip()
+        if not stripped:
+            if pending_extinf is not None:
+                out_lines.append(pending_extinf)
+                pending_extinf = None
+            out_lines.append(ln)
+            continue
+        if stripped.startswith("#EXTINF:"):
+            if pending_extinf is not None:
+                out_lines.append(pending_extinf)
+            pending_extinf = ln
+            continue
+        if stripped.startswith("#"):
+            if pending_extinf is not None:
+                out_lines.append(pending_extinf)
+                pending_extinf = None
+            out_lines.append(ln)
+            continue
+
+        track_idx += 1
+        entry = entry_by_idx.get(track_idx)
+        action, chosen_track = decisions.get(track_idx, ("keep", None))
+
+        if action == "remove":
+            pending_extinf = None
+            removed_count += 1
+            continue
+
+        if action == "apply" and chosen_track is not None:
+            new_path = format_repaired_track_path(chosen_track, analysis)
+            if pending_extinf is not None or analysis.has_extinf:
+                out_lines.append(_format_extinf(chosen_track))
+            pending_extinf = None
+            out_lines.append(new_path)
+            repaired_count += 1
+            continue
+
+        # Default: keep original path (valid or kept-as-is broken entry)
+        if (
+            refresh_extinf
+            and entry is not None
+            and entry.status == "ok"
+            and entry.matched_track is not None
+            and (pending_extinf is not None or analysis.has_extinf)
+        ):
+            new_ext = _format_extinf(entry.matched_track)
+            if pending_extinf is None or pending_extinf.strip() != new_ext:
+                refreshed_extinf_count += 1
+            out_lines.append(new_ext)
+            pending_extinf = None
+        else:
+            if pending_extinf is not None:
+                out_lines.append(pending_extinf)
+                pending_extinf = None
+        out_lines.append(ln)
+        kept_count += 1
+
+    if pending_extinf is not None:
+        out_lines.append(pending_extinf)
+
+    return out_lines, {
+        "total": track_idx,
+        "repaired": repaired_count,
+        "removed": removed_count,
+        "refreshed_extinf": refreshed_extinf_count,
+        "kept": kept_count,
+    }
+
+
+def save_repaired_playlist(
+    source_path: Path,
+    dest_path: Path,
+    analysis: PlaylistRepairAnalysis,
+    decisions: dict[int, tuple[str, Optional[Track]]],
+    refresh_extinf: bool = False,
+) -> dict:
+    """Applies repair decisions and atomically writes the playlist to dest_path."""
+    _validate_playlist_target(dest_path)
+    source_lines, _, _ = _read_existing_playlist_lines(source_path)
+    out_lines, stats = build_repaired_playlist_lines(
+        source_lines=source_lines,
+        analysis=analysis,
+        decisions=decisions,
+        refresh_extinf=refresh_extinf,
+    )
+    eol = "\r\n" if analysis.use_crlf else "\n"
+    _atomic_write_playlist_lines(dest_path, out_lines, eol)
     return stats

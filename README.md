@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.6.7 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.7.0 Main Window" width="960" />
 </p>
 
 ---
@@ -37,7 +37,7 @@
 * **Data-safety first:** Every tag and cover-art edit uses atomic writes (`temp copy → write → fsync → duration check → os.replace`). Cross-drive moves are SHA-256 verified, deletions go to **OS System Trash**, and up to **50 steps of Undo/Redo** cover tags, artwork, moves, trash, and playlist updates.
 * **Built for crate-digging:** Accent-tolerant instant search, 15+ filters (hi-res, DSD, bit depth, sample rate, missing tags/art/ReplayGain, suspected multi-artist), sticky edited rows, and a built-in inline audio preview player with a live ReplayGain toggle.
 * **Puddletag-compatible `Tag → File` organizer:** Rename and restructure folders from tags using familiar `%tag%` syntax, live Before → After previews, companion file moves (`cover.jpg`, `.lrc`, `.cue`), and empty-folder cleanup.
-* **Cross-device DAP playlists & Spotify matching:** Stage tracks in **The Crate**, save up to 100 custom device path prefixes (Android SD cards, FiiO/HiBy/Walkman DAPs, Windows drives), rewrite existing `.m3u8` paths, or match a public Spotify playlist directly to your local lossless files.
+* **Cross-device DAP playlists & Spotify matching:** Stage tracks in **The Crate**, save up to 100 custom device path prefixes (Android SD cards, FiiO/HiBy/Walkman DAPs, Windows drives), **repair broken `.m3u/.m3u8` paths** after re-tagging/moving, rewrite prefixes, or match a public Spotify playlist directly to your local lossless files.
 * **All-in-one library hygiene:** Includes a foobar2000-accurate **ReplayGain Scanner** (`rsgain` / `ffmpeg`), a 4-mode **Duplicate Finder** (metadata + exact SHA-256 with quality ranking), and a safety-first **Junk & Empty Folder Cleaner**.
 
 ---
@@ -91,14 +91,15 @@ python3 -B main.py
 * **foobar2000-Accurate ReplayGain Scanner (`Ctrl+Shift+R`):** Uses `rsgain` (`libebur128`, strictly read-only) with automatic `ffmpeg ebur128` fallback. Supports **Albums (by tags)**, **Albums (by folders)**, **Single album**, and **Track gain only** at `-18 LUFS` (configurable), Sample Peak or 4× oversampled **True Peak**, **Skip already tagged**, in-place tag removal, optional sortable table columns, and full Undo/Redo.
 
 ### 3. Organizing, Duplicate Finding & Safe Cleanup
-* **Puddletag-Compatible `Tag → File` Organizer (`Ctrl+P` / `Ctrl+Shift+T`):** Rename files and folder trees from tags using formulas like `%albumartist%/%album%/$num(%track%,2) - %title% - $join(%artist%)` (supports `$if2()`, `$lower()`, `$replace()`, `'...'` literals, and optional `[...]` blocks). Includes separate **Library Folder** and **Naming Pattern** presets, clickable tag chips, live previews, 1-click **Quick Tag → File** (auto-pauses on missing tags or conflicts), companion file moves (`cover.jpg`, `.lrc`, `.cue`, `.log`), and empty-folder trash cleanup.
+* **Puddletag-Compatible `Tag → File` Organizer (`Ctrl+P` / `Ctrl+Shift+T`):** Rename files and folder trees from tags using formulas like `%albumartist%/%album%/$num(%track%,2) - %title% - $join(%artist%)` (supports `$if2()`, `$lower()`, `$replace()`, `'...'` literals, and optional `[...]` blocks). Includes separate **Library Folder** and **Naming Pattern** presets, clickable tag chips, live previews, destination confirmation dialogs, 1-click **Quick Tag → File** (auto-pauses on missing tags or conflicts), companion file moves (`cover.jpg`, `.lrc`, `.cue`, `.log`), and empty-folder trash cleanup.
 * **4-Mode Duplicate Finder (`Ctrl+Shift+F`):** Detect duplicates by **Same Artist + Title (±3s)**, **Same Artist + Album + Title**, **Same Title (±3s)**, or 3-stage **Exact Identical Files (SHA-256)**. Features automatic **`★ Best`** quality badges, **Auto-Select Lower Quality**, built-in mini preview player, **Keep Only This Copy**, red `[Moved to Trash]` indicators, and live Undo/Redo inside the dialog.
 * **Safety-First Junk & Empty Folder Cleaner (`Ctrl+Shift+K`):** Finds **Empty Folders**, OS junk files (`.DS_Store`, `Thumbs.db`, `ehthumbs.db`, `._*`, `.tmp`, `.part`, `.crdownload` — never touching `.directory`, `desktop.ini`, `.desktop`, cover art, or lyrics), and optional **Orphan / Audio-less Folders**. Everything goes to **OS System Trash** with protected-root/symlink guards and full Undo/Redo.
 
 ### 4. The Crate, Cross-Device Playlists & Spotify Matching
-* **The Crate Workbench:** Stage tracks across searches via `Ctrl+D` or drag-and-drop (duplicates supported), reorder freely, view live total duration and file size, and open/edit any `.m3u` / `.m3u8` file standalone without scanning a library first.
+* **The Crate Workbench:** Stage tracks across searches via `Ctrl+D` or drag-and-drop (preserving your exact `Ctrl+Click` selection sequence), toggle **Allow Duplicates in Crate**, reorder freely, jump from any Crate song to the main list (`Ctrl+M`), switch focus with `Alt+F`, view live total duration and file size, and open or drop any `.m3u` / `.m3u8` file standalone (including automatic zero-scan local resolution for foreign phone/DAP playlists).
 * **Cross-Device `.m3u` / `.m3u8` Builder & Sync Updater:** Export or update playlists with up to 100 saved device path prefixes (e.g. `/storage/9C33-6BBD/Music`, `F:\Music`, or relative paths), `/` vs `\` separators, `#EXTINF` headers, CRLF/LF line endings, and live preview. **Update Playlist** supports both **Sync Full List** (preserves existing paths 1-to-1) and **Append New Songs Only**.
-* **Standalone Playlist Path Editor:** Bulk-rewrite old prefixes to new prefixes across existing `.m3u` / `.m3u8` files with separator and line-ending conversion, live preview, and atomic save.
+* **Refresh / Repair Playlist Paths:** 4-tier non-blocking repair tool (`Actions ▾ → Refresh / Repair Playlist Paths...`) that relinks broken `.m3u` / `.m3u8` entries after re-tagging, format upgrades, or folder restructures—preserving original path styles, comments, and line endings, with `#EXTINF` refresh, **Refresh #EXTINF Only**, candidate swapper, and full `Ctrl+Z` Undo.
+* **Standalone Playlist Path Editor:** Bulk-rewrite old prefixes to new prefixes across existing `.m3u` / `.m3u8` files (including Android SD-card volume-ID prefixes like `EAFB-167A/...`) with separator and line-ending conversion, remembered browse folders, live preview, and atomic save.
 * **Spotify Playlist → Local `.m3u8` Converter:** Paste any public Spotify playlist URL (no API key required), optionally add API credentials for 100+ track playlists, or load an Exportify `.csv`. Smart exact + fuzzy local matching (with lossless/hi-res tie-breaking) lets you swap candidates, load matches into **The Crate**, export `.m3u8`, or export missing tracks (`.txt` / `.csv`).
 
 ### 5. Extra Quality-of-Life Details
@@ -144,12 +145,15 @@ python3 -B main.py
 | `Ctrl+Shift+T` | Run **Quick Tag → File** using saved pattern |
 | `Ctrl+R` | **Refresh Filters** (unpin edited rows & re-apply active filters) |
 | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Multi-step Undo / Redo (up to 50 steps) |
-| `Space` | Play / Pause selected track in the built-in preview bar |
+| `Space` | Play / Pause selected track in the built-in preview bar (Main list, Crate, or Duplicate Finder) |
 | `Alt+Left` / `Alt+Right` | Play Previous / Next track |
 | `Ctrl+Left` / `Ctrl+Right` | Seek backward / forward 2 seconds |
 | `Ctrl+Shift+Left` / `Ctrl+Shift+Right` | Seek backward / forward 5 seconds |
 | `Drag unselected row` | Sweep-select multiple tracks in the main table |
-| `Ctrl+D` / `Drag selected row → Crate` | Add selected tracks to **The Crate** |
+| `Ctrl+D` / `Drag selected row → Crate` | Add selected tracks to **The Crate** (in `Ctrl+Click` selection order) |
+| `Ctrl+M` | Show selected **Crate** song in the main list (when Crate is focused) |
+| `Alt+S` / `Alt+Shift+S` | Scroll to / cycle through selected song(s) in the focused list (Main list or Crate, keeps selection) |
+| `Alt+F` | Switch focus between Main list and **The Crate** |
 | `Ctrl+Shift+A` / `Alt+Click Select All` | Deselect all tracks |
 | `Ctrl+F` | Focus main Search box (`Esc` clears filter or returns to list) |
 | `Ctrl+G` / `Ctrl+Shift+G` | Search Google with active template / customize search templates |

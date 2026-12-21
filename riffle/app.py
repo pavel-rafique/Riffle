@@ -286,6 +286,7 @@ from riffle.ui.dialogs.misc import (
 from riffle.ui.dialogs.playlists import (
     PlaylistDialog,
     PlaylistPathEditorDialog,
+    RefreshPlaylistDialog,
     SpotifyFetchWorker,
     SpotifyImportDialog,
 )
@@ -334,6 +335,8 @@ class MainWindow(QMainWindow):
         self._pending_undo_action: Optional[UndoAction] = None
         self._pending_undo_ops: list[bool] = []  # queued True=undo, False=redo while async worker runs
         self._loaded_crate_playlist_path: Optional[Path] = None
+        self._session_move_map: dict[str, str] = {}
+        self._selection_order: list[str] = []
         self._open_spotify_after_scan: bool = False
         self._last_active_list: str = "table"  # "table" or "crate"
         self._decade_buttons: list[tuple[QPushButton, int, int]] = []
@@ -872,7 +875,7 @@ class MainWindow(QMainWindow):
         self.table.setMinimumSize(260, 90)
         self.table.files_dropped.connect(self.on_files_dropped_to_table)
         self.table.set_selected_paths_provider(
-            lambda: [t.abs_path for t in self.selected_tracks()]
+            lambda: [t.abs_path for t in self.selected_tracks_in_selection_order()]
         )
         self.table.setModel(self.proxy)
         self.table.setSortingEnabled(True)
@@ -889,8 +892,9 @@ class MainWindow(QMainWindow):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_context_menu)
         self.table.selectionModel().selectionChanged.connect(
-            lambda *_: self._mark_active_list("table")
+            self._update_selection_order
         )
+        self.table.pressed.connect(lambda *_: self._mark_active_list("table"))
         self.table.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
         self.table.selectionModel().currentChanged.connect(
             lambda *_: self._schedule_artwork_refresh()
@@ -955,6 +959,9 @@ class MainWindow(QMainWindow):
         self.crate_panel.tree.itemSelectionChanged.connect(
             lambda: self._mark_active_list("crate")
         )
+        self.crate_panel.tree.itemPressed.connect(
+            lambda *_: self._mark_active_list("crate")
+        )
         self.crate_panel.copy_requested.connect(
             lambda: self._open_transfer_for_tracks("copy", self.crate_panel.tracks())
         )
@@ -981,8 +988,15 @@ class MainWindow(QMainWindow):
         )
         self.crate_panel.load_playlist_requested.connect(self.load_playlist_into_crate)
         self.crate_panel.import_spotify_requested.connect(self.import_spotify_into_crate)
+        self.crate_panel.show_in_main_list_requested.connect(self.show_track_in_main_list)
+        self.crate_panel.allow_duplicates_changed.connect(
+            lambda checked: self.settings.setValue("crate_allow_duplicates", checked)
+        )
         self.crate_panel.crate_mutated.connect(self._on_crate_mutated)
         self.crate_panel.tree.tracks_dropped.connect(self._on_tracks_dropped_to_crate)
+        self.crate_panel.tree.playlist_files_dropped.connect(
+            self._on_playlist_files_dropped_to_crate
+        )
 
         self.right_sidebar = QSplitter(Qt.Orientation.Vertical)
         self.right_sidebar.setChildrenCollapsible(False)
@@ -1084,6 +1098,12 @@ class MainWindow(QMainWindow):
         )
         self.edit_pl_paths_act.triggered.connect(self.open_playlist_path_editor)
 
+        self.refresh_pl_paths_act = QAction("Refresh / Repair Playlist Paths...", actions_menu)
+        self.refresh_pl_paths_act.setIcon(
+            ui_icon("view-refresh", QStyle.StandardPixmap.SP_BrowserReload)
+        )
+        self.refresh_pl_paths_act.triggered.connect(self.open_playlist_repair_dialog)
+
         self.clear_edit_marks_act = QAction("Clear Edit Markings", actions_menu)
         self.clear_edit_marks_act.setIcon(make_clear_list_icon())
         self.clear_edit_marks_act.triggered.connect(self.clear_session_edit_markings)
@@ -1124,6 +1144,7 @@ class MainWindow(QMainWindow):
         actions_menu.addAction(self.update_pl_act)
         actions_menu.addSeparator()
         actions_menu.addAction(self.edit_pl_paths_act)
+        actions_menu.addAction(self.refresh_pl_paths_act)
         actions_menu.addSeparator()
         actions_menu.addAction(self.clear_edit_marks_act)
         self.actions_menu_btn.setMenu(actions_menu)
@@ -1199,8 +1220,25 @@ class MainWindow(QMainWindow):
         crate_shortcut = QShortcut(QKeySequence("Ctrl+D"), self)
         crate_shortcut.activated.connect(self.add_selected_to_crate)
 
+        show_crate_in_main_shortcut = QShortcut(QKeySequence("Ctrl+M"), self.crate_panel)
+        show_crate_in_main_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        show_crate_in_main_shortcut.activated.connect(self.show_selected_crate_track_in_main_list)
+        self._show_crate_in_main_shortcut = show_crate_in_main_shortcut
+
         deselect_shortcut = QShortcut(QKeySequence("Ctrl+Shift+A"), self)
         deselect_shortcut.activated.connect(self.deselect_all_tracks)
+
+        scroll_sel_shortcut = QShortcut(QKeySequence("Alt+S"), self)
+        scroll_sel_shortcut.activated.connect(lambda: self.scroll_to_selected_track(1))
+        self._scroll_sel_shortcut = scroll_sel_shortcut
+
+        scroll_sel_prev_shortcut = QShortcut(QKeySequence("Alt+Shift+S"), self)
+        scroll_sel_prev_shortcut.activated.connect(lambda: self.scroll_to_selected_track(-1))
+        self._scroll_sel_prev_shortcut = scroll_sel_prev_shortcut
+
+        focus_cycle_shortcut = QShortcut(QKeySequence("Alt+F"), self)
+        focus_cycle_shortcut.activated.connect(self.toggle_main_crate_focus)
+        self._focus_cycle_shortcut = focus_cycle_shortcut
 
         ttf_preview_shortcut = QShortcut(QKeySequence("Ctrl+P"), self)
         ttf_preview_shortcut.activated.connect(lambda: self.open_tag_to_file_dialog())
@@ -1244,6 +1282,11 @@ class MainWindow(QMainWindow):
         space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self.table)
         space_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         space_shortcut.activated.connect(self._on_space_pressed)
+
+        crate_space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self.crate_panel.tree)
+        crate_space_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        crate_space_shortcut.activated.connect(self._on_crate_space_pressed)
+        self._crate_space_shortcut = crate_space_shortcut
 
         prev_track_shortcut = QShortcut(QKeySequence("Alt+Left"), self)
         prev_track_shortcut.activated.connect(lambda: self._step_preview_track(-1))
@@ -1485,6 +1528,8 @@ class MainWindow(QMainWindow):
 
         art_vis = self.settings.value("artwork_visible", True, type=bool)
         crate_vis = self.settings.value("crate_visible", True, type=bool)
+        crate_allow_dups = self.settings.value("crate_allow_duplicates", False, type=bool)
+        self.crate_panel.set_allow_duplicates(crate_allow_dups)
         self._artwork_visible = art_vis
         self.toggle_crate_btn.blockSignals(True)
         self.toggle_crate_btn.setChecked(crate_vis)
@@ -1581,6 +1626,9 @@ class MainWindow(QMainWindow):
         self.settings.setValue("crate_hidden_cols_v2", c_hidden)
         self.settings.setValue("artwork_visible", self._artwork_visible)
         self.settings.setValue("crate_visible", self.toggle_crate_btn.isChecked())
+        self.settings.setValue(
+            "crate_allow_duplicates", self.crate_panel.allow_duplicates()
+        )
         self.settings.sync()
 
     def closeEvent(self, event: QCloseEvent):
@@ -1806,6 +1854,7 @@ class MainWindow(QMainWindow):
         self.scan_progress.setVisible(False)
         self.scan_btn.setVisible(True)
         self.clear_scan_btn.setVisible(True)
+        self._selection_order.clear()
         self.model.set_tracks(tracks)
         self._refresh_filter_combos_from_model(preserve_active=False)
         self.apply_filters()
@@ -1824,6 +1873,85 @@ class MainWindow(QMainWindow):
         self.clear_scan_btn.setVisible(True)
         QMessageBox.critical(self, "Scan Error", message)
 
+    def _candidate_local_base_dir(self) -> Optional[Path]:
+        if self.library_root:
+            p = Path(self.library_root)
+            if p.is_dir():
+                return p
+        txt = self.folder_edit.text().strip()
+        if txt:
+            p = Path(txt).expanduser()
+            if p.is_dir():
+                return p
+        return None
+
+    def _load_playlist_with_foreign_notice(
+        self, pl_path: Path
+    ) -> Optional[tuple[list[Track], int, int]]:
+        """Loads a playlist standalone; if foreign paths were remapped against a local base folder, notifies the user."""
+        all_tracks = self.model.active_tracks()
+        lib_root = Path(self.library_root) if self.library_root else None
+        base_dir = self._candidate_local_base_dir()
+        user_picked_folder = False
+
+        while True:
+            res_info: dict = {}
+            loaded, disk_n, offline_n = load_playlist_tracks_standalone(
+                pl_path,
+                library_tracks=all_tracks,
+                library_root=lib_root,
+                fallback_base_dir=base_dir,
+                resolution_info=res_info,
+            )
+            remapped_n = int(res_info.get("remapped_count", 0))
+            resolved_base = str(res_info.get("base_dir", "") or "")
+            foreign_pref = str(res_info.get("foreign_prefix", "") or "")
+            if remapped_n <= 0 or not resolved_base:
+                if not user_picked_folder or base_dir is None:
+                    return loaded, disk_n, offline_n
+                resolved_base = str(base_dir.resolve())
+
+            msg = (
+                f"Playlist <b>{html.escape(pl_path.name)}</b> contains external/foreign paths.<br><br>"
+                f"Resolved <b>{remapped_n}</b> song(s) from local base folder:<br>"
+                f"<b style='color:#935dc9; font-size:13px;'>{html.escape(resolved_base)}</b>"
+            )
+            if foreign_pref:
+                msg += f"<br><br>Playlist prefix: <code>{html.escape(foreign_pref)}</code>"
+            if offline_n:
+                msg += f"<br>Unresolved entries: <b>{offline_n}</b>"
+
+            box = QMessageBox(self)
+            box.setIcon(
+                QMessageBox.Icon.Warning
+                if remapped_n <= 0
+                else QMessageBox.Icon.Information
+            )
+            box.setWindowTitle("Foreign Playlist Paths Resolved")
+            box.setTextFormat(Qt.TextFormat.RichText)
+            box.setText(msg)
+            ok_btn = box.addButton("Continue", QMessageBox.ButtonRole.AcceptRole)
+            choose_btn = box.addButton(
+                "Choose Different Folder...", QMessageBox.ButtonRole.ActionRole
+            )
+            cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(choose_btn if remapped_n <= 0 else ok_btn)
+            box.exec()
+
+            clicked = box.clickedButton()
+            if clicked == choose_btn:
+                picked = QFileDialog.getExistingDirectory(
+                    self, "Choose Local Music Base Folder", resolved_base
+                )
+                if picked and Path(picked).is_dir():
+                    base_dir = Path(picked)
+                    user_picked_folder = True
+                    continue
+                continue
+            if clicked != ok_btn:
+                return None
+            return loaded, disk_n, offline_n
+
     def on_files_dropped_to_table(self, paths: list[Path]):
         if (self.scan_worker and self.scan_worker.isRunning()) or (
             self.drop_worker and self.drop_worker.isRunning()
@@ -1840,9 +1968,10 @@ class MainWindow(QMainWindow):
         pl_tracks: list[Track] = []
         for pl_p in pl_paths:
             try:
-                loaded, _, _ = load_playlist_tracks_standalone(
-                    pl_p, library_tracks=self.model.active_tracks(), library_root=lib_root
-                )
+                res = self._load_playlist_with_foreign_notice(pl_p)
+                if res is None:
+                    continue
+                loaded, _, _ = res
                 # Only append real on-disk audio files into the main table
                 pl_tracks.extend(t for t in loaded if Path(t.abs_path).is_file())
             except Exception as exc:
@@ -2083,6 +2212,51 @@ class MainWindow(QMainWindow):
 
     # --- Selection & Stats ---
 
+    def _update_selection_order(self, selected, deselected):
+        self._mark_active_list("table")
+        sel_model = self.table.selectionModel()
+        if sel_model is None or not sel_model.hasSelection():
+            self._selection_order.clear()
+            return
+
+        desel_rows = {idx.row() for idx in deselected.indexes()}
+        if desel_rows:
+            desel_paths: set[str] = set()
+            for r in desel_rows:
+                trk = self._track_from_proxy_index(self.proxy.index(r, 0))
+                if trk is not None:
+                    desel_paths.add(trk.abs_path)
+            if desel_paths:
+                self._selection_order = [
+                    p for p in self._selection_order if p not in desel_paths
+                ]
+
+        sel_rows = sorted({idx.row() for idx in selected.indexes()})
+        if sel_rows:
+            seen = set(self._selection_order)
+            for r in sel_rows:
+                trk = self._track_from_proxy_index(self.proxy.index(r, 0))
+                if trk is not None and trk.abs_path not in seen:
+                    self._selection_order.append(trk.abs_path)
+                    seen.add(trk.abs_path)
+
+    def selected_tracks_in_selection_order(self, include_trashed: bool = False) -> list[Track]:
+        """Returns selected tracks in the chronological order they were selected (Ctrl+Click sequence)."""
+        visual = self.selected_tracks(include_trashed=include_trashed)
+        if len(visual) <= 1 or not self._selection_order:
+            return visual
+        by_path = {t.abs_path: t for t in visual}
+        ordered: list[Track] = []
+        for p in self._selection_order:
+            trk = by_path.pop(p, None)
+            if trk is not None:
+                ordered.append(trk)
+        if by_path:
+            for t in visual:
+                if t.abs_path in by_path:
+                    ordered.append(by_path.pop(t.abs_path))
+        return ordered
+
     def selected_tracks(self, include_trashed: bool = False) -> list[Track]:
         rows = sorted({idx.row() for idx in self.table.selectionModel().selectedRows()})
         tracks: list[Track] = []
@@ -2137,6 +2311,7 @@ class MainWindow(QMainWindow):
     def preview_proxy_index(self, proxy_index: QModelIndex):
         track = self._track_from_proxy_index(proxy_index)
         if track:
+            self._last_active_list = "table"
             self._play_track_in_preview(track)
 
     def _play_track_in_preview(self, track: Track):
@@ -2149,6 +2324,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._sync_track_label_alignment)
 
     def _on_space_pressed(self):
+        self._last_active_list = "table"
         cur_track = self.current_or_first_selected_track()
         if self.player_bar.current_track is not None:
             if cur_track and cur_track.abs_path != self.player_bar.current_track.abs_path:
@@ -2158,6 +2334,19 @@ class MainWindow(QMainWindow):
         elif cur_track is not None:
             self._play_track_in_preview(cur_track)
 
+    def _on_crate_space_pressed(self):
+        if not self.crate_panel.isVisible():
+            return
+        self._last_active_list = "crate"
+        cur_track = self._selected_crate_track()
+        if self.player_bar.current_track is not None:
+            if cur_track and cur_track.abs_path != self.player_bar.current_track.abs_path:
+                self._play_crate_track_in_preview(cur_track)
+            else:
+                self.player_bar.toggle_play_pause()
+        elif cur_track is not None:
+            self._play_crate_track_in_preview(cur_track)
+
     def _mark_active_list(self, which: str):
         self._last_active_list = which
 
@@ -2166,29 +2355,232 @@ class MainWindow(QMainWindow):
         self._play_track_in_preview(track)
 
     def _selected_crate_track(self) -> Optional[Track]:
-        sel = self.crate_panel.tree.selectedItems()
-        item = sel[0] if sel else self.crate_panel.tree.currentItem()
+        cur = self.crate_panel.tree.currentItem()
+        if cur is not None and cur.isSelected():
+            item = cur
+        else:
+            sel = self.crate_panel.tree.selectedItems()
+            item = sel[0] if sel else cur
         if item is None:
             return None
         trk = item.data(0, Qt.ItemDataRole.UserRole)
         return trk if isinstance(trk, Track) else None
 
-    def _play_selected_from_active_list(self):
-        if self._last_active_list == "crate":
+    def show_selected_crate_track_in_main_list(self):
+        if not self.crate_panel.isVisible():
+            return
+        trk = self._selected_crate_track()
+        if trk is None:
+            self.statusBar().showMessage("Select a song in The Crate first.", 3000)
+            return
+        self.show_track_in_main_list(trk)
+
+    def _is_crate_focused(self) -> bool:
+        if not self.crate_panel.isVisible():
+            return False
+        fw = QApplication.focusWidget()
+        return fw is not None and (fw is self.crate_panel or self.crate_panel.isAncestorOf(fw))
+
+    def toggle_main_crate_focus(self):
+        """Cycles keyboard focus between the Main List and The Crate (Alt+F)."""
+        if self._is_crate_focused():
+            self.table.setFocus()
+            self._mark_active_list("table")
+            self._refresh_artwork_panel()
+            return
+        if self.crate_panel.isVisible():
+            self.crate_panel.tree.setFocus()
+            self._mark_active_list("crate")
+            self._refresh_artwork_panel()
+        else:
+            self.table.setFocus()
+            self._mark_active_list("table")
+
+    def _scroll_to_selected_crate_track(self, step: int = 1) -> bool:
+        """Scrolls to / cycles through selected songs in The Crate without altering selection."""
+        tree = self.crate_panel.tree
+        sel_rows = sorted(
+            {tree.indexOfTopLevelItem(it) for it in tree.selectedItems()}
+        )
+        sel_rows = [r for r in sel_rows if r >= 0]
+        if not sel_rows:
+            return False
+
+        cur_item = tree.currentItem()
+        cur_row = tree.indexOfTopLevelItem(cur_item) if cur_item is not None else -1
+
+        if cur_row in sel_rows:
+            pos = sel_rows.index(cur_row)
+            vp_rect = tree.viewport().rect()
+            row_rect = tree.visualItemRect(tree.topLevelItem(cur_row))
+            in_view = row_rect.isValid() and vp_rect.intersects(row_rect)
+            if in_view and len(sel_rows) > 1:
+                pos = (pos + (1 if step >= 0 else -1)) % len(sel_rows)
+        else:
+            pos = 0 if step >= 0 else len(sel_rows) - 1
+
+        target_row = sel_rows[pos]
+        target_item = tree.topLevelItem(target_row)
+        if target_item is None:
+            return False
+
+        tree.setCurrentItem(target_item, 1, QItemSelectionModel.SelectionFlag.NoUpdate)
+        tree.scrollToItem(target_item, QAbstractItemView.ScrollHint.PositionAtCenter)
+        tree.setFocus()
+        self._mark_active_list("crate")
+        self._refresh_artwork_panel()
+
+        trk = target_item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(trk, Track) and len(sel_rows) > 1:
+            disp = f"{trk.artist} — {trk.title}" if trk.artist else trk.title
+            self.statusBar().showMessage(
+                f"Crate selected {pos + 1} / {len(sel_rows)}: {disp}", 3000
+            )
+        return True
+
+    def scroll_to_selected_track(self, step: int = 1) -> bool:
+        """Scrolls to / cycles through selected songs in the focused list (Main list or Crate) without altering selection (Alt+S / Alt+Shift+S)."""
+        if self._is_crate_focused():
+            return self._scroll_to_selected_crate_track(step)
+
+        sel_model = self.table.selectionModel()
+        if sel_model is None:
+            return False
+        selected_rows = sorted({idx.row() for idx in sel_model.selectedRows()})
+        if not selected_rows:
+            return False
+
+        cur_idx = self.table.currentIndex()
+        cur_col = cur_idx.column() if cur_idx.isValid() else 1
+        cur_row = cur_idx.row() if cur_idx.isValid() else -1
+
+        if cur_row in selected_rows:
+            pos = selected_rows.index(cur_row)
+            # If the active selected row is scrolled out of view, jump to it first; otherwise cycle.
+            vp_rect = self.table.viewport().rect()
+            row_rect = self.table.visualRect(self.proxy.index(cur_row, cur_col))
+            in_view = row_rect.isValid() and vp_rect.intersects(row_rect)
+            if in_view and len(selected_rows) > 1:
+                pos = (pos + (1 if step >= 0 else -1)) % len(selected_rows)
+        else:
+            pos = 0 if step >= 0 else len(selected_rows) - 1
+
+        target_row = selected_rows[pos]
+        target_idx = self.proxy.index(target_row, cur_col)
+        if not target_idx.isValid():
+            return False
+
+        sel_model.setCurrentIndex(target_idx, QItemSelectionModel.SelectionFlag.NoUpdate)
+        self.table.scrollTo(target_idx, QAbstractItemView.ScrollHint.PositionAtCenter)
+        self.table.setFocus()
+        self._mark_active_list("table")
+        self._refresh_artwork_panel()
+
+        trk = self._track_from_proxy_index(target_idx)
+        if trk is not None and len(selected_rows) > 1:
+            disp = f"{trk.artist} — {trk.title}" if trk.artist else trk.title
+            self.statusBar().showMessage(
+                f"Selected {pos + 1} / {len(selected_rows)}: {disp}", 3000
+            )
+        return True
+
+    def show_track_in_main_list(self, track: Track) -> bool:
+        """Selects and scrolls to `track` in the main table, clearing active filters if needed."""
+        if track is None:
+            return False
+        target_abs = track.abs_path
+        target_norm = target_abs.replace("\\", "/").lower()
+
+        src_row = -1
+        for r in range(self.model.rowCount()):
+            cand = self.model.track_at(r)
+            if cand is None or self.model.is_trashed(cand.abs_path):
+                continue
+            if cand.abs_path == target_abs or cand.abs_path.replace("\\", "/").lower() == target_norm:
+                src_row = r
+                break
+
+        if src_row < 0:
+            self.statusBar().showMessage(
+                f"Not in current main list (scan its folder first): {track.title or Path(target_abs).name}",
+                4000,
+            )
+            return False
+
+        src_idx = self.model.index(src_row, 1)
+        proxy_idx = self.proxy.mapFromSource(src_idx)
+        cleared_filters = False
+        if not proxy_idx.isValid():
+            self.clear_filters()
+            proxy_idx = self.proxy.mapFromSource(src_idx)
+            cleared_filters = True
+
+        if not proxy_idx.isValid():
+            self.statusBar().showMessage(
+                f"Could not locate in main list: {track.title or Path(target_abs).name}",
+                3500,
+            )
+            return False
+
+        sel_model = self.table.selectionModel()
+        if sel_model is not None:
+            sel_model.setCurrentIndex(
+                proxy_idx,
+                QItemSelectionModel.SelectionFlag.ClearAndSelect
+                | QItemSelectionModel.SelectionFlag.Rows,
+            )
+        self.table.scrollTo(proxy_idx, QAbstractItemView.ScrollHint.PositionAtCenter)
+        self.table.setFocus()
+        self._mark_active_list("table")
+        self._refresh_artwork_panel()
+
+        disp = f"{track.artist} — {track.title}" if track.artist else track.title
+        suffix = " (filters cleared)" if cleared_filters else ""
+        self.statusBar().showMessage(f"Shown in main list: {disp}{suffix}", 3500)
+        return True
+
+    def _active_list_track(self) -> tuple[Optional[Track], str]:
+        """Returns (track, source_list) for the active list, with fallback if Crate is hidden/empty."""
+        crate_open = self.crate_panel.isVisible() and self.crate_panel.count() > 0
+        if self._last_active_list == "crate" and crate_open:
             trk = self._selected_crate_track()
             if trk is not None:
-                self._play_crate_track_in_preview(trk)
+                return trk, "crate"
+        tbl_trk = self.current_or_first_selected_track()
+        if tbl_trk is not None:
+            return tbl_trk, "table"
+        if crate_open:
+            trk = self._selected_crate_track()
+            if trk is not None:
+                return trk, "crate"
+        return None, self._last_active_list
+
+    def _play_selected_from_active_list(self):
+        if self.player_bar.is_playing():
+            self.player_bar.toggle_play_pause()
             return
-        sel = self.selected_tracks()
-        if sel:
-            self._play_track_in_preview(sel[0])
+
+        active_trk, source = self._active_list_track()
+        cur_loaded = self.player_bar.current_track
+        if cur_loaded is not None and (
+            active_trk is None or active_trk.abs_path == cur_loaded.abs_path
+        ):
+            self.player_bar.toggle_play_pause()
+            return
+
+        if active_trk is not None:
+            if source == "crate":
+                self._play_crate_track_in_preview(active_trk)
+            else:
+                self._last_active_list = "table"
+                self._play_track_in_preview(active_trk)
 
     def _step_preview_track(self, delta: int):
         cur_playing = self.player_bar.current_track
         if cur_playing is None:
             return
 
-        if self._last_active_list == "crate":
+        if self._last_active_list == "crate" and self.crate_panel.isVisible() and self.crate_panel.count() > 0:
             crate_tracks = self.crate_panel.tracks()
             n = len(crate_tracks)
             if n == 0:
@@ -3277,24 +3669,36 @@ class MainWindow(QMainWindow):
         tracks = [by_path[p] for p in abs_paths if p in by_path]
         if not tracks:
             return
-        added, _ = self.crate_panel.add_tracks(tracks, insert_at=insert_at)
+        added, skipped = self.crate_panel.add_tracks(tracks, insert_at=insert_at)
         if added:
             if not self.toggle_crate_btn.isChecked():
                 self.toggle_crate_btn.setChecked(True)
-            self.statusBar().showMessage(f"Added {added} song(s) to The Crate.", 3000)
+            msg = f"Added {added} song(s) to The Crate"
+            if skipped:
+                msg += f" ({skipped} duplicate(s) skipped)"
+            self.statusBar().showMessage(msg + ".", 3000)
+        elif skipped:
+            self.statusBar().showMessage(
+                f"Skipped {skipped} duplicate song(s) already in The Crate.", 3000
+            )
 
     def add_selected_to_crate(self):
-        tracks = self.selected_tracks()
+        tracks = self.selected_tracks_in_selection_order()
         if not tracks:
             QMessageBox.information(self, "No Selection", "Select one or more songs first.")
             return
         if not self.crate_panel.isVisible():
             self.toggle_crate_btn.setChecked(True)
         added, skipped = self.crate_panel.add_tracks(tracks)
-        msg = f"Added {added} song(s) to Crate"
-        if skipped:
-            msg += f" ({skipped} already in Crate)"
-        self.statusBar().showMessage(msg, 3000)
+        if added:
+            msg = f"Added {added} song(s) to Crate"
+            if skipped:
+                msg += f" ({skipped} already in Crate)"
+            self.statusBar().showMessage(msg, 3000)
+        elif skipped:
+            self.statusBar().showMessage(
+                f"Skipped {skipped} duplicate song(s) already in The Crate.", 3000
+            )
 
     def clear_session_edit_markings(self):
         self.model.clear_session_edits()
@@ -3306,6 +3710,7 @@ class MainWindow(QMainWindow):
         if self.scan_worker and self.scan_worker.isRunning():
             self.cancel_scan()
         before = list(self.model.all_tracks())
+        self._selection_order.clear()
         self.model.set_tracks([])
         self.proxy.clear_pinned_paths()
         self._update_refresh_filters_button()
@@ -3963,13 +4368,17 @@ class MainWindow(QMainWindow):
         self._apply_undo_or_redo(action, is_undo=False)
 
     def _load_tracks_into_crate_with_prompt(
-        self, tracks: list[Track], source_label: str
+        self,
+        tracks: list[Track],
+        source_label: str,
+        preserve_duplicates_if_empty: bool = False,
     ) -> tuple[int, int]:
         if not tracks:
             return 0, 0
         before = self.crate_panel.tracks()
+        was_empty = len(before) == 0
         replace = False
-        if self.crate_panel.count() > 0:
+        if not was_empty:
             ans = QMessageBox.question(
                 self,
                 "Load into Crate",
@@ -3995,29 +4404,22 @@ class MainWindow(QMainWindow):
             )
             return len(tracks), 0
         return self.crate_panel.add_tracks(
-            tracks, undo_label=f"Load '{source_label}' into Crate"
+            tracks,
+            undo_label=f"Load '{source_label}' into Crate",
+            allow_duplicates_override=True if (was_empty and preserve_duplicates_if_empty) else None,
         )
 
-    def load_playlist_into_crate(self):
-        all_tracks = self.model.active_tracks()
-        lib_root = Path(self.library_root) if self.library_root else None
+    def _on_playlist_files_dropped_to_crate(self, pl_paths: list[Path]):
+        for pl_path in pl_paths:
+            self.load_playlist_file_into_crate(pl_path)
 
-        last_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)
-        path_str, _ = QFileDialog.getOpenFileName(
-            self,
-            "Load Playlist into Crate",
-            last_dir,
-            "Playlists (*.m3u8 *.m3u);;All Files (*)",
-        )
-        if not path_str:
-            return
-
-        pl_path = Path(path_str)
+    def load_playlist_file_into_crate(self, pl_path: Path):
         self.settings.setValue("last_playlist_dir", str(pl_path.parent))
         try:
-            loaded_tracks, disk_n, offline_n = load_playlist_tracks_standalone(
-                pl_path, library_tracks=all_tracks, library_root=lib_root
-            )
+            res = self._load_playlist_with_foreign_notice(pl_path)
+            if res is None:
+                return
+            loaded_tracks, disk_n, offline_n = res
         except Exception as exc:
             QMessageBox.critical(self, "Load Error", f"Could not read playlist:\n{exc}")
             return
@@ -4031,7 +4433,9 @@ class MainWindow(QMainWindow):
             return
 
         was_empty = self.crate_panel.count() == 0
-        added, skipped = self._load_tracks_into_crate_with_prompt(loaded_tracks, pl_path.name)
+        added, skipped = self._load_tracks_into_crate_with_prompt(
+            loaded_tracks, pl_path.name, preserve_duplicates_if_empty=True
+        )
         if added == 0 and skipped == 0:
             return
         if was_empty or self.crate_panel.count() == len(loaded_tracks):
@@ -4044,6 +4448,18 @@ class MainWindow(QMainWindow):
         if skipped:
             parts.append(f"{skipped} duplicates skipped")
         self.statusBar().showMessage(" · ".join(parts), 4500)
+
+    def load_playlist_into_crate(self):
+        last_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Playlist into Crate",
+            last_dir,
+            "Playlists (*.m3u8 *.m3u);;All Files (*)",
+        )
+        if not path_str:
+            return
+        self.load_playlist_file_into_crate(Path(path_str))
 
     def import_spotify_into_crate(self):
         all_tracks = self.model.active_tracks()
@@ -4100,6 +4516,28 @@ class MainWindow(QMainWindow):
         keep_outside_root: bool = False,
         fallback_root: Optional[Path] = None,
     ):
+        moved_lookup: dict[str, str] = {}
+        for old_abs, new_dst in moved_pairs:
+            new_str = str(new_dst.resolve())
+            moved_lookup[old_abs] = new_str
+            if old_abs != new_str:
+                self._session_move_map[old_abs] = new_str
+            # Chain earlier moves (A -> B then B -> C becomes A -> C; drop A -> A after undo)
+            for orig_k, cur_v in list(self._session_move_map.items()):
+                if cur_v == old_abs:
+                    if orig_k == new_str:
+                        del self._session_move_map[orig_k]
+                    else:
+                        self._session_move_map[orig_k] = new_str
+        if self._selection_order and moved_lookup:
+            remapped_order: list[str] = []
+            seen_order: set[str] = set()
+            for p in self._selection_order:
+                np = moved_lookup.get(p, p)
+                if np not in seen_order:
+                    seen_order.add(np)
+                    remapped_order.append(np)
+            self._selection_order = remapped_order
         lib_path = Path(self.library_root) if self.library_root else None
         self.model.apply_moved_paths(
             moved_pairs,
@@ -4275,7 +4713,7 @@ class MainWindow(QMainWindow):
         )
         dlg.exec()
 
-    def run_quick_tag_to_file(self):
+    def run_quick_tag_to_file(self, _checked: bool = False, *, confirm: bool = True):
         tracks = self.selected_tracks()
         if not tracks:
             QMessageBox.information(self, "No Selection", "Select one or more songs first.")
@@ -4350,6 +4788,51 @@ class MainWindow(QMainWindow):
             for it in plan.items
             if it.enabled and it.status in {"move", "rename"}
         ]
+        if confirm:
+            n_move = sum(1 for it in plan.items if it.enabled and it.status == "move")
+            n_rename = sum(1 for it in plan.items if it.enabled and it.status == "rename")
+            action_parts: list[str] = []
+            if n_move:
+                action_parts.append(f"Move <b>{n_move}</b>")
+            if n_rename:
+                action_parts.append(f"Rename <b>{n_rename}</b>")
+            action_summary = " &amp; ".join(action_parts) + " track(s)"
+            dest_display = base_dir if not is_absolute_pattern(pattern) else pattern
+
+            extras: list[str] = []
+            if move_comp:
+                extras.append("Move companion files")
+            if prune_empty:
+                extras.append("Remove emptied source folders")
+            extras_html = (
+                "<br>Options: " + " · ".join(extras)
+                if extras
+                else ""
+            )
+
+            confirm_box = QMessageBox(self)
+            confirm_box.setIcon(QMessageBox.Icon.Information)
+            confirm_box.setWindowTitle("Quick Tag → File")
+            confirm_box.setTextFormat(Qt.TextFormat.RichText)
+            confirm_box.setText(
+                f"{action_summary} into:<br>"
+                f"<b style='color:#935dc9; font-size:13px;'>{html.escape(dest_display)}</b>"
+                f"<br><br>Pattern: <code>{html.escape(pattern)}</code>"
+                f"{extras_html}"
+            )
+            proceed_btn = confirm_box.addButton("Proceed", QMessageBox.ButtonRole.AcceptRole)
+            preview_btn = confirm_box.addButton("Open Preview...", QMessageBox.ButtonRole.ActionRole)
+            cancel_btn = confirm_box.addButton(QMessageBox.StandardButton.Cancel)
+            confirm_box.setDefaultButton(proceed_btn)
+            confirm_box.exec()
+
+            clicked = confirm_box.clickedButton()
+            if clicked == preview_btn:
+                self.open_tag_to_file_dialog()
+                return
+            if clicked != proceed_btn:
+                return
+
         self._release_player_if_affected(active_tracks)
 
         protected: list[Path] = []
@@ -4523,6 +5006,27 @@ class MainWindow(QMainWindow):
             lambda p, before_b, after_b: self._record_undo(
                 PlaylistFileAction(
                     label=f"Edit Paths in {p.name}",
+                    path=p,
+                    before_bytes=before_b,
+                    after_bytes=after_b,
+                )
+            )
+        )
+        dlg.exec()
+
+    def open_playlist_repair_dialog(self):
+        dlg = RefreshPlaylistDialog(
+            library_tracks=self.model.active_tracks(),
+            library_root=self.library_root or None,
+            settings=self.settings,
+            move_map=self._session_move_map,
+            initial_playlist_path=self._loaded_crate_playlist_path,
+            parent=self,
+        )
+        dlg.file_overwritten.connect(
+            lambda p, before_b, after_b: self._record_undo(
+                PlaylistFileAction(
+                    label=f"Repair Paths in {p.name}",
                     path=p,
                     before_bytes=before_b,
                     after_bytes=after_b,
