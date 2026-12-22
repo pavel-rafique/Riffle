@@ -191,8 +191,13 @@ from riffle.tag_editor import (
     read_all_track_tags,
     validate_new_tag_key,
 )
+from riffle.tag_lookup import (
+    TAG_LOOKUP_FIELDS,
+    TagLookupRules,
+)
 from riffle.undo import (
     ArtworkEditAction,
+    CompoundTagArtworkAction,
     CrateSnapshotAction,
     FileOrganizeAction,
     FolderCleanAction,
@@ -293,6 +298,8 @@ from riffle.ui.dialogs.playlists import (
 from riffle.ui.dialogs.tags import (
     AllTagsDialog,
     GoogleSearchDialog,
+    TagLookupDialog,
+    TagLookupRulesDialog,
     TagToFileDialog,
     _AddTagDialog,
 )
@@ -337,6 +344,9 @@ class MainWindow(QMainWindow):
         self._loaded_crate_playlist_path: Optional[Path] = None
         self._session_move_map: dict[str, str] = {}
         self._selection_order: list[str] = []
+        self._isolate_field: str = ""
+        self._isolate_value: str = ""
+        self._isolate_display: str = ""
         self._open_spotify_after_scan: bool = False
         self._last_active_list: str = "table"  # "table" or "crate"
         self._decade_buttons: list[tuple[QPushButton, int, int]] = []
@@ -664,6 +674,7 @@ class MainWindow(QMainWindow):
 
         clear_btn = QPushButton("Clear Filters")
         clear_btn.setIcon(ui_icon("window-close", QStyle.StandardPixmap.SP_DialogCloseButton))
+        clear_btn.setToolTip("Clear all search, filter & isolation criteria (Ctrl+Q)")
         clear_btn.clicked.connect(self.clear_filters)
         right_row.addWidget(clear_btn)
 
@@ -757,6 +768,7 @@ class MainWindow(QMainWindow):
                 "Missing Genre",
                 "Missing Album",
                 "Missing Artist",
+                "Missing Album Artist",
                 "Missing Composer",
                 "Missing Track #",
                 "Missing Cover Art",
@@ -889,6 +901,7 @@ class MainWindow(QMainWindow):
             TagItemDelegate(self._tag_suggestions_for_column, self.table)
         )
         self.table.setAlternatingRowColors(True)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_context_menu)
         self.table.selectionModel().selectionChanged.connect(
@@ -988,7 +1001,9 @@ class MainWindow(QMainWindow):
         )
         self.crate_panel.load_playlist_requested.connect(self.load_playlist_into_crate)
         self.crate_panel.import_spotify_requested.connect(self.import_spotify_into_crate)
-        self.crate_panel.show_in_main_list_requested.connect(self.show_track_in_main_list)
+        self.crate_panel.show_in_main_list_requested.connect(
+            self._on_crate_show_in_main_list_requested
+        )
         self.crate_panel.allow_duplicates_changed.connect(
             lambda checked: self.settings.setValue("crate_allow_duplicates", checked)
         )
@@ -1116,6 +1131,18 @@ class MainWindow(QMainWindow):
             lambda: self.open_all_tags_dialog(initial_tab="properties")
         )
 
+        self.tag_lookup_act = QAction("Online Auto-Tagger...\tCtrl+Shift+L", actions_menu)
+        self.tag_lookup_act.setIcon(
+            ui_icon("edit-find", QStyle.StandardPixmap.SP_BrowserReload)
+        )
+        self.tag_lookup_act.triggered.connect(lambda: self.open_tag_lookup_dialog())
+
+        self.tag_lookup_rules_act = QAction("Auto-Tagger Rules && Gemini...", actions_menu)
+        self.tag_lookup_rules_act.setIcon(
+            ui_icon("configure", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        )
+        self.tag_lookup_rules_act.triggered.connect(self.open_tag_lookup_rules_dialog)
+
         self.replaygain_act = QAction("ReplayGain Scanner...\tCtrl+Shift+R", actions_menu)
         self.replaygain_act.setIcon(
             ui_icon("audio-volume-high", QStyle.StandardPixmap.SP_MediaVolume)
@@ -1133,6 +1160,8 @@ class MainWindow(QMainWindow):
         self.clean_folders_act.triggered.connect(self.open_folder_cleaner_dialog)
 
         actions_menu.addAction(self.all_tags_act)
+        actions_menu.addAction(self.tag_lookup_act)
+        actions_menu.addAction(self.tag_lookup_rules_act)
         actions_menu.addAction(self.replaygain_act)
         actions_menu.addAction(self.find_dups_act)
         actions_menu.addAction(self.clean_folders_act)
@@ -1153,6 +1182,26 @@ class MainWindow(QMainWindow):
         bottom_row.addWidget(self.add_crate_btn)
         bottom_row.addWidget(self.tag_to_file_btn)
         bottom_row.addWidget(self.actions_menu_btn)
+
+        self.isolate_banner = QWidget()
+        iso_lay = QHBoxLayout(self.isolate_banner)
+        iso_lay.setContentsMargins(6, 0, 0, 0)
+        iso_lay.setSpacing(8)
+        iso_sep = QFrame()
+        iso_sep.setFrameShape(QFrame.Shape.VLine)
+        iso_sep.setFrameShadow(QFrame.Shadow.Sunken)
+        iso_lay.addWidget(iso_sep)
+        self.isolate_banner_lbl = QLabel("")
+        self.isolate_banner_lbl.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        iso_lay.addWidget(self.isolate_banner_lbl, 1)
+        clear_iso_btn = QPushButton("Clear (Ctrl+Shift+I)")
+        clear_iso_btn.setToolTip("Clear column isolation (Ctrl+Shift+I)")
+        clear_iso_btn.clicked.connect(self.clear_isolation)
+        iso_lay.addWidget(clear_iso_btn)
+        self.isolate_banner.setVisible(False)
+        bottom_row.addWidget(self.isolate_banner, 100)
         bottom_row.addStretch(1)
 
         left_pane = QWidget()
@@ -1250,6 +1299,26 @@ class MainWindow(QMainWindow):
 
         ttf_quick_shortcut = QShortcut(QKeySequence("Ctrl+Shift+T"), self)
         ttf_quick_shortcut.activated.connect(self.run_quick_tag_to_file)
+
+        tag_lookup_shortcut = QShortcut(QKeySequence("Ctrl+Shift+L"), self)
+        tag_lookup_shortcut.activated.connect(lambda: self.open_tag_lookup_dialog())
+
+        isolate_shortcut = QShortcut(QKeySequence("Ctrl+I"), self.table)
+        isolate_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        isolate_shortcut.activated.connect(self.isolate_current_cell)
+        self._isolate_shortcut = isolate_shortcut
+
+        clear_isolate_shortcut = QShortcut(QKeySequence("Ctrl+Shift+I"), self)
+        clear_isolate_shortcut.activated.connect(self.clear_isolation)
+        self._clear_isolate_shortcut = clear_isolate_shortcut
+
+        clear_all_filters_shortcut = QShortcut(QKeySequence("Ctrl+Q"), self)
+        clear_all_filters_shortcut.activated.connect(self.clear_filters)
+        self._clear_all_filters_shortcut = clear_all_filters_shortcut
+
+        open_folder_shortcut = QShortcut(QKeySequence("Ctrl+O"), self)
+        open_folder_shortcut.activated.connect(self.open_current_containing_folder)
+        self._open_folder_shortcut = open_folder_shortcut
 
         rg_shortcut = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
         rg_shortcut.activated.connect(self.open_replaygain_dialog)
@@ -2138,6 +2207,10 @@ class MainWindow(QMainWindow):
 
         self._sync_decade_buttons()
         self._prune_stale_combo_items()
+        self._isolate_field = ""
+        self._isolate_value = ""
+        self._isolate_display = ""
+        self._update_isolate_banner()
         self.apply_filters()
 
     def apply_filters(self):
@@ -2177,6 +2250,8 @@ class MainWindow(QMainWindow):
             dur_min=dur_min,
             dur_max=dur_max,
             audit=self.audit_combo.currentText(),
+            isolate_field=self._isolate_field,
+            isolate_value=self._isolate_value,
         )
         criteria_changed = criteria != self.proxy.criteria
         self.proxy.set_criteria(criteria)
@@ -2185,6 +2260,112 @@ class MainWindow(QMainWindow):
         self._update_refresh_filters_button()
         self._update_more_filters_button_label()
         self.update_stats()
+
+    @staticmethod
+    def _isolate_spec_for_column(col: int, track: Track) -> Optional[tuple[str, str, str, str]]:
+        """Returns (isolate_field, raw_value, label, display_value) for a main-table column, or None."""
+        if col == 1:
+            return ("title", track.title.strip(), "Title", track.title.strip() or "<Empty>")
+        if col == 2:
+            return ("artist", track.artist.strip(), "Artist", track.artist.strip() or "<Empty>")
+        if col == 3:
+            return ("album", track.album.strip(), "Album", track.album.strip() or "<Empty>")
+        if col == 4:
+            return ("genre", track.genre.strip(), "Genre", track.genre.strip() or "<Empty>")
+        if col == 5:
+            return ("language", track.language.strip(), "Language", track.language.strip() or "<Empty>")
+        if col == 6:
+            val = str(track.year) if track.year is not None else ""
+            return ("year", val, "Year", val or "<Empty>")
+        if col == 7:
+            return ("fmt", track.fmt, "Format", track.fmt)
+        if col == 11:
+            return ("composer", track.composer.strip(), "Composer", track.composer.strip() or "<Empty>")
+        if col == 12:
+            disp = f"{track.sample_rate / 1000:.1f} kHz" if track.sample_rate else "<Unknown>"
+            return ("sample_rate", str(track.sample_rate), "Sample Rate", disp)
+        if col == 13:
+            return ("comment", track.comment.strip(), "Comment", track.comment.strip() or "<Empty>")
+        if col == 14:
+            return (
+                "album_artist",
+                track.album_artist.strip(),
+                "Album Artist",
+                track.album_artist.strip() or "<Empty>",
+            )
+        if col == 16:
+            return ("has_cover", "1" if track.has_cover else "0", "Cover", "Has Cover" if track.has_cover else "No Cover")
+        if col == 17:
+            parent = Path(track.abs_path).parent
+            return (
+                "folder",
+                str(parent).replace("\\", "/").lower(),
+                "Folder",
+                parent.name or str(parent),
+            )
+        if col == 22:
+            disp = f"{track.bit_depth}-bit" if track.bit_depth > 1 else ("DSD" if track.bit_depth == 1 else "<Unknown>")
+            return ("bit_depth", str(track.bit_depth), "Bit Depth", disp)
+        return None
+
+    def _update_isolate_banner(self):
+        banner = getattr(self, "isolate_banner", None)
+        if banner is None:
+            return
+        if self._isolate_field:
+            self.isolate_banner_lbl.setText(
+                f"<b>Isolated:</b> {html.escape(self._isolate_display)}"
+            )
+            banner.setVisible(True)
+        else:
+            self.isolate_banner_lbl.clear()
+            banner.setVisible(False)
+
+    def isolate_by_index(self, proxy_idx: QModelIndex) -> bool:
+        """Isolates tracks matching the column & value at `proxy_idx` without altering other filters."""
+        if not proxy_idx.isValid():
+            return False
+        track = self._track_from_proxy_index(proxy_idx)
+        if track is None:
+            return False
+        spec = self._isolate_spec_for_column(proxy_idx.column(), track)
+        if spec is None:
+            self.statusBar().showMessage("This column cannot be isolated.", 2500)
+            return False
+        field_key, raw_val, col_lbl, disp_val = spec
+        self._isolate_field = field_key
+        self._isolate_value = raw_val
+        self._isolate_display = f'{col_lbl} = "{disp_val}"'
+        self._update_isolate_banner()
+        self.apply_filters()
+        self.statusBar().showMessage(
+            f'Isolated {col_lbl}: "{disp_val}" ({self.proxy.rowCount()} songs) — Ctrl+Shift+I to clear',
+            3500,
+        )
+        return True
+
+    def isolate_current_cell(self) -> bool:
+        """Isolates based on the currently active cell in the main table (Ctrl+I)."""
+        return self.isolate_by_index(self.table.currentIndex())
+
+    def clear_isolation(self) -> bool:
+        """Clears active column isolation (Ctrl+Shift+I) while preserving search & other filters."""
+        if not self._isolate_field:
+            return False
+        cur_trk = self.current_or_first_selected_track()
+        self._isolate_field = ""
+        self._isolate_value = ""
+        self._isolate_display = ""
+        self._update_isolate_banner()
+        self.apply_filters()
+        if cur_trk is not None:
+            src_row = self.model.row_for_path(cur_trk.abs_path)
+            if src_row is not None:
+                p_idx = self.proxy.mapFromSource(self.model.index(src_row, 1))
+                if p_idx.isValid():
+                    self.table.scrollTo(p_idx, QAbstractItemView.ScrollHint.PositionAtCenter)
+        self.statusBar().showMessage("Isolation cleared.", 2500)
+        return True
 
     def refresh_filters(self):
         """Re-apply current filters and unpin edited rows so fixed items drop out cleanly."""
@@ -2366,14 +2547,20 @@ class MainWindow(QMainWindow):
         trk = item.data(0, Qt.ItemDataRole.UserRole)
         return trk if isinstance(trk, Track) else None
 
+    def _on_crate_show_in_main_list_requested(self, payload):
+        if not payload:
+            self.statusBar().showMessage("Select a song in The Crate first.", 3000)
+            return
+        self.show_tracks_in_main_list(payload, primary_track=self._selected_crate_track())
+
     def show_selected_crate_track_in_main_list(self):
         if not self.crate_panel.isVisible():
             return
-        trk = self._selected_crate_track()
-        if trk is None:
+        tracks = self.crate_panel.selected_tracks()
+        if not tracks:
             self.statusBar().showMessage("Select a song in The Crate first.", 3000)
             return
-        self.show_track_in_main_list(trk)
+        self.show_tracks_in_main_list(tracks, primary_track=self._selected_crate_track())
 
     def _is_crate_focused(self) -> bool:
         if not self.crate_panel.isVisible():
@@ -2488,55 +2675,147 @@ class MainWindow(QMainWindow):
         """Selects and scrolls to `track` in the main table, clearing active filters if needed."""
         if track is None:
             return False
-        target_abs = track.abs_path
-        target_norm = target_abs.replace("\\", "/").lower()
+        return self.show_tracks_in_main_list([track], primary_track=track)
 
-        src_row = -1
+    def show_tracks_in_main_list(
+        self,
+        tracks,
+        primary_track: Optional[Track] = None,
+    ) -> bool:
+        """Selects one or more tracks in the main table, clearing active filters if any matched track is hidden."""
+        if tracks is None:
+            return False
+        raw_tracks = [tracks] if isinstance(tracks, Track) else list(tracks)
+        unique_tracks: list[Track] = []
+        seen_keys: set[str] = set()
+        for t in raw_tracks:
+            if not isinstance(t, Track):
+                continue
+            key = t.abs_path.replace("\\", "/").lower() if os.name == "nt" else t.abs_path
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            unique_tracks.append(t)
+
+        if not unique_tracks:
+            return False
+
+        exact_to_row: dict[str, int] = {}
+        norm_to_row: dict[str, int] = {}
         for r in range(self.model.rowCount()):
             cand = self.model.track_at(r)
             if cand is None or self.model.is_trashed(cand.abs_path):
                 continue
-            if cand.abs_path == target_abs or cand.abs_path.replace("\\", "/").lower() == target_norm:
-                src_row = r
-                break
+            if cand.abs_path not in exact_to_row:
+                exact_to_row[cand.abs_path] = r
+            key = cand.abs_path.replace("\\", "/").lower()
+            if key not in norm_to_row:
+                norm_to_row[key] = r
 
-        if src_row < 0:
-            self.statusBar().showMessage(
-                f"Not in current main list (scan its folder first): {track.title or Path(target_abs).name}",
-                4000,
-            )
+        matched: list[tuple[Track, int]] = []
+        seen_rows: set[int] = set()
+        for t in unique_tracks:
+            src_row = exact_to_row.get(t.abs_path)
+            if src_row is None:
+                src_row = norm_to_row.get(t.abs_path.replace("\\", "/").lower())
+            if src_row is not None and src_row not in seen_rows:
+                seen_rows.add(src_row)
+                matched.append((t, src_row))
+
+        if not matched:
+            if len(unique_tracks) == 1:
+                t0 = unique_tracks[0]
+                self.statusBar().showMessage(
+                    f"Not in current main list (scan its folder first): {t0.title or Path(t0.abs_path).name}",
+                    4000,
+                )
+            else:
+                self.statusBar().showMessage(
+                    f"None of the {len(unique_tracks)} selected Crate songs are in the current main list (scan their folder first).",
+                    4000,
+                )
             return False
 
-        src_idx = self.model.index(src_row, 1)
-        proxy_idx = self.proxy.mapFromSource(src_idx)
         cleared_filters = False
-        if not proxy_idx.isValid():
+        if any(
+            not self.proxy.mapFromSource(self.model.index(src_row, 1)).isValid()
+            for _t, src_row in matched
+        ):
             self.clear_filters()
-            proxy_idx = self.proxy.mapFromSource(src_idx)
             cleared_filters = True
 
-        if not proxy_idx.isValid():
+        visible_matched: list[tuple[Track, QModelIndex]] = []
+        for t, src_row in matched:
+            proxy_idx = self.proxy.mapFromSource(self.model.index(src_row, 1))
+            if proxy_idx.isValid():
+                visible_matched.append((t, proxy_idx))
+
+        if not visible_matched:
+            t0 = unique_tracks[0]
             self.statusBar().showMessage(
-                f"Could not locate in main list: {track.title or Path(target_abs).name}",
+                f"Could not locate in main list: {t0.title or Path(t0.abs_path).name}",
                 3500,
             )
             return False
 
+        focus_proxy_idx = visible_matched[0][1]
+        if isinstance(primary_track, Track):
+            primary_exact = primary_track.abs_path
+            primary_key = primary_exact.replace("\\", "/").lower()
+            for t, p_idx in visible_matched:
+                if t.abs_path == primary_exact:
+                    focus_proxy_idx = p_idx
+                    break
+            else:
+                for t, p_idx in visible_matched:
+                    if t.abs_path.replace("\\", "/").lower() == primary_key:
+                        focus_proxy_idx = p_idx
+                        break
+
         sel_model = self.table.selectionModel()
         if sel_model is not None:
-            sel_model.setCurrentIndex(
-                proxy_idx,
+            selection = QItemSelection()
+            last_col = max(0, self.model.columnCount() - 1)
+            for _t, p_idx in visible_matched:
+                row = p_idx.row()
+                selection.select(
+                    self.proxy.index(row, 0),
+                    self.proxy.index(row, last_col),
+                )
+            sel_model.select(
+                selection,
                 QItemSelectionModel.SelectionFlag.ClearAndSelect
                 | QItemSelectionModel.SelectionFlag.Rows,
             )
-        self.table.scrollTo(proxy_idx, QAbstractItemView.ScrollHint.PositionAtCenter)
+            sel_model.setCurrentIndex(
+                focus_proxy_idx,
+                QItemSelectionModel.SelectionFlag.NoUpdate,
+            )
+
+        self.table.scrollTo(focus_proxy_idx, QAbstractItemView.ScrollHint.PositionAtCenter)
         self.table.setFocus()
         self._mark_active_list("table")
         self._refresh_artwork_panel()
 
-        disp = f"{track.artist} — {track.title}" if track.artist else track.title
         suffix = " (filters cleared)" if cleared_filters else ""
-        self.statusBar().showMessage(f"Shown in main list: {disp}{suffix}", 3500)
+        if len(unique_tracks) == 1:
+            t0 = visible_matched[0][0]
+            disp = f"{t0.artist} — {t0.title}" if t0.artist else t0.title
+            self.statusBar().showMessage(f"Shown in main list: {disp}{suffix}", 3500)
+        else:
+            found_n = len(visible_matched)
+            total_n = len(unique_tracks)
+            missing_n = total_n - found_n
+            if missing_n > 0:
+                self.statusBar().showMessage(
+                    f"Selected {found_n} of {total_n} songs in main list ({missing_n} not in current list){suffix}",
+                    4000,
+                )
+            else:
+                self.statusBar().showMessage(
+                    f"Selected {found_n} songs in main list{suffix}",
+                    3500,
+                )
         return True
 
     def _active_list_track(self) -> tuple[Optional[Track], str]:
@@ -2626,6 +2905,13 @@ class MainWindow(QMainWindow):
 
     def open_in_external_app(self, track: Track):
         QDesktopServices.openUrl(QUrl.fromLocalFile(track.abs_path))
+
+    def open_current_containing_folder(self):
+        trk, _src = self._active_list_track()
+        if trk is None:
+            self.statusBar().showMessage("Select a song first to open its folder.", 2500)
+            return
+        self.open_containing_folder(trk)
 
     def open_containing_folder(self, track: Track):
         if not reveal_file_in_file_manager(track.abs_path):
@@ -2749,7 +3035,9 @@ class MainWindow(QMainWindow):
 
         menu = QMenu(self)
 
-        # 1. Inline Cell Edit (editable tag cells only)
+        # 1. Cell Actions (contextual to clicked cell)
+        has_cell_group = False
+        ctx_field_key = TrackTableModel.COLUMN_TO_TAG_FIELD.get(idx.column())
         if idx.column() in TrackTableModel.COLUMN_TO_TAG_FIELD and not is_trashed:
             edit_cell_act = QAction(f"Edit {col_name}...\tF2", self)
             edit_cell_act.setIcon(
@@ -2757,6 +3045,7 @@ class MainWindow(QMainWindow):
             )
             edit_cell_act.triggered.connect(lambda: self.table.edit(idx))
             menu.addAction(edit_cell_act)
+            has_cell_group = True
 
             clipboard = QApplication.clipboard()
             clip_txt = (clipboard.text() if clipboard is not None else "").strip()
@@ -2772,9 +3061,28 @@ class MainWindow(QMainWindow):
                     lambda _chk=False, pidx=idx: self.paste_text_into_current_tag_cell(pidx)
                 )
                 menu.addAction(paste_cell_act)
+
+        iso_spec = self._isolate_spec_for_column(idx.column(), track)
+        if iso_spec is not None:
+            _fk, _rv, iso_lbl, iso_disp = iso_spec
+            short_iso = iso_disp if len(iso_disp) <= 32 else iso_disp[:29] + "..."
+            iso_act = QAction(
+                f'Isolate {iso_lbl}: "{short_iso.replace("&", "&&")}"\tCtrl+I', self
+            )
+            iso_act.setIcon(ui_icon("view-filter", QStyle.StandardPixmap.SP_FileDialogListView))
+            iso_act.triggered.connect(lambda _chk=False, pidx=idx: self.isolate_by_index(pidx))
+            menu.addAction(iso_act)
+            has_cell_group = True
+        if self._isolate_field:
+            clear_iso_act = QAction("Clear Isolation\tCtrl+Shift+I", self)
+            clear_iso_act.setIcon(make_clear_list_icon())
+            clear_iso_act.triggered.connect(self.clear_isolation)
+            menu.addAction(clear_iso_act)
+            has_cell_group = True
+        if has_cell_group:
             menu.addSeparator()
 
-        # 2. External Playback & Crate
+        # 2. Play & Crate
         ext_play_act = QAction("Play in External Music App", self)
         ext_play_act.setIcon(ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay))
         ext_play_act.triggered.connect(lambda: self.open_in_external_app(track))
@@ -2785,7 +3093,7 @@ class MainWindow(QMainWindow):
         add_crate_act.triggered.connect(self.add_selected_to_crate)
         menu.addAction(add_crate_act)
 
-        # 3. Metadata & Cover Artwork
+        # 3. Tagging & Metadata
         if not is_trashed:
             menu.addSeparator()
             all_tags_ctx = QAction("Properties && All Tags...\tAlt+Enter", self)
@@ -2797,12 +3105,33 @@ class MainWindow(QMainWindow):
             )
             menu.addAction(all_tags_ctx)
 
-            rg_ctx = QAction("ReplayGain Scanner...\tCtrl+Shift+R", self)
-            rg_ctx.setIcon(
-                ui_icon("audio-volume-high", QStyle.StandardPixmap.SP_MediaVolume)
+            autotag_menu = menu.addMenu("Auto-Tag Online")
+            autotag_menu.setIcon(ui_icon("edit-find", QStyle.StandardPixmap.SP_BrowserReload))
+            if ctx_field_key and ctx_field_key != "comment":
+                autotag_col_act = QAction(f"Auto-Tag {col_name} Only...", self)
+                autotag_col_act.triggered.connect(
+                    lambda _chk=False, fk=ctx_field_key: self.open_tag_lookup_dialog(focus_field=fk)
+                )
+                autotag_menu.addAction(autotag_col_act)
+            autotag_all_act = QAction("Auto-Tag All Fields && Cover...\tCtrl+Shift+L", self)
+            autotag_all_act.triggered.connect(lambda: self.open_tag_lookup_dialog())
+            autotag_menu.addAction(autotag_all_act)
+            autotag_menu.addSeparator()
+            for fk, flabel in TAG_LOOKUP_FIELDS:
+                f_act = QAction(f"Auto-Tag {flabel}...", self)
+                f_act.triggered.connect(
+                    lambda _chk=False, _fk=fk: self.open_tag_lookup_dialog(focus_field=_fk)
+                )
+                autotag_menu.addAction(f_act)
+            cover_lookup_act = QAction("Fetch Cover Art Online...", self)
+            cover_lookup_act.triggered.connect(
+                lambda: self.open_tag_lookup_dialog(focus_field="cover_art")
             )
-            rg_ctx.triggered.connect(self.open_replaygain_dialog)
-            menu.addAction(rg_ctx)
+            autotag_menu.addAction(cover_lookup_act)
+            autotag_menu.addSeparator()
+            rules_ctx_act = QAction("Auto-Tagger Rules && Gemini...", self)
+            rules_ctx_act.triggered.connect(self.open_tag_lookup_rules_dialog)
+            autotag_menu.addAction(rules_ctx_act)
 
             art_menu = menu.addMenu("Cover Artwork")
             art_menu.setIcon(ui_icon("insert-image", QStyle.StandardPixmap.SP_DialogOpenButton))
@@ -2818,6 +3147,13 @@ class MainWindow(QMainWindow):
             paste_art_act.triggered.connect(self.paste_artwork_from_clipboard)
             art_menu.addAction(paste_art_act)
 
+            fetch_art_ctx = QAction("Fetch Cover Art Online...", self)
+            fetch_art_ctx.setIcon(ui_icon("edit-find", QStyle.StandardPixmap.SP_BrowserReload))
+            fetch_art_ctx.triggered.connect(
+                lambda: self.open_tag_lookup_dialog(focus_field="cover_art")
+            )
+            art_menu.addAction(fetch_art_ctx)
+
             if track.has_cover or any(t.has_cover for t in self.selected_tracks()):
                 rem_art_act = QAction("Remove Cover Artwork...", self)
                 rem_art_act.setIcon(
@@ -2826,78 +3162,16 @@ class MainWindow(QMainWindow):
                 rem_art_act.triggered.connect(self.remove_selected_artwork)
                 art_menu.addAction(rem_art_act)
 
+            rg_ctx = QAction("ReplayGain Scanner...\tCtrl+Shift+R", self)
+            rg_ctx.setIcon(
+                ui_icon("audio-volume-high", QStyle.StandardPixmap.SP_MediaVolume)
+            )
+            rg_ctx.triggered.connect(self.open_replaygain_dialog)
+            menu.addAction(rg_ctx)
+
         menu.addSeparator()
 
-        # 4. Web Lookup, Quick Filter & Copy
-        short_q = google_query if len(google_query) <= 44 else google_query[:41] + "..."
-        safe_q = short_q.replace("&", "&&")
-        google_act = QAction(f'Search Google: "{safe_q}"\tCtrl+G', self)
-        google_act.setIcon(ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView))
-        google_act.triggered.connect(lambda: self.lookup_track_on_web(track, "google"))
-        menu.addAction(google_act)
-
-        web_menu = menu.addMenu("More Web Lookups")
-        web_menu.setIcon(ui_icon("internet-web-browser", QStyle.StandardPixmap.SP_DriveNetIcon))
-        customize_g_act = QAction("Customize Google Search...\tCtrl+Shift+G", self)
-        customize_g_act.setIcon(
-            ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
-        )
-        customize_g_act.triggered.connect(lambda: self.open_google_search_customizer(track))
-        web_menu.addAction(customize_g_act)
-
-        presets = self._saved_google_presets()
-        if presets:
-            web_menu.addSeparator()
-            for preset in presets[:10]:
-                pq = build_custom_google_query(track, preset)
-                pq_short = pq if len(pq) <= 46 else pq[:43] + "..."
-                p_act = QAction(f'Google: "{pq_short.replace("&", "&&")}"', self)
-                p_act.setToolTip(preset)
-                p_act.triggered.connect(
-                    lambda _chk=False, t=track, tpl=preset: self.lookup_track_on_web(
-                        t, "google", custom_template=tpl
-                    )
-                )
-                web_menu.addAction(p_act)
-
-        web_menu.addSeparator()
-        mb_act = QAction("Lookup Release on MusicBrainz", self)
-        mb_act.triggered.connect(lambda: self.lookup_track_on_web(track, "musicbrainz"))
-        web_menu.addAction(mb_act)
-
-        discogs_act = QAction("Lookup Master Release on Discogs", self)
-        discogs_act.triggered.connect(lambda: self.lookup_track_on_web(track, "discogs"))
-        web_menu.addAction(discogs_act)
-
-        qf_menu = menu.addMenu("Filter by This Song's...")
-        qf_menu.setIcon(ui_icon("view-filter", QStyle.StandardPixmap.SP_FileDialogListView))
-        if track.artist:
-            a_act = QAction(f"Artist: {track.artist.replace('&', '&&')}", self)
-            a_act.triggered.connect(lambda: self.artist_edit.setText(track.artist))
-            qf_menu.addAction(a_act)
-        if track.album:
-            alb_act = QAction(f"Album: {track.album.replace('&', '&&')}", self)
-            alb_act.triggered.connect(lambda: self.album_edit.setText(track.album))
-            qf_menu.addAction(alb_act)
-        lang_label = track.language or UNTAGGED_FILTER
-        l_act = QAction(f"Language: {lang_label.replace('&', '&&')}", self)
-        l_act.triggered.connect(
-            lambda: self._quick_filter_combo(self.language_combo, track.language)
-        )
-        qf_menu.addAction(l_act)
-
-        gen_label = track.genre or UNTAGGED_FILTER
-        g_act = QAction(f"Genre: {gen_label.replace('&', '&&')}", self)
-        g_act.triggered.connect(
-            lambda: self._quick_filter_combo(self.genre_combo, track.genre)
-        )
-        qf_menu.addAction(g_act)
-
-        if track.year is not None:
-            y_act = QAction(f"Year: {track.year}", self)
-            y_act.triggered.connect(lambda: self.set_year_range(track.year, track.year))
-            qf_menu.addAction(y_act)
-
+        # 4. Copy, Browser Search & Files
         copy_menu = menu.addMenu("Copy")
         copy_menu.setIcon(ui_icon("edit-copy", QStyle.StandardPixmap.SP_DirLinkIcon))
         copy_cell_act = QAction(
@@ -2925,22 +3199,59 @@ class MainWindow(QMainWindow):
         copy_path_act.triggered.connect(lambda: self._copy_text(track.abs_path))
         copy_menu.addAction(copy_path_act)
 
-        menu.addSeparator()
+        web_menu = menu.addMenu("Open in Browser")
+        web_menu.setIcon(ui_icon("internet-web-browser", QStyle.StandardPixmap.SP_DriveNetIcon))
+        short_q = google_query if len(google_query) <= 44 else google_query[:41] + "..."
+        safe_q = short_q.replace("&", "&&")
+        google_act = QAction(f'Google: "{safe_q}"\tCtrl+G', self)
+        google_act.setIcon(ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView))
+        google_act.triggered.connect(lambda: self.lookup_track_on_web(track, "google"))
+        web_menu.addAction(google_act)
 
-        # 5. Folder, Organize/Transfer & Playlists
-        open_dir_act = QAction("Open Containing Folder", self)
+        customize_g_act = QAction("Customize Google Search...\tCtrl+Shift+G", self)
+        customize_g_act.setIcon(
+            ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        )
+        customize_g_act.triggered.connect(lambda: self.open_google_search_customizer(track))
+        web_menu.addAction(customize_g_act)
+
+        presets = self._saved_google_presets()
+        if presets:
+            web_menu.addSeparator()
+            for preset in presets[:10]:
+                pq = build_custom_google_query(track, preset)
+                pq_short = pq if len(pq) <= 46 else pq[:43] + "..."
+                p_act = QAction(f'Google: "{pq_short.replace("&", "&&")}"', self)
+                p_act.setToolTip(preset)
+                p_act.triggered.connect(
+                    lambda _chk=False, t=track, tpl=preset: self.lookup_track_on_web(
+                        t, "google", custom_template=tpl
+                    )
+                )
+                web_menu.addAction(p_act)
+
+        web_menu.addSeparator()
+        mb_act = QAction("MusicBrainz (Web)", self)
+        mb_act.triggered.connect(lambda: self.lookup_track_on_web(track, "musicbrainz"))
+        web_menu.addAction(mb_act)
+
+        discogs_act = QAction("Discogs (Web)", self)
+        discogs_act.triggered.connect(lambda: self.lookup_track_on_web(track, "discogs"))
+        web_menu.addAction(discogs_act)
+
+        open_dir_act = QAction("Open Containing Folder\tCtrl+O", self)
         open_dir_act.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
         open_dir_act.triggered.connect(lambda: self.open_containing_folder(track))
         menu.addAction(open_dir_act)
 
-        org_menu = menu.addMenu("Organize / Transfer")
+        org_menu = menu.addMenu("Organize && Playlist")
         org_menu.setIcon(make_move_icon())
         ttf_quick_ctx = QAction("Tag → File (Quick)\tCtrl+Shift+T", self)
         ttf_quick_ctx.setIcon(make_move_icon())
         ttf_quick_ctx.triggered.connect(self.run_quick_tag_to_file)
         org_menu.addAction(ttf_quick_ctx)
 
-        ttf_prev_ctx = QAction("Tag → File (Preview & Pattern)...\tCtrl+P", self)
+        ttf_prev_ctx = QAction("Tag → File (Preview && Pattern)...\tCtrl+P", self)
         ttf_prev_ctx.setIcon(
             ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
         )
@@ -2958,29 +3269,28 @@ class MainWindow(QMainWindow):
         move_files_act.triggered.connect(lambda: self.open_transfer_dialog("move"))
         org_menu.addAction(move_files_act)
 
-        pl_menu = menu.addMenu("Playlist")
-        pl_menu.setIcon(ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton))
+        org_menu.addSeparator()
         create_pl_act = QAction("Create Playlist from Selected...", self)
         create_pl_act.setIcon(ui_icon("document-save", QStyle.StandardPixmap.SP_DialogSaveButton))
         create_pl_act.triggered.connect(lambda: self.open_playlist_dialog("create"))
-        pl_menu.addAction(create_pl_act)
+        org_menu.addAction(create_pl_act)
 
         update_pl_act = QAction("Update Existing Playlist with Selected...", self)
         update_pl_act.setIcon(ui_icon("view-refresh", QStyle.StandardPixmap.SP_BrowserReload))
         update_pl_act.triggered.connect(lambda: self.open_playlist_dialog("update"))
-        pl_menu.addAction(update_pl_act)
+        org_menu.addAction(update_pl_act)
 
         menu.addSeparator()
 
-        # 6. Remove / Trash
-        remove_list_act = QAction("Remove (from list only)\tDel", self)
+        # 5. Remove & Trash
+        remove_list_act = QAction("Remove from List\tDel", self)
         remove_list_act.setIcon(
             ui_icon("list-remove", QStyle.StandardPixmap.SP_DialogDiscardButton)
         )
         remove_list_act.triggered.connect(self.remove_selected_from_list)
         menu.addAction(remove_list_act)
 
-        trash_files_act = QAction("Move Selected to Trash...\tCtrl+Del", self)
+        trash_files_act = QAction("Move to Trash...\tCtrl+Del", self)
         trash_files_act.setIcon(ui_icon("user-trash", QStyle.StandardPixmap.SP_TrashIcon))
         trash_files_act.triggered.connect(self.trash_selected_tracks)
         menu.addAction(trash_files_act)
@@ -3497,6 +3807,60 @@ class MainWindow(QMainWindow):
             f"{label}: updated {len(updated_pairs)} song(s).", 3500
         )
 
+    def open_tag_lookup_rules_dialog(self):
+        rules = TagLookupRules.from_settings(self.settings)
+        dlg = TagLookupRulesDialog(rules, settings=self.settings, parent=self)
+        dlg.exec()
+
+    def open_tag_lookup_dialog(self, focus_field: Optional[str] = None):
+        tracks = self.selected_tracks()
+        if not tracks:
+            cur = self.current_or_first_selected_track()
+            if cur is not None and not self.model.is_trashed(cur.abs_path):
+                tracks = [cur]
+        if not tracks:
+            self.statusBar().showMessage(
+                "No songs selected — opened Auto-Tagger Rules & Gemini.", 3500
+            )
+            self.open_tag_lookup_rules_dialog()
+            return
+
+        writable = [t for t in tracks if Path(t.abs_path).suffix.lower() not in {".aac", ".dff"}]
+        if not writable:
+            QMessageBox.information(
+                self,
+                "Read-Only Format",
+                "Selected file(s) are read-only (.aac / .dff) and cannot be tagged.",
+            )
+            return
+
+        dlg = TagLookupDialog(
+            writable,
+            settings=self.settings,
+            focus_field=focus_field,
+            auto_start=True,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        tag_changes = dlg.per_file_tag_changes()
+        art_changes = dlg.per_file_artwork()
+        if not tag_changes and not art_changes:
+            return
+
+        affected_paths = set(tag_changes.keys()) | set(art_changes.keys())
+        affected_tracks = [t for t in writable if t.abs_path in affected_paths]
+        if not affected_tracks:
+            return
+
+        self._start_metadata_write(
+            tracks=affected_tracks,
+            label="Online Auto-Tagger",
+            per_file_tag_changes=tag_changes or None,
+            per_file_artwork=art_changes or None,
+        )
+
     def _start_metadata_write(
         self,
         tracks: list[Track],
@@ -3505,6 +3869,7 @@ class MainWindow(QMainWindow):
         artwork_mode: Optional[str] = None,
         artwork_payload: Optional[ArtworkPayload] = None,
         per_file_tag_changes: Optional[dict[str, dict[str, str]]] = None,
+        per_file_artwork: Optional[dict[str, Optional[ArtworkPayload]]] = None,
     ):
         if self.meta_worker and self.meta_worker.isRunning():
             QMessageBox.information(
@@ -3534,23 +3899,48 @@ class MainWindow(QMainWindow):
 
         self._meta_label = label
         self._pending_undo_action = None
-        if per_file_tag_changes:
+        if per_file_tag_changes or per_file_artwork:
             before_tags: dict[str, dict[str, str]] = {}
             after_tags: dict[str, dict[str, str]] = {}
+            before_art: dict[str, Optional[ArtworkPayload]] = {}
+            after_art: dict[str, Optional[ArtworkPayload]] = {}
             for trk in tracks:
-                f_changes = per_file_tag_changes.get(trk.abs_path)
-                if not f_changes:
-                    continue
-                prev_map: dict[str, str] = {}
-                for field_name in f_changes:
-                    prev_map[field_name] = str(getattr(trk, field_name, "") or "")
-                before_tags[trk.abs_path] = prev_map
-                after_tags[trk.abs_path] = dict(f_changes)
-            if after_tags:
+                f_changes = per_file_tag_changes.get(trk.abs_path) if per_file_tag_changes else None
+                if f_changes:
+                    prev_map: dict[str, str] = {}
+                    for field_name in f_changes:
+                        prev_map[field_name] = TrackTableModel._field_value_for_track(
+                            trk, field_name
+                        )
+                    before_tags[trk.abs_path] = prev_map
+                    after_tags[trk.abs_path] = dict(f_changes)
+                if per_file_artwork is not None and trk.abs_path in per_file_artwork:
+                    try:
+                        before_art[trk.abs_path] = extract_track_artwork(trk.abs_path)
+                    except Exception:
+                        before_art[trk.abs_path] = None
+                    after_art[trk.abs_path] = per_file_artwork[trk.abs_path]
+
+            affected_count = len(set(after_tags.keys()) | set(after_art.keys()))
+            if after_tags and after_art:
+                self._pending_undo_action = CompoundTagArtworkAction(
+                    label=f"{label} ({affected_count} song(s))",
+                    before_tags=before_tags,
+                    after_tags=after_tags,
+                    before_art=before_art,
+                    after_art=after_art,
+                )
+            elif after_tags:
                 self._pending_undo_action = TagEditAction(
                     label=f"{label} ({len(after_tags)} song(s))",
                     before_tags=before_tags,
                     after_tags=after_tags,
+                )
+            elif after_art:
+                self._pending_undo_action = ArtworkEditAction(
+                    label=f"{label} ({len(after_art)} song(s))",
+                    before_art=before_art,
+                    after_art=after_art,
                 )
         elif tag_changes:
             before_tags: dict[str, dict[str, str]] = {}
@@ -3591,6 +3981,7 @@ class MainWindow(QMainWindow):
             artwork_mode=artwork_mode,
             artwork_payload=artwork_payload,
             per_file_tag_changes=per_file_tag_changes,
+            per_file_artwork=per_file_artwork,
         )
         self.meta_worker.progress.connect(self._on_meta_worker_progress)
         self._meta_prog.canceled.connect(self.meta_worker.cancel)
@@ -3628,6 +4019,15 @@ class MainWindow(QMainWindow):
                     act.before_art = {k: v for k, v in act.before_art.items() if k in succeeded}
                     act.after_art = {k: v for k, v in act.after_art.items() if k in succeeded}
                     if act.before_art:
+                        self._record_undo(act)
+                elif isinstance(act, CompoundTagArtworkAction):
+                    act.before_tags = {k: v for k, v in act.before_tags.items() if k in succeeded}
+                    act.after_tags = {k: v for k, v in act.after_tags.items() if k in succeeded}
+                    act.before_art = {k: v for k, v in act.before_art.items() if k in succeeded}
+                    act.after_art = {k: v for k, v in act.after_art.items() if k in succeeded}
+                    if act.before_tags:
+                        self.model.record_session_tag_edits(act.before_tags, updated_pairs)
+                    if act.before_tags or act.before_art:
                         self._record_undo(act)
             self._pending_undo_action = None
             self._pin_edited_tracks_if_filtered(updated_pairs)
@@ -3712,6 +4112,12 @@ class MainWindow(QMainWindow):
         before = list(self.model.all_tracks())
         self._selection_order.clear()
         self.model.set_tracks([])
+        if self._isolate_field:
+            self._isolate_field = ""
+            self._isolate_value = ""
+            self._isolate_display = ""
+            self._update_isolate_banner()
+            self.apply_filters()
         self.proxy.clear_pinned_paths()
         self._update_refresh_filters_button()
         if before:
@@ -4199,6 +4605,20 @@ class MainWindow(QMainWindow):
                 tracks_by_path=tracks_by_path,
                 library_root=lib_path,
                 art_map=art_map,
+            )
+        elif isinstance(action, CompoundTagArtworkAction):
+            tag_map = action.before_tags if is_undo else action.after_tags
+            art_map = action.before_art if is_undo else action.after_art
+            all_p = set(tag_map.keys()) | set(art_map.keys())
+            affected = [tracks_by_path[p] for p in all_p if p in tracks_by_path]
+            self._release_player_if_affected(affected)
+            self._undo_meta_label = f"{verb}: {action.label}"
+            self._undo_meta_before_tags = action.before_tags if tag_map else None
+            self._undo_meta_worker = UndoMetadataWorker(
+                tracks_by_path=tracks_by_path,
+                library_root=lib_path,
+                tag_map=tag_map or None,
+                art_map=art_map or None,
             )
         elif isinstance(action, RawTagEditAction):
             set_tags = action.before_set if is_undo else action.after_set

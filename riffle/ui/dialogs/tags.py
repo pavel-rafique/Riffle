@@ -79,6 +79,7 @@ from riffle.ui.common import (
     format_size,
     ui_icon,
 )
+from riffle.ui.dialogs.tag_lookup import TagLookupDialog, TagLookupRulesDialog
 from riffle.undo import RawTagEditAction
 from typing import (
     Callable,

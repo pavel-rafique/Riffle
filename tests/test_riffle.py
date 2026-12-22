@@ -5677,6 +5677,48 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
 
             # 3. Track not in main list returns False cleanly
             self.assertFalse(win.show_track_in_main_list(t_ext))
+
+            # 4. Multi-song selection in Crate selects all found songs in main list (ignoring missing ones)
+            from PyQt6.QtCore import QItemSelectionModel
+
+            t3 = _make_track(abs_path="/tmp/c3.flac", title="Gamma Song", artist="Artist Three")
+            win.model.set_tracks([t1, t2, t3])
+            win.crate_panel.clear_all()
+            win.crate_panel.add_tracks([t1, t_ext, t3])
+            win.search_edit.setText("Alpha")
+            win.apply_filters()
+            self.assertEqual(win.proxy.rowCount(), 1)  # t3 hidden by filter
+
+            win.crate_panel.tree.clearSelection()
+            it0 = win.crate_panel.tree.topLevelItem(0)
+            it1 = win.crate_panel.tree.topLevelItem(1)
+            it2 = win.crate_panel.tree.topLevelItem(2)
+            it0.setSelected(True)
+            it1.setSelected(True)  # t_ext (not in main list)
+            it2.setSelected(True)
+            win.crate_panel.tree.setCurrentItem(it2, 1, QItemSelectionModel.SelectionFlag.NoUpdate)
+
+            win.show_selected_crate_track_in_main_list()
+            app.processEvents()
+
+            self.assertEqual(win.search_edit.text(), "")
+            self.assertEqual(
+                {t.abs_path for t in win.selected_tracks()},
+                {t1.abs_path, t3.abs_path},
+            )
+            cur_main = win._track_from_proxy_index(win.table.currentIndex())
+            self.assertIsNotNone(cur_main)
+            self.assertEqual(cur_main.abs_path, t3.abs_path)
+            self.assertIn("2 of 3", win.statusBar().currentMessage())
+            self.assertIn("filters cleared", win.statusBar().currentMessage())
+
+            # 5. Multi-song selection where none exist in main list returns False without clearing filters
+            t_ext2 = _make_track(abs_path="/tmp/missing_ext2.flac", title="External Two", artist="Other")
+            win.crate_panel.add_tracks([t_ext2])
+            win.search_edit.setText("Alpha")
+            win.apply_filters()
+            self.assertFalse(win.show_tracks_in_main_list([t_ext, t_ext2]))
+            self.assertEqual(win.search_edit.text(), "Alpha")
             win.close()
 
     def test_crate_and_main_list_spacebar_and_transport_play_pause(self):
@@ -6050,10 +6092,19 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             it2.setSelected(True)
             win.crate_panel.tree.setCurrentItem(it1, 1, QItemSelectionModel.SelectionFlag.NoUpdate)
             self.assertEqual(win._selected_crate_track().abs_path, t2.abs_path)
-            emitted: list[str] = []
-            win.crate_panel.show_in_main_list_requested.connect(lambda trk: emitted.append(trk.abs_path))
+            emitted: list[list[str]] = []
+            win.crate_panel.show_in_main_list_requested.connect(
+                lambda trks: emitted.append([t.abs_path for t in trks])
+            )
             win.crate_panel._emit_show_selected_in_main()
-            self.assertEqual(emitted, [t2.abs_path])
+            self.assertEqual(emitted, [[t1.abs_path, t2.abs_path, t3.abs_path]])
+            self.assertEqual(
+                {t.abs_path for t in win.selected_tracks()},
+                {t1.abs_path, t2.abs_path, t3.abs_path},
+            )
+            cur_trk = win._track_from_proxy_index(win.table.currentIndex())
+            self.assertIsNotNone(cur_trk)
+            self.assertEqual(cur_trk.abs_path, t2.abs_path)
 
             # 2. Foreign playlist Choose Different Folder -> 0 matches keeps dialog open instead of silent load
             pl = root / "foreign.m3u8"
@@ -6119,6 +6170,678 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             dlg.load_playlist(pl_linux)
             self.assertEqual(dlg._current_old_prefix(), "/home/pavel/Music")
             dlg.close()
+
+    def test_tag_lookup_rules_normalizer_and_prompt_compiler(self):
+        """TagLookupRules normalizer enforces all flexible per-field options and compiles Gemini prompt instructions."""
+        from riffle.tag_lookup import (
+            LookupCandidate,
+            TagLookupRules,
+            normalize_candidate_for_riffle,
+            normalize_date_string,
+        )
+
+        # 1. Protected bands & Style 1 vs Style 2 feat.
+        cand_collab = LookupCandidate(
+            source="MusicBrainz",
+            title="01 - Get Lucky (feat. Pharrell Williams) [320kbps] (Official Audio)",
+            artists=["Daft Punk"],
+            album_artist="Daft Punk",
+            album="Random Access Memories",
+            composers=["Thomas Bangalter", "Guy-Manuel de Homem-Christo"],
+            genres=["Electronic", "Hip Hop"],
+            languages=["eng"],
+            original_date="2013-04-19",
+            release_date="2023-05-12",
+            track_num=8,
+            track_total=13,
+            disc_num=1,
+            disc_total=1,
+        )
+        r_default = TagLookupRules()
+        norm1 = normalize_candidate_for_riffle(cand_collab, r_default)
+        self.assertEqual(norm1["title"], "Get Lucky")
+        self.assertEqual(norm1["artist"], "Daft Punk; Pharrell Williams")
+        self.assertEqual(norm1["album_artist"], "Daft Punk")
+        self.assertEqual(norm1["date"], "2013-04-19")
+        self.assertEqual(norm1["genre"], "Electronic; Hip-Hop")
+        self.assertEqual(norm1["language"], "English")
+        self.assertEqual(norm1["track_num"], "8/13")
+        self.assertEqual(norm1["disc_num"], "")
+
+        # Style 2 + Remaster + Year Only + Composer in Artist Always
+        r_custom = TagLookupRules(
+            feat_style="title",
+            composer_in_artist="always",
+            date_source="remaster",
+            date_format="year_only",
+            custom_gemini_rules="Prefer Bangla Natok album titles.",
+        )
+        norm2 = normalize_candidate_for_riffle(cand_collab, r_custom)
+        self.assertEqual(norm2["title"], "Get Lucky (feat. Pharrell Williams)")
+        self.assertEqual(
+            norm2["artist"],
+            "Daft Punk; Thomas Bangalter; Guy-Manuel de Homem-Christo",
+        )
+        self.assertEqual(norm2["date"], "2023")
+        prompt_txt = r_custom.to_gemini_instructions()
+        self.assertIn("Style 2", prompt_txt)
+        self.assertIn("Prefer Bangla Natok album titles.", prompt_txt)
+
+        # 2. Protected bands & Jr. suffix never split
+        cand_bands = LookupCandidate(
+            source="iTunes",
+            title="Just the Two of Us",
+            artists=["Grover Washington, Jr. & Bill Withers", "Simon & Garfunkel", "AC/DC", "Earth, Wind & Fire"],
+        )
+        norm_b = normalize_candidate_for_riffle(cand_bands, r_default)
+        self.assertEqual(
+            norm_b["artist"],
+            "Grover Washington, Jr.; Bill Withers; Simon & Garfunkel; AC/DC; Earth, Wind & Fire",
+        )
+
+        # 3. Single-composer OST vs Multi-composer OST Album Artist rules + Soundtrack sub-genre + Bengali label
+        cand_ost1 = LookupCandidate(
+            source="Gemini (Google Search)",
+            title="Phir Se Ud Chala",
+            artists=["Mohit Chauhan"],
+            album_artist="Various Artists",
+            album="Rockstar (Original Motion Picture Soundtrack)",
+            composers=["A. R. Rahman"],
+            genres=["Original Motion Picture Soundtrack"],
+            languages=["hin"],
+            original_date="2011-09-30",
+            is_soundtrack=True,
+            soundtrack_kind="film",
+        )
+        o1 = normalize_candidate_for_riffle(cand_ost1, TagLookupRules(ost_single_album_artist="composer"))
+        self.assertEqual(o1["album_artist"], "A. R. Rahman")
+        self.assertEqual(o1["album"], "Rockstar")
+        self.assertEqual(o1["genre"], "Soundtrack; Bollywood")
+
+        o1_va = normalize_candidate_for_riffle(
+            cand_ost1, TagLookupRules(ost_single_album_artist="various_artists", soundtrack_subgenre=False)
+        )
+        self.assertEqual(o1_va["album_artist"], "Various Artists")
+        self.assertEqual(o1_va["genre"], "Soundtrack")
+
+        cand_ost_multi = LookupCandidate(
+            source="Gemini (Google Search)",
+            title="Bhalobashi",
+            artists=["Tahsan"],
+            album="Moner Manush (Original Motion Picture Soundtrack)",
+            composers=["Habib Wahid", "Fuad Almuqtadir"],
+            genres=["Soundtrack"],
+            languages=["ben"],
+            is_soundtrack=True,
+            soundtrack_kind="drama",
+        )
+        om_va = normalize_candidate_for_riffle(cand_ost_multi, TagLookupRules(ost_multi_album_artist="various_artists"))
+        self.assertEqual(om_va["album_artist"], "Various Artists")
+        self.assertEqual(om_va["language"], "Bangla")
+        self.assertEqual(om_va["genre"], "Soundtrack; Bangla")
+
+        om_joint = normalize_candidate_for_riffle(
+            cand_ost_multi, TagLookupRules(ost_multi_album_artist="joint_3", bengali_name="Bengali")
+        )
+        self.assertEqual(om_joint["album_artist"], "Habib Wahid & Fuad Almuqtadir")
+        self.assertEqual(om_joint["language"], "Bengali")
+
+        # 4. Invalid date placeholders rejected cleanly & QSettings roundtrip
+        self.assertEqual(normalize_date_string("1973-00-00"), "1973")
+        self.assertEqual(normalize_date_string("1973-03-01", year_only=True), "1973")
+        with tempfile.TemporaryDirectory() as tmp:
+            s = QSettings(str(Path(tmp) / "rules.ini"), QSettings.Format.IniFormat)
+            r_custom.to_settings(s)
+            s.sync()
+            loaded = TagLookupRules.from_settings(s)
+            self.assertEqual(loaded.feat_style, "title")
+            self.assertEqual(loaded.composer_in_artist, "always")
+            self.assertEqual(loaded.date_source, "remaster")
+            self.assertEqual(loaded.date_format, "year_only")
+            self.assertEqual(loaded.custom_gemini_rules, "Prefer Bangla Natok album titles.")
+
+    def test_tag_lookup_messy_filename_and_providers_mocked(self):
+        """Deep filename parser, Free DB parsers, Gemini single/album JSON, and Hybrid merge work offline."""
+        import json
+        from unittest.mock import patch
+        import riffle.tag_lookup as tl
+
+        # 1. Messy filename & blank tags
+        messy = _make_track(
+            abs_path="/tmp/Downloads/03_Arijit_Singh_-_Tum_Hi_Ho_(Aashiqui_2)_320kbps_[PagalWorld].mp3",
+            title="Track 03",
+            artist="Unknown Artist",
+            album="",
+            duration=262,
+        )
+        t_h, a_h, alb_h, used_fn = tl.build_track_query_hints(messy)
+        self.assertTrue(used_fn)
+        self.assertEqual(t_h, "Tum Hi Ho")
+        self.assertEqual(a_h, "Arijit Singh")
+        self.assertEqual(alb_h, "Aashiqui 2")
+
+        # 2. Mocked MusicBrainz + iTunes + Deezer + Gemini Hybrid merge
+        mb_payload = {
+            "recordings": [
+                {
+                    "title": "Time",
+                    "length": 413000,
+                    "artist-credit": [{"name": "Pink Floyd"}],
+                    "tags": [{"name": "progressive rock"}],
+                    "releases": [
+                        {
+                            "id": "rel-1",
+                            "title": "The Dark Side of the Moon (2011 Remaster)",
+                            "date": "2011-09-26",
+                            "disambiguation": "2011 Remaster",
+                            "text-representation": {"language": "eng"},
+                            "artist-credit": [{"name": "Pink Floyd"}],
+                            "release-group": {
+                                "id": "rg-1",
+                                "first-release-date": "1973-03-01",
+                                "secondary-types": [],
+                            },
+                            "media": [{"position": 1, "track-count": 10, "track": [{"number": "4"}]}],
+                        }
+                    ],
+                }
+            ]
+        }
+        it_payload = {
+            "results": [
+                {
+                    "trackName": "Time",
+                    "artistName": "Pink Floyd",
+                    "collectionArtistName": "Pink Floyd",
+                    "collectionName": "The Dark Side of the Moon",
+                    "releaseDate": "1973-03-01T08:00:00Z",
+                    "primaryGenreName": "Rock",
+                    "trackNumber": 4,
+                    "trackCount": 10,
+                    "discNumber": 1,
+                    "discCount": 1,
+                    "trackTimeMillis": 413000,
+                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg",
+                }
+            ]
+        }
+        dz_payload = {"data": []}
+        gem_payload = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "title": "Time",
+                                        "artists": ["Pink Floyd"],
+                                        "album_artist": "Pink Floyd",
+                                        "album": "The Dark Side of the Moon",
+                                        "composers": ["David Gilmour", "Nick Mason", "Roger Waters", "Richard Wright"],
+                                        "genres": ["Progressive Rock", "Rock"],
+                                        "languages": ["English"],
+                                        "original_date": "1973-03-01",
+                                        "release_date": "2011-09-26",
+                                        "is_remaster": True,
+                                        "track_num": 4,
+                                        "track_total": 10,
+                                        "confidence": 98,
+                                        "notes": "Verified original 1973 release",
+                                    }
+                                )
+                            }
+                        ]
+                    },
+                    "groundingMetadata": {
+                        "groundingChunks": [{"web": {"title": "Wikipedia"}}]
+                    },
+                }
+            ]
+        }
+
+        def _fake_get(url, headers=None, timeout=12.0):
+            if "musicbrainz.org" in url:
+                return mb_payload
+            if "itunes.apple.com" in url:
+                return it_payload
+            if "api.deezer.com" in url:
+                return dz_payload
+            return {}
+
+        trk = _make_track(
+            abs_path="/tmp/time.flac",
+            title="Time",
+            artist="Pink Floyd",
+            album="The Dark Side of the Moon",
+            duration=413,
+        )
+        rules = tl.TagLookupRules(gemini_api_key="test-key", gemini_model="gemini-2.5-flash")
+        with (
+            patch.object(tl, "_http_get_json", side_effect=_fake_get),
+            patch.object(tl, "_http_post_json", return_value=gem_payload),
+            patch.object(tl, "_mb_rate_limit", return_value=None),
+        ):
+            res = tl.lookup_single_track(trk, source="hybrid", rules=rules)
+            self.assertTrue(res.candidates)
+            best = res.active_candidate()
+            self.assertIsNotNone(best)
+            self.assertEqual(best.original_date, "1973-03-01")
+            self.assertEqual(best.release_date, "2011-09-26")
+            self.assertIn("David Gilmour", best.composers)
+            self.assertIn("1200x1200bb.jpg", best.cover_url)
+
+        # 3. list_gemini_models filters generateContent gemini-* models & sorts newest first
+        models_payload = {
+            "models": [
+                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3-flash-preview", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.1-pro-preview", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-pro-preview-tts", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+            ]
+        }
+        with patch.object(tl, "_http_get_json", return_value=models_payload):
+            live_models = tl.list_gemini_models("test-key")
+            self.assertEqual(
+                live_models,
+                ["gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-flash"],
+            )
+
+        # 4. MusicBrainz work-level detail enrichment populates composer & work language in Free-DB-only mode
+        mb_search_only = {
+            "recordings": [
+                {
+                    "id": "rec-mb-123",
+                    "title": "Kun Faya Kun",
+                    "length": 470000,
+                    "artist-credit": [{"name": "A. R. Rahman"}, {"name": "Javed Ali"}, {"name": "Mohit Chauhan"}],
+                    "releases": [
+                        {
+                            "id": "rel-rockstar",
+                            "title": "Rockstar",
+                            "date": "2011-09-30",
+                            "release-group": {
+                                "id": "rg-rockstar",
+                                "first-release-date": "2011-09-30",
+                                "secondary-types": ["Soundtrack"],
+                            },
+                        }
+                    ],
+                }
+            ]
+        }
+        mb_detail_payload = {
+            "id": "rec-mb-123",
+            "relations": [
+                {
+                    "type": "performance",
+                    "work": {
+                        "languages": ["hin", "urd"],
+                        "relations": [
+                            {"type": "composer", "artist": {"name": "A. R. Rahman"}}
+                        ],
+                    },
+                }
+            ],
+        }
+
+        def _fake_mb_get(url, headers=None, timeout=12.0):
+            if "/ws/2/recording/rec-mb-123" in url:
+                return mb_detail_payload
+            if "musicbrainz.org" in url:
+                return mb_search_only
+            return {}
+
+        trk_ost = _make_track(
+            abs_path="/tmp/kun_faya_kun.flac",
+            title="Kun Faya Kun",
+            artist="A. R. Rahman; Javed Ali; Mohit Chauhan",
+            album="Rockstar",
+            duration=470,
+        )
+        with (
+            patch.object(tl, "_http_get_json", side_effect=_fake_mb_get),
+            patch.object(tl, "_mb_rate_limit", return_value=None),
+        ):
+            res_mb = tl.lookup_single_track(trk_ost, source="musicbrainz", rules=tl.TagLookupRules())
+            self.assertTrue(res_mb.candidates)
+            c0 = res_mb.active_candidate()
+            self.assertEqual(c0.composers, ["A. R. Rahman"])
+            self.assertEqual(c0.languages, ["hin", "urd"])
+            norm_ost = tl.normalize_candidate_for_riffle(c0, tl.TagLookupRules())
+            self.assertEqual(norm_ost["composer"], "A. R. Rahman")
+            self.assertEqual(norm_ost["album_artist"], "A. R. Rahman")
+            self.assertEqual(norm_ost["language"], "Hindi; Urdu")
+
+        # 5. Gemini 429 quota fallback: grounding fallback & automatic fallback to flash-lite model
+        import io
+        import urllib.error
+
+        calls: list[tuple[str, bool]] = []
+
+        def _fake_post_fallback(url, payload, headers=None, timeout=25.0):
+            has_search = bool(payload.get("tools"))
+            calls.append((url, has_search))
+            if "gemini-3-flash-preview" in url:
+                raise urllib.error.HTTPError(
+                    url,
+                    429,
+                    "Too Many Requests",
+                    {},
+                    io.BytesIO(b'{"error":{"message":"Quota exceeded, limit: 0"}}'),
+                )
+            if "gemini-2.5-flash-lite" in url and has_search:
+                raise urllib.error.HTTPError(
+                    url,
+                    429,
+                    "Too Many Requests",
+                    {},
+                    io.BytesIO(b'{"error":{"message":"Search grounding quota exceeded, limit: 0"}}'),
+                )
+            return {
+                "candidates": [
+                    {"content": {"parts": [{"text": '{"ok": true}'}]}}
+                ]
+            }
+
+        with patch.object(tl, "_http_post_json", side_effect=_fake_post_fallback):
+            text_fb, meta_fb = tl._call_gemini_api(
+                "test", api_key="k", model="gemini-3-flash-preview", use_search=True
+            )
+            self.assertIn('"ok": true', text_fb)
+            self.assertIn("fallback:gemini-2.5-flash-lite", meta_fb)
+            self.assertIn("no-search-fallback", meta_fb)
+            self.assertTrue(len(calls) >= 3)
+
+    def test_tag_lookup_dialog_single_field_rules_atomic_write_and_compound_undo(self):
+        """TagLookupDialog obeys active rules in single-field & full modes, writes tags+cover atomically, and Ctrl+Z restores both."""
+        from PyQt6.QtGui import QImage
+        from PyQt6.QtCore import QBuffer, QIODevice
+        from riffle.tag_editor import extract_track_artwork, prepare_artwork_payload_from_bytes
+        from riffle.tag_lookup import (
+            LookupCandidate,
+            TagLookupRules,
+            TrackLookupResult,
+            normalize_candidate_for_riffle,
+        )
+        from riffle.ui.dialogs.tag_lookup import TagLookupDialog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wav_path = root / "04 - Time.wav"
+            _write_silent_wav(wav_path, seconds=1)
+            # Write initial tags to disk
+            t0 = read_track_metadata(wav_path, root)
+            t0 = atomic_update_track_tags(
+                t0,
+                {
+                    "title": "Time (Old)",
+                    "artist": "Pink Floyd",
+                    "album_artist": "Pink Floyd",
+                    "date": "2011",
+                    "track_num": "4/10",
+                },
+                root,
+            )
+
+            settings = QSettings(str(root / "lookup_ui.ini"), QSettings.Format.IniFormat)
+            TagLookupRules(date_source="original", date_format="full").to_settings(settings)
+
+            cand = LookupCandidate(
+                source="Gemini (Google Search)",
+                score=97.0,
+                title="Time",
+                artists=["Pink Floyd"],
+                album_artist="Pink Floyd",
+                album="The Dark Side of the Moon",
+                composers=["Roger Waters"],
+                genres=["Progressive Rock"],
+                languages=["English"],
+                original_date="1973-03-01",
+                release_date="2011-09-26",
+                track_num=4,
+                track_total=10,
+                cover_url="https://example.test/cover.jpg",
+            )
+            res = TrackLookupResult(track=t0, query="Pink Floyd - Time", candidates=[cand], selected_idx=0)
+
+            # 1. Single-field focus mode ("date") obeys active rules AND live toggles (and does not auto-start by default)!
+            dlg_single = TagLookupDialog([t0], settings=settings, focus_field="date", auto_start=True)
+            self.assertFalse(dlg_single.auto_start_chk.isChecked())
+            self.assertIsNone(dlg_single._worker)
+            dlg_single.apply_lookup_results([res])
+            tag_ch, cov_rows = dlg_single._compute_pending_changes()
+            self.assertEqual(tag_ch, {t0.abs_path: {"date": "1973-03-01"}})
+            self.assertEqual(cov_rows, [])
+
+            # Toggle Date Format -> YYYY live (no network)
+            dlg_single.quick_date_fmt.setCurrentIndex(1)  # "year_only"
+            tag_ch2, _ = dlg_single._compute_pending_changes()
+            self.assertEqual(tag_ch2, {t0.abs_path: {"date": "1973"}})
+
+            # Toggle Date Source -> Remaster + Full Date live
+            dlg_single.quick_date_src.setCurrentIndex(1)  # "remaster"
+            dlg_single.quick_date_fmt.setCurrentIndex(0)  # "full"
+            tag_ch3, _ = dlg_single._compute_pending_changes()
+            self.assertEqual(tag_ch3, {t0.abs_path: {"date": "2011-09-26"}})
+            # query_edit must remain empty (placeholder only) so Lookup / Re-Run doesn't pollute query_override
+            self.assertEqual(dlg_single.query_edit.text(), "")
+            dlg_single.close()
+
+            # 1b. Bidirectional in-memory rule switching on Gemini candidate with featured_artists & album_artists
+            cand_bi = LookupCandidate(
+                source="Gemini (Google Search)",
+                score=96.0,
+                title="Get Lucky",
+                artists=["Daft Punk"],
+                featured_artists=["Pharrell Williams"],
+                album_artist="Various Artists",
+                album_artists=["Daft Punk", "Nile Rodgers"],
+                album="Random Access Memories",
+                original_date="2013-04-19",
+            )
+            n_s1 = normalize_candidate_for_riffle(
+                cand_bi, TagLookupRules(feat_style="artist", joint_album_artist="natural")
+            )
+            self.assertEqual(n_s1["title"], "Get Lucky")
+            self.assertEqual(n_s1["artist"], "Daft Punk; Pharrell Williams")
+            self.assertEqual(n_s1["album_artist"], "Daft Punk & Nile Rodgers")
+
+            n_s2 = normalize_candidate_for_riffle(
+                cand_bi, TagLookupRules(feat_style="title", joint_album_artist="semicolon")
+            )
+            self.assertEqual(n_s2["title"], "Get Lucky (feat. Pharrell Williams)")
+            self.assertEqual(n_s2["artist"], "Daft Punk")
+            self.assertEqual(n_s2["album_artist"], "Daft Punk; Nile Rodgers")
+
+            # 1c. Track # & Disc # format rules & preserve-existing-total guard (never downgrade 3/10 -> 3)
+            trk_with_totals = _make_track(
+                abs_path="/tmp/t3.flac", title="Song 3", track_num=3, track_total=10, disc_num=1, disc_total=2
+            )
+            cand_no_totals = LookupCandidate(
+                source="Deezer", title="Song 3", artists=["A"], track_num=3, track_total=None, disc_num=1, disc_total=None
+            )
+            n_pres = normalize_candidate_for_riffle(
+                cand_no_totals, TagLookupRules(track_disc_format="with_total"), current_track=trk_with_totals
+            )
+            self.assertEqual(n_pres["track_num"], "3/10")
+            self.assertEqual(n_pres["disc_num"], "1/2")
+
+            n_num = normalize_candidate_for_riffle(
+                cand_no_totals, TagLookupRules(track_disc_format="number_only"), current_track=trk_with_totals
+            )
+            self.assertEqual(n_num["track_num"], "3")
+            self.assertEqual(n_num["disc_num"], "1")
+
+            cand_1disc = LookupCandidate(
+                source="iTunes", title="Song 1", artists=["A"], track_num=1, track_total=8, disc_num=1, disc_total=1
+            )
+            self.assertEqual(
+                normalize_candidate_for_riffle(cand_1disc, TagLookupRules(single_disc_mode="multi_only"))["disc_num"],
+                "",
+            )
+            self.assertEqual(
+                normalize_candidate_for_riffle(cand_1disc, TagLookupRules(single_disc_mode="always"))["disc_num"],
+                "1/1",
+            )
+
+            # 2. Full atomic write of tags + per-file cover art via MainWindow + single-step Compound Ctrl+Z / Ctrl+Y
+            img = QImage(32, 32, QImage.Format.Format_RGB32)
+            img.fill(Qt.GlobalColor.darkBlue)
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            img.save(buf, "JPEG")
+            art_payload = prepare_artwork_payload_from_bytes(bytes(buf.data()), source_name="test.jpg")
+
+            win = MainWindow(settings=settings)
+            win.library_root = str(root)
+            win.model.set_tracks([t0])
+
+            win._start_metadata_write(
+                tracks=[t0],
+                label="Online Auto-Tagger",
+                per_file_tag_changes={
+                    t0.abs_path: {
+                        "title": "Time",
+                        "date": "1973-03-01",
+                        "composer": "Roger Waters",
+                    }
+                },
+                per_file_artwork={t0.abs_path: art_payload},
+            )
+            self.assertIsNotNone(win.meta_worker)
+            win.meta_worker.wait(5000)
+            app.processEvents()
+
+            reloaded = read_track_metadata(wav_path, root)
+            self.assertEqual(reloaded.title, "Time")
+            self.assertEqual(reloaded.raw_date, "1973-03-01")
+            self.assertEqual(reloaded.composer, "Roger Waters")
+            self.assertIsNotNone(extract_track_artwork(wav_path))
+
+            # Undo (Ctrl+Z) restores BOTH original tags (including date="2011") AND removes cover art!
+            win.undo_last_action()
+            if win._undo_meta_worker is not None:
+                win._undo_meta_worker.wait(5000)
+            app.processEvents()
+
+            after_undo = read_track_metadata(wav_path, root)
+            self.assertEqual(after_undo.title, "Time (Old)")
+            self.assertEqual(after_undo.raw_date, "2011")
+            self.assertEqual(after_undo.composer, "")
+            self.assertIsNone(extract_track_artwork(wav_path))
+
+            # Redo (Ctrl+Y) reapplies BOTH tags AND cover art!
+            win.redo_last_action()
+            if win._undo_meta_worker is not None:
+                win._undo_meta_worker.wait(5000)
+            app.processEvents()
+
+            after_redo = read_track_metadata(wav_path, root)
+            self.assertEqual(after_redo.title, "Time")
+            self.assertEqual(after_redo.raw_date, "1973-03-01")
+            self.assertEqual(after_redo.composer, "Roger Waters")
+            self.assertIsNotNone(extract_track_artwork(wav_path))
+
+            # 3. Audit filters: "Missing Album Artist" & "Missing Any Core Tag" include album_artist
+            t_full = _make_track(
+                abs_path="/tmp/core_full.flac",
+                title="Full",
+                artist="A",
+                album_artist="A",
+                album="Alb",
+                genre="Rock",
+                language="English",
+                year=2020,
+                raw_date="2020",
+            )
+            t_no_aa = _make_track(
+                abs_path="/tmp/core_no_aa.flac",
+                title="No AA",
+                artist="A",
+                album_artist="",
+                album="Alb",
+                genre="Rock",
+                language="English",
+                year=2020,
+                raw_date="2020",
+            )
+            win.model.set_tracks([t_full, t_no_aa])
+            win.audit_combo.setCurrentText("Missing Album Artist")
+            win.apply_filters()
+            self.assertEqual(win.proxy.rowCount(), 1)
+            self.assertEqual(win._track_from_proxy_index(win.proxy.index(0, 0)).abs_path, t_no_aa.abs_path)
+
+            win.audit_combo.setCurrentText("Missing Any Core Tag")
+            win.apply_filters()
+            self.assertEqual(win.proxy.rowCount(), 1)
+            self.assertEqual(win._track_from_proxy_index(win.proxy.index(0, 0)).abs_path, t_no_aa.abs_path)
+            win.close()
+
+    def test_isolate_column_shortcut_and_clear_isolation(self):
+        """Ctrl+I isolates by active column/value non-destructively; Ctrl+Shift+I clears isolation keeping search."""
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "iso.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            t1 = _make_track(
+                abs_path="/tmp/album1/01.flac",
+                title="Song One",
+                artist="A. R. Rahman; Mohit Chauhan",
+                album_artist="A. R. Rahman",
+                album="Rockstar",
+                year=2011,
+                raw_date="2011",
+            )
+            t2 = _make_track(
+                abs_path="/tmp/album1/02.flac",
+                title="Song Two",
+                artist="Mohit Chauhan",
+                album_artist="A. R. Rahman",
+                album="Rockstar",
+                year=2011,
+                raw_date="2011",
+            )
+            t3 = _make_track(
+                abs_path="/tmp/album2/03.flac",
+                title="Song Three",
+                artist="Pink Floyd",
+                album_artist="",
+                album="Dark Side",
+                year=1973,
+                raw_date="1973",
+            )
+            win.model.set_tracks([t1, t2, t3])
+
+            # 1. Isolate by Album Artist (col 14) on t1 -> matches t1 & t2
+            idx_aa = win.proxy.mapFromSource(win.model.index(0, 14))
+            self.assertTrue(win.isolate_by_index(idx_aa))
+            self.assertEqual(win.proxy.rowCount(), 2)
+            self.assertFalse(win.isolate_banner.isHidden())
+
+            # 2. Clear isolation (Ctrl+Shift+I) restores all 3 songs while keeping search text intact
+            win.search_edit.setText("Song")
+            win.apply_filters()
+            self.assertEqual(win.proxy.rowCount(), 2)
+            self.assertTrue(win.clear_isolation())
+            self.assertEqual(win.search_edit.text(), "Song")
+            self.assertEqual(win.proxy.rowCount(), 3)
+            self.assertTrue(win.isolate_banner.isHidden())
+
+            # 3. Isolate empty Album Artist on t3 -> matches only t3
+            win.clear_filters()
+            idx_empty_aa = win.proxy.mapFromSource(win.model.index(2, 14))
+            self.assertTrue(win.isolate_by_index(idx_empty_aa))
+            self.assertEqual(win.proxy.rowCount(), 1)
+            self.assertEqual(win._track_from_proxy_index(win.proxy.index(0, 0)).abs_path, t3.abs_path)
+
+            # 4. clear_filters() also clears isolation
+            win.clear_filters()
+            self.assertEqual(win.proxy.rowCount(), 3)
+            self.assertTrue(win.isolate_banner.isHidden())
+            win.close()
 
 
 if __name__ == "__main__":

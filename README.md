@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.7.0 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.8.0 Main Window" width="960" />
 </p>
 
 ---
@@ -35,7 +35,7 @@
 **Riffle** is a free, open-source desktop app built with Python, PyQt6, and Mutagen for people who manage large local music libraries (`FLAC`, `DSD`, `ALAC`, `WAV`, `MP3`, `Opus`, and more) and sync playlists to phones, DAPs, or self-hosted servers.
 
 * **Data-safety first:** Every tag and cover-art edit uses atomic writes (`temp copy → write → fsync → duration check → os.replace`). Cross-drive moves are SHA-256 verified, deletions go to **OS System Trash**, and up to **50 steps of Undo/Redo** cover tags, artwork, moves, trash, and playlist updates.
-* **Built for crate-digging:** Accent-tolerant instant search, 15+ filters (hi-res, DSD, bit depth, sample rate, missing tags/art/ReplayGain, suspected multi-artist), sticky edited rows, and a built-in inline audio preview player with a live ReplayGain toggle.
+* **Built for crate-digging:** Accent-tolerant instant search, 15+ filters (hi-res, DSD, bit depth, sample rate, missing tags/album artist/art/ReplayGain, suspected multi-artist), 1-keystroke column **Isolate (`Ctrl+I`)**, sticky edited rows, pixel-smooth horizontal scrolling, and a built-in inline audio preview player with a live ReplayGain toggle.
 * **Puddletag-compatible `Tag → File` organizer:** Rename and restructure folders from tags using familiar `%tag%` syntax, live Before → After previews, companion file moves (`cover.jpg`, `.lrc`, `.cue`), and empty-folder cleanup.
 * **Cross-device DAP playlists & Spotify matching:** Stage tracks in **The Crate**, save up to 100 custom device path prefixes (Android SD cards, FiiO/HiBy/Walkman DAPs, Windows drives), **repair broken `.m3u/.m3u8` paths** after re-tagging/moving, rewrite prefixes, or match a public Spotify playlist directly to your local lossless files.
 * **All-in-one library hygiene:** Includes a foobar2000-accurate **ReplayGain Scanner** (`rsgain` / `ffmpeg`), a 4-mode **Duplicate Finder** (metadata + exact SHA-256 with quality ranking), and a safety-first **Junk & Empty Folder Cleaner**.
@@ -80,11 +80,13 @@ python3 -B main.py
 ### 1. Fast Library Browsing, Search & Built-in Preview
 * **Recursive Scan & Drag-and-Drop:** Scan whole music libraries recursively, or drag and drop individual audio files, folders, or `.m3u` / `.m3u8` playlists directly into the main table. **Clear** resets the main table while keeping **The Crate** intact.
 * **Power Search & 15+ Filters (`Ctrl+F`):** Accent- and punctuation-tolerant search across all core fields, folder paths, and audio specs (`24bit`, `96khz`, `hires`, `lossless`, `dsd`). Supports `"exact phrases"`, `-exclude`, `OR` / `|`, field prefixes (`artist:`, `album:`, `genre:`, `lang:`, `fmt:`, `path:`), and year ranges (`year:1970-1979`, `year:>=2020`).
-* **Smart Audit & Quality Filters:** Dedicated dropdowns for **Language**, **Genre**, and **Format** (including `<Untagged>`), toggleable **Decade** chips (`≤50s`–`2020s`), and a collapsible **More Filters** panel for **Quality** (`Lossless`, `Hi-Res / DSD`, `Lossy`, `32-bit`, `24-bit`, `16-bit`, `DXD` down to `44.1 kHz`), **Bitrate**, **Length**, and **Audit** checks (`Edited This Session` with amber highlights & `Was / Now` tooltips, `Multiple Artists (Suspected)`, `Missing Year/Language/Genre/Cover Art/ReplayGain`).
+* **Smart Audit & Quality Filters:** Dedicated dropdowns for **Language**, **Genre**, and **Format** (including `<Untagged>`), toggleable **Decade** chips (`≤50s`–`2020s`), and a collapsible **More Filters** panel for **Quality** (`Lossless`, `Hi-Res / DSD`, `Lossy`, `32-bit`, `24-bit`, `16-bit`, `DXD` down to `44.1 kHz`), **Bitrate**, **Length**, and **Audit** checks (`Edited This Session` with amber highlights & `Was / Now` tooltips, `Multiple Artists (Suspected)`, `Missing Year/Language/Genre/Album Artist/Cover Art/ReplayGain`, `Missing Any Core Tag`).
+* **Column-Aware Isolate (`Ctrl+I` / `Ctrl+Shift+I`):** Press `Ctrl+I` (or right-click any cell) to instantly isolate songs matching that exact column & value (including `Album Artist`, `Artist`, `Album`, `Folder`, or `<Empty>` cells) without touching your active search/filters; press `Ctrl+Shift+I` to return right back, or `Ctrl+Q` to clear all filters.
 * **Sticky Edited Rows (`Ctrl+R`):** Editing a track under an active filter keeps it visible in place until you finish editing other columns; press `Ctrl+R` (or click **↻**) to unpin and re-apply filters.
 * **Always-Visible Audio Preview Bar:** Compact `QtMultimedia` player right in the top bar with Play/Pause (`Space`), Prev/Next (`Alt+Left` / `Alt+Right`), seek slider (`Ctrl+Left/Right` ±2s, `Ctrl+Shift+Left/Right` ±5s), live **`RG`** toggle (real-time Track/Album ReplayGain with clipping prevention), **Auto-Next**, and remembered volume. Works with whichever list you last touched (Main Table or Crate).
 
-### 2. Atomic Tagging, Cover Art & ReplayGain
+### 2. Atomic Tagging, Online Auto-Tagger, Cover Art & ReplayGain
+* **Rules-Driven Online Auto-Tagger (`Ctrl+Shift+L`):** Fetch clean tags and optional cover art for 1 song, multiple songs, an entire album (**Match as Album**), or any single right-clicked field (`Auto-Tag Online ▸`) using free databases (**MusicBrainz** with work-level composer/language enrichment, **iTunes**, **Deezer**, **Cover Art Archive**) plus optional **Gemini (Google Search Grounding)** with automatic quota/grounding fallback, live model fetching, and album batching. Configure **Tagging Rules** once (presets, Original vs Remaster Date, `YYYY-MM-DD` vs `YYYY`, Featured Artist Style 1/2, Composer-in-Artist, Single/Multi-Composer OST & Joint Album Artist rules, Track/Disc `N/Total` preservation, and custom Gemini instructions) with instant in-memory Before → After re-preview, single-pass atomic tag+cover writes, and compound `Ctrl+Z` Undo/Redo.
 * **Inline & Batch Tag Editing (`F2` / Double-Click / `Ctrl+V`):** Edit `Title`, `Artist`, `Album`, `Year`, `Genre`, `Language` (120+ language autocomplete), `Composer`, `Comment`, `Track #`, and `Disc #` (supports `num/total` like `4/10`) inline—with multi-select batch apply and direct paste.
 * **Unified Properties & All Tags (`Alt+Enter` / `Ctrl+E`):** Two-tab inspector showing cover preview/dimensions, file info, technical audio specs (channels, FLAC MD5, ReplayGain), plus a format-aware **All Tags** editor with tag filtering, validated **Add Tag...**, `Alt+Left/Right` track stepping, and read-only protection for binary/artwork frames.
 * **Cover Artwork Panel:** Drag-and-drop image replacement, clipboard paste (`Ctrl+V`), set/remove/export actions, a clickable filter-bar thumbnail, and visual warnings for missing, low-res, or non-square art.
@@ -96,7 +98,7 @@ python3 -B main.py
 * **Safety-First Junk & Empty Folder Cleaner (`Ctrl+Shift+K`):** Finds **Empty Folders**, OS junk files (`.DS_Store`, `Thumbs.db`, `ehthumbs.db`, `._*`, `.tmp`, `.part`, `.crdownload` — never touching `.directory`, `desktop.ini`, `.desktop`, cover art, or lyrics), and optional **Orphan / Audio-less Folders**. Everything goes to **OS System Trash** with protected-root/symlink guards and full Undo/Redo.
 
 ### 4. The Crate, Cross-Device Playlists & Spotify Matching
-* **The Crate Workbench:** Stage tracks across searches via `Ctrl+D` or drag-and-drop (preserving your exact `Ctrl+Click` selection sequence), toggle **Allow Duplicates in Crate**, reorder freely, jump from any Crate song to the main list (`Ctrl+M`), switch focus with `Alt+F`, view live total duration and file size, and open or drop any `.m3u` / `.m3u8` file standalone (including automatic zero-scan local resolution for foreign phone/DAP playlists).
+* **The Crate Workbench:** Stage tracks across searches via `Ctrl+D` or drag-and-drop (preserving your exact `Ctrl+Click` selection sequence), toggle **Allow Duplicates in Crate**, reorder freely, jump from one or multiple selected Crate songs straight to the main list (`Ctrl+M`), switch focus with `Alt+F`, view live total duration and file size, and open or drop any `.m3u` / `.m3u8` file standalone (including automatic zero-scan local resolution for foreign phone/DAP playlists).
 * **Cross-Device `.m3u` / `.m3u8` Builder & Sync Updater:** Export or update playlists with up to 100 saved device path prefixes (e.g. `/storage/9C33-6BBD/Music`, `F:\Music`, or relative paths), `/` vs `\` separators, `#EXTINF` headers, CRLF/LF line endings, and live preview. **Update Playlist** supports both **Sync Full List** (preserves existing paths 1-to-1) and **Append New Songs Only**.
 * **Refresh / Repair Playlist Paths:** 4-tier non-blocking repair tool (`Actions ▾ → Refresh / Repair Playlist Paths...`) that relinks broken `.m3u` / `.m3u8` entries after re-tagging, format upgrades, or folder restructures—preserving original path styles, comments, and line endings, with `#EXTINF` refresh, **Refresh #EXTINF Only**, candidate swapper, and full `Ctrl+Z` Undo.
 * **Standalone Playlist Path Editor:** Bulk-rewrite old prefixes to new prefixes across existing `.m3u` / `.m3u8` files (including Android SD-card volume-ID prefixes like `EAFB-167A/...`) with separator and line-ending conversion, remembered browse folders, live preview, and atomic save.
@@ -138,11 +140,15 @@ python3 -B main.py
 | `F2` / `Double-Click` | Edit tag cell inline (supports multi-select batch edit & live language autocomplete) |
 | `Alt+Enter` | Open **Properties & All Tags** on the **Properties** tab |
 | `Ctrl+E` | Open **Properties & All Tags** on the **All Tags** tab (`Alt+Left` / `Alt+Right` for Prev / Next song) |
+| `Ctrl+Shift+L` | Open **Online Auto-Tagger** (or **Auto-Tagger Rules & Gemini** when no song is selected) |
 | `Ctrl+Shift+F` | Open **Find Duplicates** (metadata & SHA-256 duplicate finder) |
 | `Ctrl+Shift+K` | Open **Clean Folders** (safety-first junk & empty folder cleaner) |
 | `Ctrl+Shift+R` | Open **ReplayGain Scanner** |
 | `Ctrl+P` | Open **Tag → File** preview & naming pattern editor |
 | `Ctrl+Shift+T` | Run **Quick Tag → File** using saved pattern |
+| `Ctrl+O` | **Open Containing Folder** for the selected song (Main list or Crate) |
+| `Ctrl+I` / `Ctrl+Shift+I` | **Isolate** songs matching the active cell's column & value / **Clear Isolation** |
+| `Ctrl+Q` | **Clear All Filters** (resets search, filters, decades & isolation) |
 | `Ctrl+R` | **Refresh Filters** (unpin edited rows & re-apply active filters) |
 | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Multi-step Undo / Redo (up to 50 steps) |
 | `Space` | Play / Pause selected track in the built-in preview bar (Main list, Crate, or Duplicate Finder) |
@@ -151,7 +157,7 @@ python3 -B main.py
 | `Ctrl+Shift+Left` / `Ctrl+Shift+Right` | Seek backward / forward 5 seconds |
 | `Drag unselected row` | Sweep-select multiple tracks in the main table |
 | `Ctrl+D` / `Drag selected row → Crate` | Add selected tracks to **The Crate** (in `Ctrl+Click` selection order) |
-| `Ctrl+M` | Show selected **Crate** song in the main list (when Crate is focused) |
+| `Ctrl+M` | Show selected **Crate** song(s) in the main list (when Crate is focused) |
 | `Alt+S` / `Alt+Shift+S` | Scroll to / cycle through selected song(s) in the focused list (Main list or Crate, keeps selection) |
 | `Alt+F` | Switch focus between Main list and **The Crate** |
 | `Ctrl+Shift+A` / `Alt+Click Select All` | Deselect all tracks |
@@ -200,6 +206,7 @@ Riffle/
 │   ├── scanner.py           # Multi-format Mutagen metadata & audio spec reader
 │   ├── spotify.py           # Zero-dependency Spotify playlist & Exportify CSV matcher
 │   ├── tag_editor.py        # Atomic inline, All-Tags & cover-art writer with rollback verification
+│   ├── tag_lookup.py        # Rules-driven Online Auto-Tagger (MusicBrainz, iTunes, Deezer & Gemini)
 │   └── undo.py              # Multi-step Undo/Redo command stack
 ├── scripts/
 │   ├── install_desktop.sh   # Portable Linux .desktop launcher installer

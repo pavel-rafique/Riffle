@@ -881,6 +881,7 @@ class MetadataWriteWorker(QThread):
         artwork_mode: Optional[str] = None,  # "set" or "remove" or None
         artwork_payload: Optional[ArtworkPayload] = None,
         per_file_tag_changes: Optional[dict[str, dict[str, str]]] = None,
+        per_file_artwork: Optional[dict[str, Optional[ArtworkPayload]]] = None,
     ):
         super().__init__()
         self.tracks = tracks
@@ -889,6 +890,7 @@ class MetadataWriteWorker(QThread):
         self.per_file_tag_changes = per_file_tag_changes
         self.artwork_mode = artwork_mode
         self.artwork_payload = artwork_payload
+        self.per_file_artwork = per_file_artwork
         self._cancelled = False
 
     def cancel(self):
@@ -911,8 +913,13 @@ class MetadataWriteWorker(QThread):
                     if self.per_file_tag_changes is not None
                     else self.tag_changes
                 )
-                has_art = self.artwork_mode in {"set", "remove"}
-                art_payload = self.artwork_payload if self.artwork_mode == "set" else None
+                if self.per_file_artwork is not None and track.abs_path in self.per_file_artwork:
+                    has_art = True
+                    art_payload = self.per_file_artwork[track.abs_path]
+                else:
+                    has_art = self.artwork_mode in {"set", "remove"}
+                    art_payload = self.artwork_payload if self.artwork_mode == "set" else None
+
                 if file_changes and has_art:
                     def _combined_mutator(audio, _fc=file_changes, _ap=art_payload):
                         _apply_tag_changes_to_audio(audio, _fc)

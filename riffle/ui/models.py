@@ -101,6 +101,8 @@ class FilterCriteria:
     dur_min: Optional[int] = None
     dur_max: Optional[int] = None
     audit: str = "ALL"
+    isolate_field: str = ""
+    isolate_value: str = ""
 
 
 class TrackTableModel(QAbstractTableModel):
@@ -608,6 +610,7 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
         self._norm_title = ""
         self._norm_composer = ""
         self._norm_comment = ""
+        self._norm_isolate = ""
         self._pinned_paths: set[str] = set()
 
     def has_active_filters(self) -> bool:
@@ -650,6 +653,7 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
         self._norm_title = normalize_search_str(criteria.title)
         self._norm_composer = normalize_search_str(criteria.composer)
         self._norm_comment = normalize_search_str(criteria.comment)
+        self._norm_isolate = normalize_search_str(criteria.isolate_value)
         self.invalidateFilter()
 
     def _get_track_haystack(self, track: Track) -> tuple[str, str]:
@@ -785,6 +789,8 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
                 return False
             elif c.audit == "Missing Artist" and track.artist.strip():
                 return False
+            elif c.audit == "Missing Album Artist" and track.album_artist.strip():
+                return False
             elif c.audit == "Missing Composer" and track.composer.strip():
                 return False
             elif c.audit == "Missing Track #" and track.track_num is not None:
@@ -813,6 +819,7 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
                 and bool(track.genre.strip())
                 and bool(track.album.strip())
                 and bool(track.artist.strip())
+                and bool(track.album_artist.strip())
             ):
                 return False
             elif c.audit == "Multiple Artists" and not has_multiple_artists(track):
@@ -853,6 +860,41 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
                 ):
                     return False
 
+        # 11. Column-aware Isolate (Ctrl+I)
+        if c.isolate_field:
+            if not self._matches_isolate(track, c.isolate_field, c.isolate_value):
+                return False
+
+        return True
+
+    def _matches_isolate(self, track: Track, field: str, raw_val: str) -> bool:
+        target = self._norm_isolate
+        if field in {"artist", "genre", "language", "composer"}:
+            val = str(getattr(track, field, "") or "").strip()
+            if not target:
+                return not val
+            if normalize_search_str(val) == target:
+                return True
+            return any(
+                normalize_search_str(tok) == target
+                for tok in val.split(";")
+                if tok.strip()
+            )
+        if field in {"title", "album", "album_artist", "comment"}:
+            val = str(getattr(track, field, "") or "").strip()
+            return (not val) if not target else (normalize_search_str(val) == target)
+        if field == "year":
+            return (track.year is None) if not raw_val else (str(track.year or "") == raw_val)
+        if field == "fmt":
+            return track.fmt.upper() == raw_val.upper()
+        if field == "sample_rate":
+            return str(track.sample_rate) == raw_val
+        if field == "bit_depth":
+            return str(track.bit_depth) == raw_val
+        if field == "has_cover":
+            return ("1" if track.has_cover else "0") == raw_val
+        if field == "folder":
+            return str(Path(track.abs_path).parent).replace("\\", "/").lower() == raw_val
         return True
 
     @staticmethod

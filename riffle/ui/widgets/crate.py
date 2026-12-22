@@ -140,7 +140,7 @@ class CratePanel(QFrame):
     load_playlist_requested = pyqtSignal()
     import_spotify_requested = pyqtSignal()
     detach_loaded_playlist_requested = pyqtSignal()
-    show_in_main_list_requested = pyqtSignal(object)  # Track
+    show_in_main_list_requested = pyqtSignal(object)  # list[Track] (or Track)
     allow_duplicates_changed = pyqtSignal(bool)
     crate_mutated = pyqtSignal(str, list, list)  # (label, before_tracks, after_tracks)
 
@@ -615,18 +615,23 @@ class CratePanel(QFrame):
         self._emit_mutation("Reorder Crate", before)
         self.changed.emit()
 
-    def _emit_show_selected_in_main(self):
-        cur = self.tree.currentItem()
-        if cur is not None and cur.isSelected():
-            item = cur
+    def selected_tracks(self) -> list[Track]:
+        """Returns currently selected Crate tracks in top-to-bottom Crate order (falls back to current item)."""
+        sel = self.tree.selectedItems()
+        if sel:
+            items = sorted(sel, key=self.tree.indexOfTopLevelItem)
         else:
-            sel = self.tree.selectedItems()
-            item = sel[0] if sel else cur
-        if item is None:
-            return
-        trk = item.data(0, Qt.ItemDataRole.UserRole)
-        if isinstance(trk, Track):
-            self.show_in_main_list_requested.emit(trk)
+            cur = self.tree.currentItem()
+            items = [cur] if cur is not None else []
+        out: list[Track] = []
+        for item in items:
+            trk = item.data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(trk, Track):
+                out.append(trk)
+        return out
+
+    def _emit_show_selected_in_main(self):
+        self.show_in_main_list_requested.emit(self.selected_tracks())
 
     def _show_item_context_menu(self, pos):
         item = self.tree.itemAt(pos)
@@ -644,12 +649,23 @@ class CratePanel(QFrame):
         if not isinstance(trk, Track):
             return
 
+        sel_tracks = self.selected_tracks()
+        if not sel_tracks:
+            sel_tracks = [trk]
+
         menu = QMenu(self)
-        show_act = QAction("Show in Main List\tCtrl+M", menu)
+        show_label = (
+            f"Show {len(sel_tracks)} Songs in Main List\tCtrl+M"
+            if len(sel_tracks) > 1
+            else "Show in Main List\tCtrl+M"
+        )
+        show_act = QAction(show_label, menu)
         show_act.setIcon(
             ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView)
         )
-        show_act.triggered.connect(lambda: self.show_in_main_list_requested.emit(trk))
+        show_act.triggered.connect(
+            lambda _checked=False, ts=list(sel_tracks): self.show_in_main_list_requested.emit(ts)
+        )
         menu.addAction(show_act)
 
         play_act = QAction("Play in Preview", menu)

@@ -45,6 +45,25 @@ class ArtworkEditAction:
 
 
 @dataclass
+class CompoundTagArtworkAction:
+    label: str
+    before_tags: dict[str, dict[str, str]]  # abs_path -> {field_name: old_value}
+    after_tags: dict[str, dict[str, str]]   # abs_path -> {field_name: new_value}
+    before_art: dict[str, Optional[ArtworkPayload]]  # abs_path -> prev payload or None
+    after_art: dict[str, Optional[ArtworkPayload]]   # abs_path -> new payload or None
+
+    def byte_size(self) -> int:
+        total = 0
+        for p in self.before_art.values():
+            if p is not None:
+                total += len(p.data)
+        for p in self.after_art.values():
+            if p is not None:
+                total += len(p.data)
+        return total
+
+
+@dataclass
 class PlaylistFileAction:
     label: str
     path: Path
@@ -92,6 +111,7 @@ UndoAction = Union[
     MainListSnapshotAction,
     TagEditAction,
     ArtworkEditAction,
+    CompoundTagArtworkAction,
     PlaylistFileAction,
     FileOrganizeAction,
     RawTagEditAction,
@@ -118,12 +138,18 @@ class UndoManager:
 
     def _enforce_artwork_budget(self):
         def _total_art_bytes(stack: list[UndoAction]) -> int:
-            return sum(a.byte_size() for a in stack if isinstance(a, ArtworkEditAction))
+            return sum(
+                a.byte_size()
+                for a in stack
+                if isinstance(a, (ArtworkEditAction, CompoundTagArtworkAction))
+            )
 
         while _total_art_bytes(self._undo_stack) > self.max_artwork_bytes:
             # Drop oldest artwork action (keep the newest one even if > budget)
             art_indices = [
-                i for i, a in enumerate(self._undo_stack) if isinstance(a, ArtworkEditAction)
+                i
+                for i, a in enumerate(self._undo_stack)
+                if isinstance(a, (ArtworkEditAction, CompoundTagArtworkAction))
             ]
             if len(art_indices) <= 1:
                 break

@@ -43,6 +43,9 @@ from riffle.player import ElidedLabel
 from riffle.scanner import Track
 from riffle.tag_editor import (
     ArtworkPayload,
+    _apply_artwork_to_audio,
+    _apply_tag_changes_to_audio,
+    _atomic_mutate_track,
     atomic_apply_raw_tag_changes,
     atomic_set_track_artwork,
     atomic_update_track_tags,
@@ -322,6 +325,7 @@ class ShortcutCheatsheetDialog(QDialog):
         ("Tagging & Editing", "F2 / Double-Click", "Edit selected tag cell inline"),
         ("Tagging & Editing", "Alt+Enter", "Properties & All Tags (opens on Properties tab)"),
         ("Tagging & Editing", "Ctrl+E", "Properties & All Tags (opens on All Tags editor tab)"),
+        ("Tagging & Editing", "Ctrl+Shift+L", "Online Auto-Tagger (lookup tags & cover art using your Rules / Gemini)"),
         ("Tagging & Editing", "Ctrl+Shift+R", "ReplayGain Scanner (scan, review & update Gain/Peak tags)"),
         ("Tagging & Editing", "Ctrl+V", "Paste text into focused tag cell, or paste Cover Artwork"),
         ("Tagging & Editing", "Ctrl+C", "Copy selected cell value"),
@@ -332,12 +336,13 @@ class ShortcutCheatsheetDialog(QDialog):
         ("Organizing & Files", "Ctrl+Shift+T", "Quick Tag → File (runs saved pattern; pauses on warnings)"),
         ("Organizing & Files", "Ctrl+Shift+F", "Find Duplicate Songs (tag+duration & exact SHA-256)"),
         ("Organizing & Files", "Ctrl+Shift+K", "Clean Junk & Empty Folders (safety-first, OS Trash + Undo)"),
+        ("Organizing & Files", "Ctrl+O", "Open Containing Folder for the selected song (Main list or Crate)"),
         ("Organizing & Files", "Delete", "Remove selected song(s) from main list (keeps files on disk)"),
         ("Organizing & Files", "Ctrl+Delete", "Move selected song(s) to System Trash"),
         ("Selection & Crate", "Drag unselected row", "Sweep-select multiple songs in the main list"),
         ("Selection & Crate", "Drag selected row", "Drag all selected song(s) into The Crate"),
         ("Selection & Crate", "Ctrl+D", "Add selected song(s) to The Crate"),
-        ("Selection & Crate", "Ctrl+M", "Show selected Crate song in main list (when Crate is focused)"),
+        ("Selection & Crate", "Ctrl+M", "Show selected Crate song(s) in main list (when Crate is focused)"),
         ("Selection & Crate", "Alt+S / Alt+Shift+S", "Scroll to / cycle through selected song(s) (Main list or Crate, keeps selection)"),
         ("Selection & Crate", "Alt+F", "Switch focus between Main list and The Crate"),
         ("Selection & Crate", "Delete (in Crate)", "Remove selected song(s) from The Crate"),
@@ -348,6 +353,9 @@ class ShortcutCheatsheetDialog(QDialog):
         ("Playback & Search", "Ctrl+Left / Ctrl+Right", "Seek backward / forward 2 seconds"),
         ("Playback & Search", "Ctrl+Shift+Left / Ctrl+Shift+Right", "Seek backward / forward 5 seconds"),
         ("Playback & Search", "Ctrl+F", "Focus main Search box (Esc clears / returns to list)"),
+        ("Playback & Search", "Ctrl+I", "Isolate songs matching the focused cell's column & value"),
+        ("Playback & Search", "Ctrl+Shift+I", "Clear active column isolation (keeps other filters)"),
+        ("Playback & Search", "Ctrl+Q", "Clear All Filters (resets search, filters, decades & isolation)"),
         ("Playback & Search", "Ctrl+R", "Refresh Filters (unpin edited rows & re-apply active filters)"),
         ("Playback & Search", "Ctrl+G", "Search Google using your active custom template"),
         ("Playback & Search", "Ctrl+Shift+G", "Customize Google Search template & saved presets"),
@@ -361,6 +369,7 @@ class ShortcutCheatsheetDialog(QDialog):
         ("Tagging & Editing", "F2 / Double-Click"): "rename metadata inline cell mouse",
         ("Tagging & Editing", "Alt+Enter"): "song info properties details technical specs bitrate sample rate md5 cover",
         ("Tagging & Editing", "Ctrl+E"): "metadata raw inspect extended custom tags properties",
+        ("Tagging & Editing", "Ctrl+Shift+L"): "online auto tagger lookup gemini musicbrainz itunes deezer cover art rules",
         ("Tagging & Editing", "Ctrl+Shift+R"): "rg loudness volume normalize lufs ebu r128 peak",
         ("Tagging & Editing", "Ctrl+V"): "clipboard image picture album art cover",
         ("Tagging & Editing", "Ctrl+C"): "clipboard duplicate text",
@@ -371,6 +380,7 @@ class ShortcutCheatsheetDialog(QDialog):
         ("Organizing & Files", "Ctrl+Shift+T"): "rename move organize folder pattern fast auto",
         ("Organizing & Files", "Ctrl+Shift+F"): "dedup dupes copies identical sha256 hash",
         ("Organizing & Files", "Ctrl+Shift+K"): "broom sweep junk empty orphan folder cleanup",
+        ("Organizing & Files", "Ctrl+O"): "open containing folder reveal explorer dolphin file manager show",
         ("Organizing & Files", "Delete"): "remove clear hide list",
         ("Organizing & Files", "Ctrl+Delete"): "bin recycle erase trash file",
         ("Selection & Crate", "Drag unselected row"): "mouse select highlight multiple",
@@ -387,6 +397,9 @@ class ShortcutCheatsheetDialog(QDialog):
         ("Playback & Search", "Ctrl+Left / Ctrl+Right"): "audio scrub jump rewind fast forward transport 2s",
         ("Playback & Search", "Ctrl+Shift+Left / Ctrl+Shift+Right"): "audio scrub jump rewind fast forward transport 5s",
         ("Playback & Search", "Ctrl+F"): "find filter search box query focus",
+        ("Playback & Search", "Ctrl+I"): "isolate filter column exact match cell artist album folder",
+        ("Playback & Search", "Ctrl+Shift+I"): "clear unisolate reset isolation filter",
+        ("Playback & Search", "Ctrl+Q"): "clear reset all filters search decades isolation unfilter",
         ("Playback & Search", "Ctrl+R"): "reload reapply unpin pinned refresh filter audit",
         ("Playback & Search", "Ctrl+G"): "web lookup browser internet",
         ("Playback & Search", "Ctrl+Shift+G"): "web lookup browser template preset",
@@ -590,23 +603,34 @@ class UndoMetadataWorker(QThread):
                     updated.append((abs_p, new_trk))
                 except Exception as exc:
                     errors.append(f"{Path(abs_p).name}: {exc}")
-        elif self.tag_map:
-            for abs_p, changes in self.tag_map.items():
+        elif self.tag_map or self.art_map:
+            all_paths = list(
+                dict.fromkeys(
+                    [*(self.tag_map.keys() if self.tag_map else ()), *(self.art_map.keys() if self.art_map else ())]
+                )
+            )
+            for abs_p in all_paths:
                 trk = self.tracks_by_path.get(abs_p)
                 if trk is None:
                     continue
+                changes = self.tag_map.get(abs_p) if self.tag_map else None
+                has_art = self.art_map is not None and abs_p in self.art_map
+                payload = self.art_map[abs_p] if has_art else None
                 try:
-                    new_trk = atomic_update_track_tags(trk, changes, self.library_root)
-                    updated.append((abs_p, new_trk))
-                except Exception as exc:
-                    errors.append(f"{Path(abs_p).name}: {exc}")
-        elif self.art_map:
-            for abs_p, payload in self.art_map.items():
-                trk = self.tracks_by_path.get(abs_p)
-                if trk is None:
-                    continue
-                try:
-                    new_trk = atomic_set_track_artwork(trk, payload, self.library_root)
+                    if changes and has_art:
+                        def _combined_mutator(audio, _fc=changes, _ap=payload):
+                            _apply_tag_changes_to_audio(audio, _fc)
+                            _apply_artwork_to_audio(audio, _ap)
+
+                        new_trk = _atomic_mutate_track(
+                            trk, _combined_mutator, library_root=self.library_root
+                        )
+                    elif changes:
+                        new_trk = atomic_update_track_tags(trk, changes, self.library_root)
+                    elif has_art:
+                        new_trk = atomic_set_track_artwork(trk, payload, self.library_root)
+                    else:
+                        continue
                     updated.append((abs_p, new_trk))
                 except Exception as exc:
                     errors.append(f"{Path(abs_p).name}: {exc}")
