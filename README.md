@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.8.4 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.8.5 Main Window" width="960" />
 </p>
 
 ---
@@ -150,6 +150,7 @@ python3 -B main.py
 | `Ctrl+O` | **Open Containing Folder** for the selected song (Main list or Crate) |
 | `Ctrl+I` / `Ctrl+Shift+I` | **Isolate** songs matching the active cell's column & value / **Clear Isolation** |
 | `Ctrl+Q` | **Clear All Filters** (resets search, filters, decades & isolation) |
+| `Ctrl+Shift+Q` | **Clear All Filters** and collapse **More Filters** |
 | `Ctrl+R` | **Refresh Filters** (unpin edited rows & re-apply active filters) |
 | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Multi-step Undo / Redo (up to 50 steps) |
 | `Space` | Play / Pause selected track in the built-in preview bar (Main list, Crate, Auto-Tagger, or Duplicate Finder) |

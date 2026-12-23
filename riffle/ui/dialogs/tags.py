@@ -119,9 +119,13 @@ class _DiffHtmlDelegate(QStyledItemDelegate):
             return
 
         is_selected = bool(opt.state & QStyle.StateFlag.State_Selected)
-        fg = opt.palette.color(
-            QPalette.ColorRole.HighlightedText if is_selected else QPalette.ColorRole.Text
-        )
+        is_active = bool(opt.state & QStyle.StateFlag.State_Active)
+        has_focus = bool(opt.widget is not None and opt.widget.hasFocus())
+        if is_selected and is_active and has_focus:
+            fg = opt.palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.HighlightedText)
+        else:
+            cg = QPalette.ColorGroup.Active if is_active else QPalette.ColorGroup.Inactive
+            fg = opt.palette.color(cg, QPalette.ColorRole.Text)
 
         doc = QTextDocument()
         doc.setDefaultFont(opt.font)

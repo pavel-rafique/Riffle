@@ -707,7 +707,9 @@ class MainWindow(QMainWindow):
 
         clear_btn = QPushButton("Clear Filters")
         clear_btn.setIcon(ui_icon("window-close", QStyle.StandardPixmap.SP_DialogCloseButton))
-        clear_btn.setToolTip("Clear all search, filter & isolation criteria (Ctrl+Q)")
+        clear_btn.setToolTip(
+            "Clear all search, filter & isolation criteria (Ctrl+Q; Ctrl+Shift+Q also closes More Filters)"
+        )
         clear_btn.clicked.connect(self.clear_filters)
         right_row.addWidget(clear_btn)
 
@@ -1379,6 +1381,9 @@ class MainWindow(QMainWindow):
 
         clear_all_filters_shortcut = QShortcut(QKeySequence("Ctrl+Q"), self)
         clear_all_filters_shortcut.activated.connect(self.clear_filters)
+
+        clear_filters_close_more_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Q"), self)
+        clear_filters_close_more_shortcut.activated.connect(self.clear_filters_and_close_more)
         self._clear_all_filters_shortcut = clear_all_filters_shortcut
 
         open_folder_shortcut = QShortcut(QKeySequence("Ctrl+O"), self)
@@ -2293,6 +2298,12 @@ class MainWindow(QMainWindow):
         self.year_to_edit.blockSignals(False)
         self._sync_decade_buttons()
         self.apply_filters()
+
+    def clear_filters_and_close_more(self):
+        """Clears all filters/search/isolation and collapses More Filters if open (Ctrl+Shift+Q)."""
+        self.clear_filters()
+        if self.more_filters_btn.isChecked():
+            self.more_filters_btn.setChecked(False)
 
     def clear_filters(self):
         for edit in (

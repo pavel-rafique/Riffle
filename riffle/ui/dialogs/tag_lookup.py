@@ -6,8 +6,8 @@ import html
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
-from PyQt6.QtCore import QSettings, Qt
-from PyQt6.QtGui import QBrush, QCloseEvent, QColor, QImage, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtCore import QSettings, Qt, pyqtSignal
+from PyQt6.QtGui import QBrush, QCloseEvent, QColor, QImage, QKeySequence, QMouseEvent, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -61,6 +61,20 @@ from riffle.tag_lookup import (
 )
 from riffle.ui.common import ui_icon
 from riffle.ui.models import TrackTableModel
+from riffle.ui.widgets.artwork import ArtworkZoomDialog
+
+
+class _ClickableThumbLabel(QLabel):
+    """Fixed-size thumbnail label that emits clicked on left-click."""
+
+    clicked = pyqtSignal()
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 def _centered_checkbox_widget(checked: bool, on_toggled) -> tuple[QWidget, QCheckBox]:
@@ -769,6 +783,7 @@ class TagLookupDialog(QDialog):
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("Track-by-Track", "track")
         self.mode_combo.addItem("Match as Album", "album")
+        self._saved_mode_idx: Optional[int] = None
         if len(self._tracks) <= 1:
             self.mode_combo.setCurrentIndex(0)
             self.mode_combo.setEnabled(False)
@@ -790,7 +805,7 @@ class TagLookupDialog(QDialog):
         if not saved_src:
             saved_src = "hybrid" if self._rules.gemini_api_key.strip() else "free_all"
         _set_combo_by_data(self.source_combo, saved_src)
-        self.source_combo.currentIndexChanged.connect(lambda *_: self._clear_notes())
+        self.source_combo.currentIndexChanged.connect(self._on_source_changed)
         top1.addWidget(self.source_combo, 1)
 
         self.rules_btn = QPushButton("Tagging Rules...")
@@ -821,7 +836,7 @@ class TagLookupDialog(QDialog):
         top1.addWidget(self.run_btn)
         root.addLayout(top1)
 
-        # ---- Row 2: Quick Rule Toggles & Custom Query ----
+        # ---- Row 2: Only Fill Empty & Custom Query ----
         top2 = QHBoxLayout()
         top2.setSpacing(6)
 
@@ -835,22 +850,6 @@ class TagLookupDialog(QDialog):
         self.only_empty_chk.setChecked(False if focus_field else saved_empty)
         self.only_empty_chk.toggled.connect(self._on_only_empty_toggled)
         top2.addWidget(self.only_empty_chk)
-
-        top2.addWidget(QLabel("Date:"))
-        self.quick_date_src = QComboBox()
-        self.quick_date_src.addItem("Original", "original")
-        self.quick_date_src.addItem("Remaster", "remaster")
-        self.quick_date_src.addItem("Keep Existing", "keep_existing")
-        _set_combo_by_data(self.quick_date_src, self._rules.date_source)
-        self.quick_date_src.currentIndexChanged.connect(self._on_quick_date_changed)
-        top2.addWidget(self.quick_date_src)
-
-        self.quick_date_fmt = QComboBox()
-        self.quick_date_fmt.addItem("YYYY-MM-DD", "full")
-        self.quick_date_fmt.addItem("YYYY", "year_only")
-        _set_combo_by_data(self.quick_date_fmt, self._rules.date_format)
-        self.quick_date_fmt.currentIndexChanged.connect(self._on_quick_date_changed)
-        top2.addWidget(self.quick_date_fmt)
 
         self.query_edit = QLineEdit()
         self.query_edit.setPlaceholderText("Custom search query for active song (e.g. Artist - Title)...")
@@ -869,30 +868,7 @@ class TagLookupDialog(QDialog):
         top2.addWidget(self.deep_btn)
         root.addLayout(top2)
 
-        # ---- Single-Field Focus Banner (when invoked from right-click field lookup) ----
-        self.focus_banner = QFrame()
-        self.focus_banner.setFrameShape(QFrame.Shape.StyledPanel)
-        fb_lay = QHBoxLayout(self.focus_banner)
-        fb_lay.setContentsMargins(8, 4, 8, 4)
-        self.focus_banner_lbl = QLabel("")
-        fb_lay.addWidget(self.focus_banner_lbl, 1)
-        show_all_btn = QPushButton("Show All Fields")
-        show_all_btn.clicked.connect(self._clear_focus_field)
-        fb_lay.addWidget(show_all_btn)
-        if focus_field:
-            f_name = (
-                "Cover Art"
-                if focus_field == "cover_art"
-                else TAG_LOOKUP_FIELD_LABELS.get(focus_field, focus_field)
-            )
-            self.focus_banner_lbl.setText(
-                f"<b>Single-Field Lookup:</b> Focused on <b>{f_name}</b> "
-                "(following active Tagging Rules — other fields unchecked)."
-            )
-            self.focus_banner.setVisible(True)
-        else:
-            self.focus_banner.setVisible(False)
-        root.addWidget(self.focus_banner)
+        self._sync_mode_combo_for_source()
 
         # ---- Main Vertical Splitter ----
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -916,6 +892,8 @@ class TagLookupDialog(QDialog):
             self.tracks_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
             self.tracks_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
             self.tracks_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+            self.tracks_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.tracks_table.customContextMenuRequested.connect(self._show_tracks_context_menu)
             hdr = self.tracks_table.horizontalHeader()
             hdr.setStretchLastSection(False)
             hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
@@ -1062,22 +1040,24 @@ class TagLookupDialog(QDialog):
         thumbs_row.setSpacing(4)
         thumbs_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.cur_art_thumb = QLabel("No\nCover")
+        self.cur_art_thumb = _ClickableThumbLabel("No\nCover")
         self.cur_art_thumb.setFixedSize(68, 68)
         self.cur_art_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.cur_art_thumb.setFrameShape(QFrame.Shape.Box)
         self.cur_art_thumb.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.cur_art_thumb.clicked.connect(self._zoom_current_cover)
         thumbs_row.addWidget(self.cur_art_thumb)
 
         arrow_lbl = QLabel("→")
         arrow_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         thumbs_row.addWidget(arrow_lbl)
 
-        self.new_art_thumb = QLabel("No\nCover")
+        self.new_art_thumb = _ClickableThumbLabel("No\nCover")
         self.new_art_thumb.setFixedSize(68, 68)
         self.new_art_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.new_art_thumb.setFrameShape(QFrame.Shape.Box)
         self.new_art_thumb.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.new_art_thumb.clicked.connect(self._zoom_online_cover)
         thumbs_row.addWidget(self.new_art_thumb)
         art_lay.addLayout(thumbs_row)
 
@@ -1149,6 +1129,14 @@ class TagLookupDialog(QDialog):
         self._populate_initial_tracks_table()
         self._render_diff_for_active()
         self._bind_dialog_shortcuts()
+
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
+        if self.tracks_table is not None:
+            self.tracks_table.setFocus()
+        elif self.candidates_table is not None:
+            self.candidates_table.setFocus()
 
         if auto_start and self.auto_start_chk.isChecked() and self._tracks:
             self._start_lookup(force_deep=False)
@@ -1244,6 +1232,47 @@ class TagLookupDialog(QDialog):
         prop_it = self.diff_table.item(r_idx, 3)
         if cur_it is not None and prop_it is not None:
             prop_it.setText(cur_it.text())
+
+    def _bulk_set_tracks_checked(self, mode: str):
+        """Bulk-updates upper track-list checkboxes: 'all', 'none', 'pending', 'matched', 'unscanned', or 'invert'."""
+        for row in range(len(self._tracks)):
+            if mode == "all":
+                val = True
+            elif mode == "none":
+                val = False
+            elif mode == "pending":
+                row_diff, row_cover = self._compute_row_pending_changes(row)
+                val = bool(row_diff or row_cover)
+            elif mode == "matched":
+                val = self._results[row].active_candidate() is not None
+            elif mode == "unscanned":
+                res = self._results[row]
+                val = (
+                    row not in self._applied_rows
+                    and not res.query
+                    and not res.candidates
+                    and not res.error
+                )
+            elif mode == "invert":
+                val = not self._track_enabled[row]
+            else:
+                continue
+            self._set_track_enabled_ui(row, val)
+        self._update_summary()
+
+    def _show_tracks_context_menu(self, pos):
+        if self.tracks_table is None or not self._tracks:
+            return
+        menu = QMenu(self)
+        menu.addAction("Check All", lambda: self._bulk_set_tracks_checked("all"))
+        menu.addAction("Uncheck All", lambda: self._bulk_set_tracks_checked("none"))
+        menu.addSeparator()
+        menu.addAction("Check Pending", lambda: self._bulk_set_tracks_checked("pending"))
+        menu.addAction("Check Matched", lambda: self._bulk_set_tracks_checked("matched"))
+        menu.addAction("Check Unscanned", lambda: self._bulk_set_tracks_checked("unscanned"))
+        menu.addSeparator()
+        menu.addAction("Invert Checks", lambda: self._bulk_set_tracks_checked("invert"))
+        menu.exec(self.tracks_table.viewport().mapToGlobal(pos))
 
     def _show_diff_context_menu(self, pos):
         idx = self.diff_table.indexAt(pos)
@@ -1743,10 +1772,14 @@ class TagLookupDialog(QDialog):
             self.cur_art_thumb.setPixmap(
                 pix.scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             )
+            self.cur_art_thumb.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.cur_art_thumb.setToolTip("Click to view full-size current artwork")
             self.cur_art_info.setText(f"Current: {cur_art.width}×{cur_art.height}")
         else:
             self.cur_art_thumb.setPixmap(QPixmap())
             self.cur_art_thumb.setText("No\nCover")
+            self.cur_art_thumb.setCursor(Qt.CursorShape.ArrowCursor)
+            self.cur_art_thumb.setToolTip("")
             self.cur_art_info.setText("Current: None")
 
         # Online cover
@@ -1763,17 +1796,50 @@ class TagLookupDialog(QDialog):
             self.new_art_thumb.setPixmap(
                 pix.scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             )
+            self.new_art_thumb.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.new_art_thumb.setToolTip("Click to view full-size online artwork")
             self.new_art_info.setText(
                 f"Online: {fetched.width}×{fetched.height} ({len(fetched.data) // 1024} KB)"
             )
         elif has_url:
             self.new_art_thumb.setPixmap(QPixmap())
             self.new_art_thumb.setText("Online\nReady")
+            self.new_art_thumb.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.new_art_thumb.setToolTip("Click to fetch and view full-size online artwork")
             self.new_art_info.setText("Online: Ready")
         else:
             self.new_art_thumb.setPixmap(QPixmap())
             self.new_art_thumb.setText("No\nCover")
+            self.new_art_thumb.setCursor(Qt.CursorShape.ArrowCursor)
+            self.new_art_thumb.setToolTip("")
             self.new_art_info.setText("Online: None")
+
+    def _zoom_current_cover(self):
+        if not (0 <= self._active_row < len(self._tracks)):
+            return
+        trk = self._tracks[self._active_row]
+        cur_art = self._current_cover_cache.get(trk.abs_path)
+        if cur_art is None:
+            return
+        title = trk.title or Path(trk.abs_path).name
+        ArtworkZoomDialog(cur_art, f"{title} (Current)", parent=self).exec()
+
+    def _zoom_online_cover(self):
+        if not (0 <= self._active_row < len(self._tracks)):
+            return
+        row = self._active_row
+        trk = self._tracks[row]
+        payload = self._cover_payloads.get(row)
+        if payload is None:
+            cand = self._results[row].active_candidate()
+            if not cand or not cand.cover_url:
+                return
+            self._fetch_active_cover_preview()
+            payload = self._cover_payloads.get(row)
+            if payload is None:
+                return
+        title = trk.title or Path(trk.abs_path).name
+        ArtworkZoomDialog(payload, f"{title} (Online)", parent=self).exec()
 
     def _fetch_active_cover_preview(self):
         row = self._active_row
@@ -1896,14 +1962,31 @@ class TagLookupDialog(QDialog):
             self._settings.setValue("tag_lookup_only_empty", checked)
         self.reapply_rules()
 
-    def _on_quick_date_changed(self):
-        self._rules.date_source = str(self.quick_date_src.currentData() or "original")
-        self._rules.date_format = str(self.quick_date_fmt.currentData() or "full")
-        if self._settings is not None:
-            self._rules.to_settings(self._settings)
-        self.reapply_rules()
+    def _on_source_changed(self, *_args):
+        self._clear_notes()
+        self._sync_mode_combo_for_source()
 
-    def _update_focus_banner_and_title(self):
+    def _sync_mode_combo_for_source(self):
+        if len(self._tracks) <= 1:
+            self.mode_combo.setCurrentIndex(0)
+            self.mode_combo.setEnabled(False)
+            self.mode_combo.setToolTip("")
+            return
+        src = str(self.source_combo.currentData() or "")
+        if src in {"deep", "deep_gemini"}:
+            if self.mode_combo.isEnabled():
+                self._saved_mode_idx = self.mode_combo.currentIndex()
+            self.mode_combo.setCurrentIndex(0)
+            self.mode_combo.setEnabled(False)
+            self.mode_combo.setToolTip("Deep Search always runs Track-by-Track (1-by-1).")
+        else:
+            self.mode_combo.setEnabled(True)
+            self.mode_combo.setToolTip("")
+            if self._saved_mode_idx is not None:
+                self.mode_combo.setCurrentIndex(self._saved_mode_idx)
+                self._saved_mode_idx = None
+
+    def _update_window_title(self):
         title_suffix = (
             f" — {TAG_LOOKUP_FIELD_LABELS.get(self._focus_field, 'Cover Art')}"
             if self._focus_field
@@ -1912,24 +1995,11 @@ class TagLookupDialog(QDialog):
         self.setWindowTitle(
             f"Online Auto-Tagger ({len(self._tracks)} song{'s' if len(self._tracks) != 1 else ''}){title_suffix}"
         )
-        if self._focus_field:
-            f_name = (
-                "Cover Art"
-                if self._focus_field == "cover_art"
-                else TAG_LOOKUP_FIELD_LABELS.get(self._focus_field, self._focus_field)
-            )
-            self.focus_banner_lbl.setText(
-                f"<b>Single-Field Lookup:</b> Focused on <b>{f_name}</b> "
-                "(following active Tagging Rules — other fields unchecked)."
-            )
-            self.focus_banner.setVisible(True)
-        else:
-            self.focus_banner.setVisible(False)
 
     def _on_focus_field_changed(self):
         val = str(self.focus_field_combo.currentData() or "").strip()
         self._focus_field = val or None
-        self._update_focus_banner_and_title()
+        self._update_window_title()
         self.reapply_rules()
 
     def _clear_focus_field(self):
@@ -1937,7 +2007,7 @@ class TagLookupDialog(QDialog):
         self.focus_field_combo.blockSignals(True)
         _set_combo_by_data(self.focus_field_combo, "")
         self.focus_field_combo.blockSignals(False)
-        self._update_focus_banner_and_title()
+        self._update_window_title()
         self.reapply_rules()
 
     def _open_rules_dialog(self, initial_tab: int = 0):
@@ -1947,12 +2017,6 @@ class TagLookupDialog(QDialog):
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._rules = dlg.rules()
-            self.quick_date_src.blockSignals(True)
-            self.quick_date_fmt.blockSignals(True)
-            _set_combo_by_data(self.quick_date_src, self._rules.date_source)
-            _set_combo_by_data(self.quick_date_fmt, self._rules.date_format)
-            self.quick_date_src.blockSignals(False)
-            self.quick_date_fmt.blockSignals(False)
             self.reapply_rules()
             if (
                 self._rules.custom_gemini_rules != prev_custom

@@ -6780,13 +6780,15 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertEqual(cov_rows, [])
 
             # Toggle Date Format -> YYYY live (no network)
-            dlg_single.quick_date_fmt.setCurrentIndex(1)  # "year_only"
+            dlg_single._rules.date_format = "year_only"
+            dlg_single.reapply_rules()
             tag_ch2, _ = dlg_single._compute_pending_changes()
             self.assertEqual(tag_ch2, {t0.abs_path: {"date": "1973"}})
 
             # Toggle Date Source -> Remaster + Full Date live
-            dlg_single.quick_date_src.setCurrentIndex(1)  # "remaster"
-            dlg_single.quick_date_fmt.setCurrentIndex(0)  # "full"
+            dlg_single._rules.date_source = "remaster"
+            dlg_single._rules.date_format = "full"
+            dlg_single.reapply_rules()
             tag_ch3, _ = dlg_single._compute_pending_changes()
             self.assertEqual(tag_ch3, {t0.abs_path: {"date": "2011-09-26"}})
             # query_edit must remain empty (placeholder only) so Lookup / Re-Run doesn't pollute query_override
@@ -7458,9 +7460,13 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
         )
         t2 = dataclasses.replace(t1, abs_path="/music/b.flac", rel_path="b.flac", title="Old B")
 
-        # Hidden when only 1 song is open
+        # Hidden when only 1 song is open; no button steals Enter as autoDefault
+        from PyQt6.QtWidgets import QPushButton
         dlg_single = TagLookupDialog([t1], auto_start=False)
         self.assertTrue(dlg_single.apply_current_btn.isHidden())
+        for btn in dlg_single.findChildren(QPushButton):
+            self.assertFalse(btn.autoDefault())
+            self.assertFalse(btn.isDefault())
         dlg_single.close()
 
         # Visible for multiple songs; applies only active row, stays on same row, keeps dialog open
@@ -7531,6 +7537,58 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
         app.processEvents()
         self.assertEqual(dlg._active_row, 1)
         self.assertTrue(dlg.apply_current_btn.isEnabled())
+
+        # Upper-list bulk checkbox actions (context menu helpers)
+        dlg._bulk_set_tracks_checked("all")
+        self.assertEqual(dlg._track_enabled, [True, True])
+        dlg._bulk_set_tracks_checked("none")
+        self.assertEqual(dlg._track_enabled, [False, False])
+        dlg._bulk_set_tracks_checked("pending")
+        self.assertEqual(dlg._track_enabled, [False, True])
+        dlg._bulk_set_tracks_checked("invert")
+        self.assertEqual(dlg._track_enabled, [True, False])
+        dlg._bulk_set_tracks_checked("matched")
+        self.assertEqual(dlg._track_enabled, [True, True])
+        dlg._bulk_set_tracks_checked("unscanned")
+        self.assertEqual(dlg._track_enabled, [False, False])
+        dlg._results[1] = TrackLookupResult(track=t2, query="")
+        dlg._bulk_set_tracks_checked("unscanned")
+        self.assertEqual(dlg._track_enabled, [False, True])
+        dlg._results[1] = TrackLookupResult(track=t2, query="b", candidates=[c2])
+
+        # Click-to-zoom cover preview reuses ArtworkZoomDialog for both current & online artwork
+        from unittest.mock import patch
+        from PyQt6.QtGui import QImage
+        from PyQt6.QtCore import QBuffer, QIODevice
+        from riffle.tag_editor import ArtworkPayload
+
+        img = QImage(32, 32, QImage.Format.Format_RGB32)
+        img.fill(0xFF336699)
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(buf, "PNG")
+        png_bytes = bytes(buf.data())
+        art = ArtworkPayload(data=png_bytes, mime="image/png", width=32, height=32)
+        dlg._current_cover_cache[t2.abs_path] = art
+        dlg._cover_payloads[1] = art
+        dlg._render_cover_strip(1)
+        self.assertEqual(dlg.cur_art_thumb.cursor().shape(), Qt.CursorShape.PointingHandCursor)
+        self.assertEqual(dlg.new_art_thumb.cursor().shape(), Qt.CursorShape.PointingHandCursor)
+
+        zoomed: list[str] = []
+
+        class _FakeZoom:
+            def __init__(self, payload, title, parent=None):
+                zoomed.append(title)
+            def exec(self):
+                return 1
+
+        with patch("riffle.ui.dialogs.tag_lookup.ArtworkZoomDialog", _FakeZoom):
+            dlg._zoom_current_cover()
+            dlg._zoom_online_cover()
+        self.assertEqual(len(zoomed), 2)
+        self.assertIn("(Current)", zoomed[0])
+        self.assertIn("(Online)", zoomed[1])
         dlg.close()
 
     def test_tag_lookup_deep_search_source_mode(self):
@@ -7577,6 +7635,19 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
         keys = [dlg.source_combo.itemData(i) for i in range(dlg.source_combo.count())]
         self.assertIn("deep", keys)
         self.assertIn("deep_gemini", keys)
+        # Mode auto-disables to Track-by-Track when a Deep Search source is selected and restores on switch back
+        dlg.source_combo.setCurrentIndex(keys.index("hybrid"))
+        self.assertTrue(dlg.mode_combo.isEnabled())
+        dlg.mode_combo.setCurrentIndex(1)  # Match as Album
+        dlg.source_combo.setCurrentIndex(keys.index("deep"))
+        self.assertFalse(dlg.mode_combo.isEnabled())
+        self.assertEqual(dlg.mode_combo.currentIndex(), 0)
+        dlg.source_combo.setCurrentIndex(keys.index("deep_gemini"))
+        self.assertFalse(dlg.mode_combo.isEnabled())
+        self.assertEqual(dlg.mode_combo.currentIndex(), 0)
+        dlg.source_combo.setCurrentIndex(keys.index("hybrid"))
+        self.assertTrue(dlg.mode_combo.isEnabled())
+        self.assertEqual(dlg.mode_combo.currentIndex(), 1)
         dlg.close()
 
         # TagLookupWorker with source="deep" / "deep_gemini" runs 1-by-1 lookup_single_track with force_deep=True
