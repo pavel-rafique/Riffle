@@ -6985,6 +6985,309 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             prog.close()
             win.close()
 
+    def test_path_sync_tier1_and_tier2_deterministic(self):
+        from dataclasses import replace
+        from riffle.organizer import (
+            DEFAULT_PATTERNS,
+            check_edited_track_path_sync,
+            is_track_path_out_of_sync,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Library"
+            outside = Path(tmp) / "Downloads"
+            p_synced = root / "Pink Floyd" / "Dark Side" / "04 - Time - Pink Floyd.flac"
+            p_custom = root / "Rock" / "English" / "Pink Floyd" / "04 - Time.flac"
+            p_nonstd = root / "Mixtapes" / "loose_track.flac"
+            p_outside = outside / "Pink Floyd" / "Dark Side" / "04 - Time - Pink Floyd.flac"
+
+            def _mk(p: Path, **kw) -> Track:
+                base = dict(
+                    abs_path=str(p),
+                    rel_path=p.name,
+                    title="Time",
+                    artist="Pink Floyd",
+                    album_artist="Pink Floyd",
+                    album="Dark Side",
+                    composer="",
+                    genre="Rock",
+                    language="English",
+                    comment="",
+                    year=1973,
+                    raw_date="1973",
+                    track_num=4,
+                    disc_num=None,
+                    fmt="FLAC",
+                    is_lossless=True,
+                    is_hires=False,
+                    sample_rate=44100,
+                    bit_depth=16,
+                    bitrate=1000,
+                    duration=413.0,
+                    size=1024,
+                )
+                base.update(kw)
+                return Track(**base)
+
+            # Tier 1: saved pattern using %genre% and %language%
+            pat_custom = "%genre%/%language%/%albumartist%/$num(%track%,2) - %title%"
+            old_c = _mk(p_custom)
+            self.assertFalse(is_track_path_out_of_sync(old_c, str(root), pat_custom))
+            # Editing Genre (used in pattern) -> flagged
+            new_c = replace(old_c, genre="Prog Rock")
+            out, det = check_edited_track_path_sync(
+                old_c, new_c, organize_pattern=pat_custom, organize_base_dir=str(root), library_root=str(root)
+            )
+            self.assertTrue(out)
+            self.assertIsNone(det)
+            # Editing Comment (not in pattern) -> silent
+            new_c_comment = replace(old_c, comment="Remaster")
+            out, _ = check_edited_track_path_sync(
+                old_c, new_c_comment, organize_pattern=pat_custom, organize_base_dir=str(root), library_root=str(root)
+            )
+            self.assertFalse(out)
+
+            # Tier 1 Catch #1: pre-existing non-standard path + unrelated edit -> stays silent
+            old_ns = _mk(p_nonstd)
+            new_ns_comment = replace(old_ns, comment="Note")
+            out, _ = check_edited_track_path_sync(
+                old_ns, new_ns_comment, organize_pattern=pat_custom, organize_base_dir=str(root), library_root=str(root)
+            )
+            self.assertFalse(out)
+            # Path-affecting edit on non-standard path -> flagged
+            new_ns_title = replace(old_ns, title="Time (Edit)")
+            out, _ = check_edited_track_path_sync(
+                old_ns, new_ns_title, organize_pattern=pat_custom, organize_base_dir=str(root), library_root=str(root)
+            )
+            self.assertTrue(out)
+
+            # Tier 1: file outside organize_base_dir -> ignored
+            old_out = _mk(p_outside)
+            new_out = replace(old_out, title="Changed")
+            out, _ = check_edited_track_path_sync(
+                old_out, new_out, organize_pattern=DEFAULT_PATTERNS[0], organize_base_dir=str(root), library_root=str(root)
+            )
+            self.assertFalse(out)
+
+            # Tier 2: empty organize_pattern detects exact DEFAULT_PATTERNS match on old_track
+            old_s = _mk(p_synced)
+            new_s = replace(old_s, title="Time (2011 Remaster)")
+            out, det = check_edited_track_path_sync(
+                old_s, new_s, organize_pattern="", organize_base_dir="", library_root=str(root)
+            )
+            self.assertTrue(out)
+            self.assertEqual(det, DEFAULT_PATTERNS[0])
+
+            # Tier 2: non-matching custom layout stays silent (deterministic, no guessing)
+            out, det = check_edited_track_path_sync(
+                old_ns, new_ns_title, organize_pattern="", organize_base_dir="", library_root=str(root)
+            )
+            self.assertFalse(out)
+            self.assertIsNone(det)
+
+    def test_path_sync_audit_filter_and_badge(self):
+        from dataclasses import replace
+        from riffle.app import MainWindow
+        from riffle.organizer import DEFAULT_PATTERNS
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Music"
+            p1 = root / "Artist A" / "Album A" / "01 - Song A - Artist A.flac"
+            p2 = root / "Artist B" / "Wrong Folder" / "02 - Song B - Artist B.flac"
+            t1 = Track(
+                abs_path=str(p1),
+                rel_path="Artist A/Album A/01 - Song A - Artist A.flac",
+                title="Song A",
+                artist="Artist A",
+                album_artist="Artist A",
+                album="Album A",
+                composer="",
+                genre="Rock",
+                language="English",
+                comment="",
+                year=2020,
+                raw_date="2020",
+                track_num=1,
+                disc_num=None,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                sample_rate=44100,
+                bit_depth=16,
+                bitrate=900,
+                duration=180.0,
+                size=1024,
+            )
+            t2 = Track(
+                abs_path=str(p2),
+                rel_path="Artist B/Wrong Folder/02 - Song B - Artist B.flac",
+                title="Song B",
+                artist="Artist B",
+                album_artist="Artist B",
+                album="Album B",
+                composer="",
+                genre="Rock",
+                language="English",
+                comment="",
+                year=2021,
+                raw_date="2021",
+                track_num=2,
+                disc_num=None,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                sample_rate=44100,
+                bit_depth=16,
+                bitrate=900,
+                duration=200.0,
+                size=1024,
+            )
+            settings = QSettings(str(Path(tmp) / "sync_badge.ini"), QSettings.Format.IniFormat)
+            settings.setValue("organize_pattern", DEFAULT_PATTERNS[0])
+            settings.setValue("organize_base_dir", str(root))
+            win = MainWindow(settings=settings)
+            win.library_root = str(root)
+            win.model.set_tracks([t1, t2])
+            win.apply_filters()
+
+            # Default filter should NOT count organize context as an active filter
+            self.assertFalse(win.proxy.has_active_filters())
+            self.assertEqual(win.proxy.rowCount(), 2)
+
+            # Audit filter: Path Out of Sync (Tag → File) matches only t2
+            win.audit_combo.setCurrentText("Path Out of Sync (Tag → File)")
+            win.apply_filters()
+            self.assertEqual(win.proxy.rowCount(), 1)
+            self.assertEqual(
+                win._track_from_proxy_index(win.proxy.index(0, 0)).abs_path, t2.abs_path
+            )
+
+            # Live badge: editing t1's title flags it as Tag → File (1)
+            t1_edited = replace(t1, title="Song A (Edited)")
+            win.model.apply_updated_tracks([(t1.abs_path, t1_edited)])
+            win._update_path_sync_after_tag_edits({t1.abs_path: t1}, [(t1.abs_path, t1_edited)])
+            self.assertEqual(win.tag_to_file_btn.text(), "Tag → File (1)")
+            self.assertTrue(win.ttf_sync_out_of_sync_act.isVisible())
+
+            # Unrelated edit (comment) on already-pending t1 keeps it pending
+            t1_comment = replace(t1_edited, comment="Hi")
+            win.model.apply_updated_tracks([(t1.abs_path, t1_comment)])
+            win._update_path_sync_after_tag_edits(
+                {t1.abs_path: t1_edited}, [(t1.abs_path, t1_comment)]
+            )
+            self.assertEqual(win.tag_to_file_btn.text(), "Tag → File (1)")
+
+            # Reverting title back to original clears badge automatically
+            t1_reverted = replace(t1_comment, title="Song A")
+            win.model.apply_updated_tracks([(t1.abs_path, t1_reverted)])
+            win._update_path_sync_after_tag_edits(
+                {t1.abs_path: t1_comment}, [(t1.abs_path, t1_reverted)]
+            )
+            self.assertEqual(win.tag_to_file_btn.text(), "Tag → File")
+            self.assertFalse(win.ttf_sync_out_of_sync_act.isVisible())
+
+            # Flag again and verify dismiss clears it so close() won't prompt
+            win.model.apply_updated_tracks([(t1.abs_path, t1_edited)])
+            win._update_path_sync_after_tag_edits(
+                {t1.abs_path: t1_reverted}, [(t1.abs_path, t1_edited)]
+            )
+            self.assertEqual(win.tag_to_file_btn.text(), "Tag → File (1)")
+            win.dismiss_path_sync_reminder()
+            self.assertEqual(win.tag_to_file_btn.text(), "Tag → File")
+            win.close()
+
+    def test_tag_to_file_relative_diff_highlight_and_strip(self):
+        from riffle.organizer import build_path_diff_html, format_display_path
+        from riffle.ui.dialogs.tags import TagToFileDialog, _DIFF_HTML_ROLE
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Library"
+            src_file = root / "Pink Floyd" / "Dark Side" / "04 - Time - Pink Floyd.flac"
+            src_file.parent.mkdir(parents=True, exist_ok=True)
+            src_file.write_bytes(b"fake")
+
+            # Relative display strips base_dir prefix
+            self.assertEqual(
+                format_display_path(src_file, str(root)),
+                str(Path("Pink Floyd") / "Dark Side" / "04 - Time - Pink Floyd.flac"),
+            )
+            # Word-level diff highlights whole changed words and preserves unchanged .flac extension
+            b_html, a_html = build_path_diff_html(
+                "A & B/Old <Album>/04 - Remaster.flac",
+                "A & B/New <Album>/05 - Remastered.flac",
+            )
+            self.assertIn("A &amp; B/", b_html)
+            self.assertIn(">Old</span>", b_html)
+            self.assertIn(">New</span>", a_html)
+            self.assertIn(">Remaster</span>", b_html)
+            self.assertIn(">Remastered</span>", a_html)
+            self.assertTrue(b_html.endswith(".flac"))
+            self.assertTrue(a_html.endswith(".flac"))
+
+            # Anti-confetti: mostly-different aligned folder highlights whole folder segment
+            b_anti, a_anti = build_path_diff_html(
+                "Pink Floyd/Dark Side/04 - Time.flac",
+                "Pink Floyd/Division Bell/04 - Time.flac",
+            )
+            self.assertIn(">Dark Side</span>", b_anti)
+            self.assertIn(">Division Bell</span>", a_anti)
+
+            trk = Track(
+                abs_path=str(src_file),
+                rel_path="Pink Floyd/Dark Side/04 - Time - Pink Floyd.flac",
+                title="Time (2011 Remaster)",
+                artist="Pink Floyd",
+                album_artist="Pink Floyd",
+                album="Dark Side",
+                composer="",
+                genre="Rock",
+                language="English",
+                comment="",
+                year=1973,
+                raw_date="1973",
+                track_num=4,
+                disc_num=None,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                sample_rate=44100,
+                bit_depth=16,
+                bitrate=1000,
+                duration=413.0,
+                size=4,
+            )
+            settings = QSettings(str(Path(tmp) / "diff_dlg.ini"), QSettings.Format.IniFormat)
+            settings.setValue("organize_base_dir", str(root))
+            settings.setValue("organize_pattern", "%albumartist%/%album%/$num(%track%,2) - %title% - %artist%")
+
+            dlg = TagToFileDialog(tracks=[trk], settings=settings, library_root=str(root))
+            dlg.show()
+            app.processEvents()
+
+            # Preview table shows relative paths (not starting with tmp root), smooth scroll & diff strip
+            from PyQt6.QtWidgets import QAbstractItemView
+            self.assertEqual(
+                dlg.preview_table.horizontalScrollMode(),
+                QAbstractItemView.ScrollMode.ScrollPerPixel,
+            )
+            self.assertFalse(dlg.show_full_paths_chk.isChecked())
+            cur_item = dlg.preview_table.item(0, 2)
+            new_item = dlg.preview_table.item(0, 3)
+            self.assertFalse(cur_item.text().startswith(str(root)))
+            self.assertIn("#16a34a", new_item.data(_DIFF_HTML_ROLE))
+            self.assertTrue(dlg.diff_box.isVisible())
+            self.assertIn("2011 Remaster", dlg.diff_after_lbl.text())
+            self.assertIn("#16a34a", dlg.diff_after_lbl.text())
+
+            # Toggling Show full paths switches table + diff strip to full paths and persists
+            dlg.show_full_paths_chk.setChecked(True)
+            app.processEvents()
+            self.assertTrue(dlg.preview_table.item(0, 2).text().startswith(str(root)))
+            self.assertTrue(settings.value("organize_show_full_paths", False, type=bool))
+            dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

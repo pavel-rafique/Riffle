@@ -138,10 +138,15 @@ from riffle.organizer import (
     OrganizeWorker,
     UndoOrganizeWorker,
     _plan_companion_moves,
+    _resolve_base_dir,
     build_organize_plan,
+    build_path_diff_html,
+    check_edited_track_path_sync,
     check_organize_disk_space,
+    format_display_path,
     get_track_tag,
     is_absolute_pattern,
+    is_track_path_out_of_sync,
     prune_empty_dirs,
 )
 from riffle.player import ElidedLabel, PreviewPlayerBar, SeekSlider, _fmt_ms
@@ -367,6 +372,8 @@ class MainWindow(QMainWindow):
         self._pending_undo_ops: list[bool] = []  # queued True=undo, False=redo while async worker runs
         self._loaded_crate_playlist_path: Optional[Path] = None
         self._session_move_map: dict[str, str] = {}
+        self._pending_path_sync: set[str] = set()
+        self._inferred_sync_pattern: Optional[str] = None
         self._selection_order: list[str] = []
         self._isolate_field: str = ""
         self._isolate_value: str = ""
@@ -787,6 +794,7 @@ class MainWindow(QMainWindow):
             [
                 "ALL",
                 "Edited This Session",
+                "Path Out of Sync (Tag → File)",
                 "Missing Year",
                 "Missing Language",
                 "Missing Genre",
@@ -1076,13 +1084,30 @@ class MainWindow(QMainWindow):
         self.tag_to_file_btn.setPopupMode(
             QToolButton.ToolButtonPopupMode.MenuButtonPopup
         )
-        self.tag_to_file_btn.setToolTip(
+        self._ttf_default_tooltip = (
             "Quick Tag → File using your saved folder & pattern (Ctrl+Shift+T)\n"
             "Click the arrow for Preview & Pattern editor (Ctrl+P)"
         )
+        self.tag_to_file_btn.setToolTip(self._ttf_default_tooltip)
         self.tag_to_file_btn.clicked.connect(self.run_quick_tag_to_file)
 
         ttf_menu = QMenu(self.tag_to_file_btn)
+        self.ttf_sync_out_of_sync_act = QAction("Organize Out-of-Sync Edited Tracks...", ttf_menu)
+        self.ttf_sync_out_of_sync_act.setIcon(
+            ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        )
+        self.ttf_sync_out_of_sync_act.triggered.connect(self.open_tag_to_file_for_out_of_sync)
+        self.ttf_sync_out_of_sync_act.setVisible(False)
+        ttf_menu.addAction(self.ttf_sync_out_of_sync_act)
+
+        self.ttf_dismiss_sync_act = QAction("Dismiss Path-Sync Reminder", ttf_menu)
+        self.ttf_dismiss_sync_act.triggered.connect(self.dismiss_path_sync_reminder)
+        self.ttf_dismiss_sync_act.setVisible(False)
+        ttf_menu.addAction(self.ttf_dismiss_sync_act)
+
+        self.ttf_sync_sep = ttf_menu.addSeparator()
+        self.ttf_sync_sep.setVisible(False)
+
         self.ttf_preview_act = QAction("Preview && Edit Pattern...\tCtrl+P", ttf_menu)
         self.ttf_preview_act.setIcon(
             ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
@@ -1100,6 +1125,16 @@ class MainWindow(QMainWindow):
             lambda v: self.settings.setValue("organize_always_preview", bool(v))
         )
         ttf_menu.addAction(self.ttf_always_preview_act)
+
+        self.ttf_remind_exit_act = QAction("Remind on exit when paths are out of sync", ttf_menu)
+        self.ttf_remind_exit_act.setCheckable(True)
+        self.ttf_remind_exit_act.setChecked(
+            self.settings.value("organize_remind_on_exit", True, type=bool)
+        )
+        self.ttf_remind_exit_act.toggled.connect(
+            lambda v: self.settings.setValue("organize_remind_on_exit", bool(v))
+        )
+        ttf_menu.addAction(self.ttf_remind_exit_act)
         self.tag_to_file_btn.setMenu(ttf_menu)
 
         self.actions_menu_btn = QPushButton("Actions")
@@ -1725,6 +1760,44 @@ class MainWindow(QMainWindow):
         self.settings.sync()
 
     def closeEvent(self, event: QCloseEvent):
+        if self.settings.value("organize_remind_on_exit", True, type=bool):
+            pending_tracks = self._live_pending_path_sync_tracks()
+            if pending_tracks:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("Paths Out of Sync with Tag → File")
+                box.setText(
+                    f"{len(pending_tracks)} edited track(s) no longer match your "
+                    "Tag → File folder/filename pattern."
+                )
+                box.setInformativeText(
+                    "Run Tag → File now to keep your folders and filenames in sync with the updated tags?"
+                )
+                dont_ask_chk = QCheckBox("Don't remind me on exit")
+                box.setCheckBox(dont_ask_chk)
+                review_btn = box.addButton(
+                    "Review && Tag → File...", QMessageBox.ButtonRole.AcceptRole
+                )
+                close_btn = box.addButton(
+                    "Close Anyway", QMessageBox.ButtonRole.DestructiveRole
+                )
+                cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+                box.setDefaultButton(review_btn)
+                box.exec()
+                clicked = box.clickedButton()
+                if dont_ask_chk.isChecked() and clicked is not cancel_btn:
+                    self.settings.setValue("organize_remind_on_exit", False)
+                    self.ttf_remind_exit_act.blockSignals(True)
+                    self.ttf_remind_exit_act.setChecked(False)
+                    self.ttf_remind_exit_act.blockSignals(False)
+                if clicked is review_btn:
+                    event.ignore()
+                    QTimer.singleShot(0, self.open_tag_to_file_for_out_of_sync)
+                    return
+                if clicked is not close_btn:
+                    event.ignore()
+                    return
+
         self._save_ui_state()
         self.player_bar.shutdown()
         if self.scan_worker and self.scan_worker.isRunning():
@@ -1838,6 +1911,9 @@ class MainWindow(QMainWindow):
         new_root = Path(resolved_str).resolve()
         if self._last_scanned_root is not None and self._last_scanned_root != new_root:
             self.model.clear_session_edits()
+            self._pending_path_sync.clear()
+            self._inferred_sync_pattern = None
+            self._refresh_tag_to_file_sync_badge()
         self._last_scanned_root = new_root
 
         if resolved_str != self.library_root:
@@ -2277,10 +2353,18 @@ class MainWindow(QMainWindow):
             isolate_field=self._isolate_field,
             isolate_value=self._isolate_value,
         )
+        org_pattern = self.settings.value("organize_pattern", "", type=str).strip()
+        org_base = self.settings.value("organize_base_dir", "", type=str).strip() or self.library_root
+        self.proxy.set_organize_context(org_base, org_pattern)
         criteria_changed = criteria != self.proxy.criteria
         self.proxy.set_criteria(criteria)
         if criteria_changed:
             self.table.scrollToTop()
+            if criteria.audit == "Path Out of Sync (Tag → File)" and not org_pattern:
+                self.statusBar().showMessage(
+                    "Set a naming pattern in Tag → File (Ctrl+P) first to audit mismatched paths.",
+                    4500,
+                )
         self._update_refresh_filters_button()
         self._update_more_filters_button_label()
         self.update_stats()
@@ -2496,6 +2580,8 @@ class MainWindow(QMainWindow):
             )
         else:
             self.stats_label.setText(f"Showing {shown} of {total} songs{trashed_part}")
+        if self._pending_path_sync:
+            self._refresh_tag_to_file_sync_badge()
 
     def _track_from_proxy_index(self, proxy_index: QModelIndex) -> Optional[Track]:
         if not proxy_index.isValid():
@@ -4043,6 +4129,14 @@ class MainWindow(QMainWindow):
             self._meta_prog = None
 
         if updated_pairs:
+            old_tracks_by_path: dict[str, Track] = {}
+            for old_abs, _ in updated_pairs:
+                r = self.model.row_for_path(old_abs)
+                if r is not None:
+                    trk = self.model.track_at(r)
+                    if trk is not None:
+                        old_tracks_by_path[old_abs] = trk
+            is_artwork_only = isinstance(self._pending_undo_action, ArtworkEditAction)
             if self._pending_undo_action is not None:
                 succeeded = {old_p for old_p, _ in updated_pairs}
                 act = self._pending_undo_action
@@ -4070,6 +4164,8 @@ class MainWindow(QMainWindow):
             self._pin_edited_tracks_if_filtered(updated_pairs)
             self.model.apply_updated_tracks(updated_pairs)
             self.crate_panel.apply_updated_tracks(updated_pairs)
+            if not is_artwork_only:
+                self._update_path_sync_after_tag_edits(old_tracks_by_path, updated_pairs)
             self._refresh_filter_combos_from_model()
             self.proxy.invalidate()
             self.update_stats()
@@ -4148,6 +4244,9 @@ class MainWindow(QMainWindow):
             self.cancel_scan()
         before = list(self.model.all_tracks())
         self._selection_order.clear()
+        self._pending_path_sync.clear()
+        self._inferred_sync_pattern = None
+        self._refresh_tag_to_file_sync_badge()
         self.model.set_tracks([])
         if self._isolate_field:
             self._isolate_field = ""
@@ -4684,12 +4783,20 @@ class MainWindow(QMainWindow):
             worker.wait(3000)
             worker.deleteLater()
         if updated_pairs:
+            old_tracks_by_path: dict[str, Track] = {}
+            for old_abs, _ in updated_pairs:
+                r = self.model.row_for_path(old_abs)
+                if r is not None:
+                    trk = self.model.track_at(r)
+                    if trk is not None:
+                        old_tracks_by_path[old_abs] = trk
             before_tags = getattr(self, "_undo_meta_before_tags", None)
             self._undo_meta_before_tags = None
             if before_tags:
                 self.model.record_session_tag_edits(before_tags, updated_pairs)
             self.model.apply_updated_tracks(updated_pairs)
             self.crate_panel.apply_updated_tracks(updated_pairs)
+            self._update_path_sync_after_tag_edits(old_tracks_by_path, updated_pairs)
             self._refresh_filter_combos_from_model()
             self.proxy.invalidate()
             self.update_stats()
@@ -5003,6 +5110,27 @@ class MainWindow(QMainWindow):
             fallback_root=fallback_root,
         )
         self.crate_panel.apply_moved_paths(moved_pairs, lib_path)
+        if moved_lookup and self._pending_path_sync:
+            org_pat = self.settings.value("organize_pattern", "", type=str).strip() or (
+                self._inferred_sync_pattern or ""
+            )
+            org_base = _resolve_base_dir(
+                self.settings.value("organize_base_dir", "", type=str).strip()
+                or self.library_root
+            )
+            remapped_sync: set[str] = set()
+            for p in self._pending_path_sync:
+                np = moved_lookup.get(p, p)
+                if org_pat:
+                    r = self.model.row_for_path(np)
+                    trk = self.model.track_at(r) if r is not None else None
+                    if trk is not None and not is_track_path_out_of_sync(
+                        trk, org_base, org_pat, require_inside_base=True
+                    ):
+                        continue
+                remapped_sync.add(np)
+            self._pending_path_sync = remapped_sync
+            self._refresh_tag_to_file_sync_badge()
         self._refresh_filter_combos_from_model()
         self.apply_filters()
         self._refresh_artwork_panel()
@@ -5047,6 +5175,28 @@ class MainWindow(QMainWindow):
         if result.moved_pairs:
             fb = Path(base_dir) if base_dir else None
             self._on_tracks_moved(result.moved_pairs, keep_outside_root=True, fallback_root=fb)
+            if mode == "move":
+                for old_abs, new_dst in result.moved_pairs:
+                    self._pending_path_sync.discard(old_abs)
+                    self._pending_path_sync.discard(str(new_dst.resolve()))
+        saved_pat = self.settings.value("organize_pattern", "", type=str).strip()
+        if saved_pat:
+            self._inferred_sync_pattern = None
+            if self._pending_path_sync:
+                saved_base = _resolve_base_dir(
+                    self.settings.value("organize_base_dir", "", type=str).strip()
+                    or self.library_root
+                )
+                for p in list(self._pending_path_sync):
+                    r = self.model.row_for_path(p)
+                    trk = self.model.track_at(r) if r is not None else None
+                    if trk is not None and not is_track_path_out_of_sync(
+                        trk, saved_base, saved_pat, require_inside_base=True
+                    ):
+                        self._pending_path_sync.discard(p)
+        self._refresh_tag_to_file_sync_badge()
+        if self.proxy.criteria.audit == "Path Out of Sync (Tag → File)":
+            self.apply_filters()
         if mode == "move" and (result.moved_pairs or result.companion_moves):
             track_moves = [(old_abs, str(new_dst.resolve())) for old_abs, new_dst in result.moved_pairs]
             action = FileOrganizeAction(
@@ -5143,11 +5293,159 @@ class MainWindow(QMainWindow):
         self._pin_edited_tracks_if_filtered([(old_track.abs_path, updated_track)])
         self.model.apply_updated_tracks([(old_track.abs_path, updated_track)])
         self.crate_panel.apply_updated_tracks([(old_track.abs_path, updated_track)])
+        self._update_path_sync_after_tag_edits(
+            {old_track.abs_path: old_track}, [(old_track.abs_path, updated_track)]
+        )
         self._refresh_filter_combos_from_model()
         self.proxy.invalidate()
         self.update_stats()
         self._refresh_artwork_panel()
         self.statusBar().showMessage(f"Saved tags for {Path(updated_track.abs_path).name}", 3500)
+
+    def _candidate_organize_patterns(self) -> list[str]:
+        raw = self.settings.value("organize_presets", [])
+        presets: list[str] = []
+        if isinstance(raw, list):
+            presets = [str(p).strip() for p in raw if str(p).strip()]
+        elif isinstance(raw, str) and raw.strip():
+            presets = [raw.strip()]
+        for dp in DEFAULT_PATTERNS:
+            if dp not in presets:
+                presets.append(dp)
+        return presets
+
+    def _live_pending_path_sync_tracks(self) -> list[Track]:
+        if not self._pending_path_sync:
+            return []
+        live: list[Track] = []
+        stale: list[str] = []
+        for p in list(self._pending_path_sync):
+            r = self.model.row_for_path(p)
+            if r is None or self.model.is_trashed(p):
+                stale.append(p)
+                continue
+            trk = self.model.track_at(r)
+            if trk is None:
+                stale.append(p)
+            else:
+                live.append(trk)
+        for p in stale:
+            self._pending_path_sync.discard(p)
+        return live
+
+    def _refresh_tag_to_file_sync_badge(self):
+        pending = self._live_pending_path_sync_tracks()
+        n = len(pending)
+        if n > 0:
+            self.tag_to_file_btn.setText(f"Tag → File ({n})")
+            pal = self.palette()
+            pal.setColor(QPalette.ColorRole.ButtonText, QColor(217, 119, 6))
+            self.tag_to_file_btn.setPalette(pal)
+            f = self.tag_to_file_btn.font()
+            f.setBold(True)
+            self.tag_to_file_btn.setFont(f)
+            self.tag_to_file_btn.setToolTip(
+                f"{n} edited track(s) no longer match your Tag → File pattern.\n"
+                "Click to review & organize them, or use the arrow menu.\n\n"
+                + self._ttf_default_tooltip
+            )
+            self.ttf_sync_out_of_sync_act.setText(
+                f"Organize {n} Out-of-Sync Edited Track(s)..."
+            )
+            self.ttf_sync_out_of_sync_act.setVisible(True)
+            self.ttf_dismiss_sync_act.setVisible(True)
+            self.ttf_sync_sep.setVisible(True)
+        else:
+            self.tag_to_file_btn.setText("Tag → File")
+            self.tag_to_file_btn.setPalette(QPalette())
+            f = self.tag_to_file_btn.font()
+            f.setBold(False)
+            self.tag_to_file_btn.setFont(f)
+            self.tag_to_file_btn.setToolTip(self._ttf_default_tooltip)
+            self.ttf_sync_out_of_sync_act.setVisible(False)
+            self.ttf_dismiss_sync_act.setVisible(False)
+            self.ttf_sync_sep.setVisible(False)
+            self._inferred_sync_pattern = None
+
+    def _update_path_sync_after_tag_edits(
+        self,
+        old_tracks_by_path: dict[str, Track],
+        updated_pairs: list[tuple[str, Track]],
+    ):
+        org_pattern = self.settings.value("organize_pattern", "", type=str).strip()
+        org_base = self.settings.value("organize_base_dir", "", type=str).strip()
+        candidates = self._candidate_organize_patterns() if not org_pattern else DEFAULT_PATTERNS
+        eff_pat = org_pattern or (self._inferred_sync_pattern or "")
+        eff_base = _resolve_base_dir(org_base) or _resolve_base_dir(self.library_root)
+
+        for old_abs, new_trk in updated_pairs:
+            old_trk = old_tracks_by_path.get(old_abs)
+            out_of_sync, detected = check_edited_track_path_sync(
+                old_trk,
+                new_trk,
+                organize_pattern=org_pattern,
+                organize_base_dir=org_base,
+                library_root=self.library_root,
+                candidate_patterns=candidates,
+            )
+            if out_of_sync:
+                self._pending_path_sync.add(new_trk.abs_path)
+                if detected and not org_pattern:
+                    self._inferred_sync_pattern = detected
+                    eff_pat = detected
+            elif new_trk.abs_path in self._pending_path_sync:
+                # Only clear an already-pending track if its path is actually back in sync
+                if not eff_pat or not is_track_path_out_of_sync(
+                    new_trk, eff_base, eff_pat, require_inside_base=True
+                ):
+                    self._pending_path_sync.discard(new_trk.abs_path)
+
+        self._refresh_tag_to_file_sync_badge()
+
+    def dismiss_path_sync_reminder(self):
+        self._pending_path_sync.clear()
+        self._inferred_sync_pattern = None
+        self._refresh_tag_to_file_sync_badge()
+        self.statusBar().showMessage("Dismissed Tag → File path-sync reminder.", 3000)
+
+    def open_tag_to_file_for_out_of_sync(self):
+        if self._is_undo_worker_busy():
+            QMessageBox.information(
+                self, "Busy", "Wait for the current tag or file operation to finish."
+            )
+            return
+        pending = self._live_pending_path_sync_tracks()
+        if not pending:
+            self._refresh_tag_to_file_sync_badge()
+            QMessageBox.information(
+                self,
+                "All Synced",
+                "All edited tracks currently match your Tag → File pattern.",
+            )
+            return
+        org_pattern = self.settings.value("organize_pattern", "", type=str).strip()
+        init_pat = self._inferred_sync_pattern if not org_pattern else None
+        if init_pat:
+            banner = (
+                f"Showing {len(pending)} edited track(s). Detected naming pattern from "
+                "existing paths — review before applying."
+            )
+        else:
+            banner = (
+                f"Showing {len(pending)} edited track(s) whose folders or filenames no longer "
+                "match your Tag → File pattern."
+            )
+        dlg = TagToFileDialog(
+            tracks=pending,
+            settings=self.settings,
+            library_root=self.library_root,
+            warning_banner=banner,
+            initial_pattern=init_pat,
+            before_start_cb=self._release_player_if_affected,
+            on_organized_cb=self._on_organize_finished,
+            parent=self,
+        )
+        dlg.exec()
 
     def open_tag_to_file_dialog(self, warning_banner: str = ""):
         if self._is_undo_worker_busy():
@@ -5173,6 +5471,9 @@ class MainWindow(QMainWindow):
     def run_quick_tag_to_file(self, _checked: bool = False, *, confirm: bool = True):
         tracks = self.selected_tracks()
         if not tracks:
+            if self._live_pending_path_sync_tracks():
+                self.open_tag_to_file_for_out_of_sync()
+                return
             QMessageBox.information(self, "No Selection", "Select one or more songs first.")
             return
         if self._is_undo_worker_busy():
@@ -5267,6 +5568,24 @@ class MainWindow(QMainWindow):
                 else ""
             )
 
+            actionable_items = [
+                it for it in plan.items if it.enabled and it.status in {"move", "rename"}
+            ]
+            preview_base = "" if is_absolute_pattern(pattern) else _resolve_base_dir(base_dir)
+            preview_lines: list[str] = []
+            for it in actionable_items[:5]:
+                src_d = format_display_path(it.src, preview_base)
+                dst_d = format_display_path(it.dst, preview_base) if it.dst is not None else "—"
+                b_html, a_html = build_path_diff_html(src_d, dst_d)
+                preview_lines.append(f"• {b_html}<br>&nbsp;&nbsp;→ {a_html}")
+            if len(actionable_items) > 5:
+                preview_lines.append(f"<i>… and {len(actionable_items) - 5} more (click Open Preview to inspect all)</i>")
+            preview_html = (
+                "<br><br><div style='font-size:12px;'>" + "<br>".join(preview_lines) + "</div>"
+                if preview_lines
+                else ""
+            )
+
             confirm_box = QMessageBox(self)
             confirm_box.setIcon(QMessageBox.Icon.Information)
             confirm_box.setWindowTitle("Quick Tag → File")
@@ -5276,6 +5595,7 @@ class MainWindow(QMainWindow):
                 f"<b style='color:#935dc9; font-size:13px;'>{html.escape(dest_display)}</b>"
                 f"<br><br>Pattern: <code>{html.escape(pattern)}</code>"
                 f"{extras_html}"
+                f"{preview_html}"
             )
             proceed_btn = confirm_box.addButton("Proceed", QMessageBox.ButtonRole.AcceptRole)
             preview_btn = confirm_box.addButton("Open Preview...", QMessageBox.ButtonRole.ActionRole)

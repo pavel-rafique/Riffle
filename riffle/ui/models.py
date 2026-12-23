@@ -13,7 +13,7 @@ from PyQt6.QtGui import QBrush, QColor, QFont, QPalette
 from PyQt6.QtWidgets import QApplication
 
 from riffle.file_ops import is_inside_folder
-from riffle.organizer import get_track_tag
+from riffle.organizer import _resolve_base_dir, get_track_tag, is_track_path_out_of_sync
 from riffle.replaygain import track_has_replaygain
 from riffle.scanner import Track
 from riffle.ui.common import (
@@ -612,6 +612,12 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
         self._norm_comment = ""
         self._norm_isolate = ""
         self._pinned_paths: set[str] = set()
+        self._organize_base_dir = ""
+        self._organize_pattern = ""
+
+    def set_organize_context(self, base_dir: str, pattern: str):
+        self._organize_base_dir = _resolve_base_dir(base_dir)
+        self._organize_pattern = (pattern or "").strip()
 
     def has_active_filters(self) -> bool:
         return self.criteria != FilterCriteria()
@@ -779,6 +785,14 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
         if c.audit != "ALL":
             if c.audit == "Edited This Session" and not model.is_session_edited(track.abs_path):
                 return False
+            elif c.audit == "Path Out of Sync (Tag → File)":
+                if not self._organize_pattern or not is_track_path_out_of_sync(
+                    track,
+                    self._organize_base_dir,
+                    self._organize_pattern,
+                    require_inside_base=True,
+                ):
+                    return False
             elif c.audit == "Missing Year" and track.year is not None:
                 return False
             elif c.audit == "Missing Language" and track.language.strip():

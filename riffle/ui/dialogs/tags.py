@@ -6,6 +6,7 @@ import datetime
 import html
 
 from PyQt6.QtCore import (
+    QRectF,
     QSettings,
     QTimer,
     Qt,
@@ -19,6 +20,7 @@ from PyQt6.QtGui import (
     QPalette,
     QPixmap,
     QShortcut,
+    QTextDocument,
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -38,6 +40,8 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QStyle,
+    QStyleOptionViewItem,
+    QStyledItemDelegate,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -54,8 +58,11 @@ from riffle.organizer import (
     OrganizeWorker,
     TAG_CHIPS,
     _plan_companion_moves,
+    _resolve_base_dir,
     build_organize_plan,
+    build_path_diff_html,
     check_organize_disk_space,
+    format_display_path,
     is_absolute_pattern,
 )
 from riffle.player import ElidedLabel
@@ -87,6 +94,50 @@ from typing import (
 )
 
 
+_DIFF_HTML_ROLE = Qt.ItemDataRole.UserRole + 20
+
+
+class _DiffHtmlDelegate(QStyledItemDelegate):
+    """Lightweight delegate rendering inline red/green diff HTML inside table cells."""
+
+    def paint(self, painter, option, index):
+        diff_html = index.data(_DIFF_HTML_ROLE)
+        if not diff_html:
+            super().paint(painter, option, index)
+            return
+
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        style = opt.widget.style() if opt.widget is not None else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+
+        text_rect = style.subElementRect(
+            QStyle.SubElement.SE_ItemViewItemText, opt, opt.widget
+        )
+        if text_rect.width() <= 0 or text_rect.height() <= 0:
+            return
+
+        is_selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        fg = opt.palette.color(
+            QPalette.ColorRole.HighlightedText if is_selected else QPalette.ColorRole.Text
+        )
+
+        doc = QTextDocument()
+        doc.setDefaultFont(opt.font)
+        doc.setDocumentMargin(1)
+        doc.setHtml(
+            f'<div style="color:{fg.name()}; white-space:pre;">{diff_html}</div>'
+        )
+
+        painter.save()
+        painter.setClipRect(text_rect)
+        y_off = max(0.0, (text_rect.height() - doc.size().height()) / 2.0)
+        painter.translate(text_rect.left() + 3, text_rect.top() + y_off)
+        doc.drawContents(painter, QRectF(0, 0, text_rect.width(), text_rect.height()))
+        painter.restore()
+
+
 class TagToFileDialog(QDialog):
     """Puddletag-style Tag -> File organizer dialog with live before/after preview."""
 
@@ -96,6 +147,7 @@ class TagToFileDialog(QDialog):
         settings: QSettings,
         library_root: str = "",
         warning_banner: str = "",
+        initial_pattern: Optional[str] = None,
         before_start_cb: Optional[Callable[[list[Track]], None]] = None,
         on_organized_cb: Optional[
             Callable[[OrganizeResult, str, str, bool, list[str]], None]
@@ -106,6 +158,7 @@ class TagToFileDialog(QDialog):
         self.tracks = list(tracks)
         self.settings = settings
         self.library_root = library_root
+        self._initial_pattern = (initial_pattern or "").strip()
         self.before_start_cb = before_start_cb
         self.on_organized_cb = on_organized_cb
         self.worker: Optional[OrganizeWorker] = None
@@ -267,6 +320,7 @@ class TagToFileDialog(QDialog):
         self.preview_table.setAlternatingRowColors(True)
         self.preview_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.preview_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.preview_table.verticalHeader().setVisible(False)
         hdr = self.preview_table.horizontalHeader()
         hdr.setMinimumSectionSize(20)
@@ -286,7 +340,51 @@ class TagToFileDialog(QDialog):
             self.preview_table.setColumnWidth(c, saved_widths.get(c, def_w))
         hdr.sectionResized.connect(lambda *_: self._save_preview_layout())
         self.preview_table.itemChanged.connect(self._on_preview_item_changed)
+        self._diff_delegate = _DiffHtmlDelegate(self.preview_table)
+        self.preview_table.setItemDelegateForColumn(2, self._diff_delegate)
+        self.preview_table.setItemDelegateForColumn(3, self._diff_delegate)
+        self.preview_table.currentCellChanged.connect(self._on_preview_row_changed)
         layout.addWidget(self.preview_table, 1)
+
+        # --- Selected-Row Wrapped Diff Strip ---
+        self.diff_box = QFrame()
+        self.diff_box.setStyleSheet(
+            "QFrame { background-color: rgba(128, 128, 128, 0.08); "
+            "border: 1px solid rgba(128, 128, 128, 0.25); border-radius: 5px; }"
+        )
+        diff_grid = QGridLayout(self.diff_box)
+        diff_grid.setContentsMargins(8, 5, 8, 5)
+        diff_grid.setHorizontalSpacing(8)
+        diff_grid.setVerticalSpacing(3)
+
+        cur_tag = QLabel("Current:")
+        cur_tag.setStyleSheet("border: none; background: transparent; color: #888; font-weight: 600;")
+        cur_tag.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        new_tag = QLabel("New:")
+        new_tag.setStyleSheet("border: none; background: transparent; color: #888; font-weight: 600;")
+        new_tag.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+
+        self.diff_before_lbl = QLabel("")
+        self.diff_before_lbl.setWordWrap(True)
+        self.diff_before_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.diff_before_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.diff_before_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.diff_before_lbl.setStyleSheet("border: none; background: transparent;")
+
+        self.diff_after_lbl = QLabel("")
+        self.diff_after_lbl.setWordWrap(True)
+        self.diff_after_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.diff_after_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.diff_after_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.diff_after_lbl.setStyleSheet("border: none; background: transparent;")
+
+        diff_grid.addWidget(cur_tag, 0, 0)
+        diff_grid.addWidget(self.diff_before_lbl, 0, 1)
+        diff_grid.addWidget(new_tag, 1, 0)
+        diff_grid.addWidget(self.diff_after_lbl, 1, 1)
+        diff_grid.setColumnStretch(1, 1)
+        self.diff_box.setVisible(False)
+        layout.addWidget(self.diff_box)
 
         # --- Summary + Progress ---
         self.summary_label = QLabel("")
@@ -304,6 +402,15 @@ class TagToFileDialog(QDialog):
 
         # --- Action Buttons ---
         btn_row = QHBoxLayout()
+        self.show_full_paths_chk = QCheckBox("Show full paths")
+        self.show_full_paths_chk.setToolTip(
+            "Display full absolute paths instead of paths relative to the Library Folder"
+        )
+        self.show_full_paths_chk.setChecked(
+            self.settings.value("organize_show_full_paths", False, type=bool)
+        )
+        self.show_full_paths_chk.toggled.connect(self._on_show_full_paths_toggled)
+        btn_row.addWidget(self.show_full_paths_chk)
         btn_row.addStretch(1)
         self.apply_btn = QPushButton("Apply Tag → File")
         self.apply_btn.setDefault(True)
@@ -342,15 +449,16 @@ class TagToFileDialog(QDialog):
                 presets.append(dp)
 
         saved_pattern = self.settings.value("organize_pattern", "", type=str).strip()
-        if saved_pattern and saved_pattern not in presets:
-            presets.insert(0, saved_pattern)
+        effective_pattern = saved_pattern or self._initial_pattern
+        if effective_pattern and effective_pattern not in presets:
+            presets.insert(0, effective_pattern)
 
         self.pattern_combo.blockSignals(True)
         self.pattern_combo.clear()
         for p in presets:
             self.pattern_combo.addItem(p)
-        if saved_pattern:
-            self.pattern_combo.setCurrentText(saved_pattern)
+        if effective_pattern:
+            self.pattern_combo.setCurrentText(effective_pattern)
         elif presets:
             self.pattern_combo.setCurrentIndex(0)
         self.pattern_combo.blockSignals(False)
@@ -410,6 +518,38 @@ class TagToFileDialog(QDialog):
         self.apply_btn.setText("Apply Tag → File" if is_move else "Copy with Pattern")
         self._schedule_preview()
 
+    def _on_show_full_paths_toggled(self, checked: bool):
+        self.settings.setValue("organize_show_full_paths", bool(checked))
+        if self.worker is not None or self.current_plan is None:
+            return
+        # Update path display in place so manually unchecked rows stay preserved
+        pattern = self.pattern_combo.currentText().strip()
+        base_dir = self.dest_edit.text().strip()
+        abs_pat = is_absolute_pattern(pattern)
+        resolved_base = "" if (checked or abs_pat) else _resolve_base_dir(base_dir)
+        self._updating_table = True
+        for row, item in enumerate(self.current_plan.items):
+            src_disp = format_display_path(item.src, resolved_base)
+            dst_disp = (
+                format_display_path(item.dst, resolved_base)
+                if item.dst is not None
+                else "—"
+            )
+            if item.status in {"move", "rename", "copy"} and item.dst is not None:
+                src_html, dst_html = build_path_diff_html(src_disp, dst_disp)
+            else:
+                src_html, dst_html = html.escape(src_disp), html.escape(dst_disp)
+            src_item = self.preview_table.item(row, 2)
+            dst_item = self.preview_table.item(row, 3)
+            if src_item is not None:
+                src_item.setText(src_disp)
+                src_item.setData(_DIFF_HTML_ROLE, src_html)
+            if dst_item is not None:
+                dst_item.setText(dst_disp)
+                dst_item.setData(_DIFF_HTML_ROLE, dst_html)
+        self._updating_table = False
+        self._update_diff_strip(self.preview_table.currentRow())
+
     def _schedule_preview(self):
         self._preview_timer.start()
 
@@ -448,6 +588,9 @@ class TagToFileDialog(QDialog):
             "error": ("Error", QColor(220, 38, 38)),
         }
 
+        show_full = self.show_full_paths_chk.isChecked()
+        resolved_base = "" if (show_full or abs_pat) else _resolve_base_dir(base_dir)
+
         for row, item in enumerate(plan.items):
             chk_item = QTableWidgetItem()
             can_check = item.status in {"move", "rename", "copy"}
@@ -473,13 +616,26 @@ class TagToFileDialog(QDialog):
                 st_item.setFont(f)
             self.preview_table.setItem(row, 1, st_item)
 
-            src_item = QTableWidgetItem(str(item.src))
+            src_disp = format_display_path(item.src, resolved_base)
+            dst_disp = (
+                format_display_path(item.dst, resolved_base)
+                if item.dst is not None
+                else "—"
+            )
+            if item.status in {"move", "rename", "copy"} and item.dst is not None:
+                src_html, dst_html = build_path_diff_html(src_disp, dst_disp)
+            else:
+                src_html, dst_html = html.escape(src_disp), html.escape(dst_disp)
+
+            src_item = QTableWidgetItem(src_disp)
+            src_item.setData(_DIFF_HTML_ROLE, src_html)
             src_item.setToolTip(str(item.src))
             self.preview_table.setItem(row, 2, src_item)
 
-            dst_text = str(item.dst) if item.dst is not None else "—"
-            dst_item = QTableWidgetItem(dst_text)
-            dst_item.setToolTip(dst_text)
+            dst_full = str(item.dst) if item.dst is not None else "—"
+            dst_item = QTableWidgetItem(dst_disp)
+            dst_item.setData(_DIFF_HTML_ROLE, dst_html)
+            dst_item.setToolTip(dst_full)
             self.preview_table.setItem(row, 3, dst_item)
 
             note_item = QTableWidgetItem(item.detail)
@@ -487,7 +643,33 @@ class TagToFileDialog(QDialog):
             self.preview_table.setItem(row, 4, note_item)
 
         self._updating_table = False
+        if plan.items:
+            cur_r = self.preview_table.currentRow()
+            if cur_r < 0 or cur_r >= len(plan.items):
+                cur_r = 0
+                self.preview_table.setCurrentCell(0, 2)
+            self._update_diff_strip(cur_r)
+        else:
+            self.diff_box.setVisible(False)
         self._update_summary()
+
+    def _on_preview_row_changed(self, current_row: int, _cur_col: int, _prev_row: int, _prev_col: int):
+        self._update_diff_strip(current_row)
+
+    def _update_diff_strip(self, row: int):
+        if row < 0 or row >= self.preview_table.rowCount():
+            self.diff_box.setVisible(False)
+            return
+        src_item = self.preview_table.item(row, 2)
+        dst_item = self.preview_table.item(row, 3)
+        if src_item is None or dst_item is None:
+            self.diff_box.setVisible(False)
+            return
+        src_html = src_item.data(_DIFF_HTML_ROLE) or html.escape(src_item.text())
+        dst_html = dst_item.data(_DIFF_HTML_ROLE) or html.escape(dst_item.text())
+        self.diff_before_lbl.setText(f'<span style="white-space:pre-wrap;">{src_html}</span>')
+        self.diff_after_lbl.setText(f'<span style="white-space:pre-wrap;">{dst_html}</span>')
+        self.diff_box.setVisible(True)
 
     def _on_preview_item_changed(self, item: QTableWidgetItem):
         if self._updating_table or item.column() != 0 or self.current_plan is None:
@@ -615,6 +797,7 @@ class TagToFileDialog(QDialog):
         self.companions_chk.setEnabled(False)
         self.prune_chk.setEnabled(False)
         self.collision_combo.setEnabled(False)
+        self.show_full_paths_chk.setEnabled(False)
         self.close_btn.setText("Cancel")
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)

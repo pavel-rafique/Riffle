@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
+import html as _html
 import os
 import re
 import shutil
@@ -480,6 +482,261 @@ def _paths_equal_exact(a: Path, b: Path) -> bool:
         return a_norm == b_norm
     except OSError:
         return str(a) == str(b)
+
+
+def _resolve_base_dir(base_dir: str) -> str:
+    """Expands and resolves base_dir once so symlinked roots match scanned track.abs_path."""
+    raw = (base_dir or "").strip()
+    if not raw:
+        return ""
+    try:
+        return str(Path(raw).expanduser().resolve())
+    except OSError:
+        return os.path.normpath(os.path.abspath(os.path.expanduser(raw)))
+
+
+def _is_path_inside_base(track_path: str, base_dir: str) -> bool:
+    """Pure in-memory check whether track_path is inside base_dir (no filesystem syscalls)."""
+    if not track_path or not base_dir or not base_dir.strip():
+        return False
+    try:
+        t_norm = os.path.normcase(os.path.normpath(os.path.abspath(track_path)))
+        b_norm = os.path.normcase(
+            os.path.normpath(os.path.abspath(os.path.expanduser(base_dir.strip())))
+        )
+        return os.path.commonpath([t_norm, b_norm]) == b_norm
+    except ValueError:
+        return False
+
+
+def format_display_path(path: Path | str, base_dir: str = "") -> str:
+    """Returns path relative to base_dir when inside it, else the full path string."""
+    p_str = str(path)
+    if not base_dir or not base_dir.strip():
+        return p_str
+    resolved_base = _resolve_base_dir(base_dir)
+    if not resolved_base or not _is_path_inside_base(p_str, resolved_base):
+        return p_str
+    try:
+        rel = os.path.relpath(os.path.normpath(os.path.abspath(p_str)), resolved_base)
+        if rel and not rel.startswith(".."):
+            return rel
+    except ValueError:
+        pass
+    return p_str
+
+
+_DIFF_TOKEN_RE = re.compile(r"\w+|\s+|[^\w\s]+")
+_DIFF_DEL_STYLE = "background-color:rgba(220,38,38,0.20);color:#dc2626;font-weight:600;"
+_DIFF_ADD_STYLE = "background-color:rgba(22,163,74,0.20);color:#16a34a;font-weight:600;"
+
+
+def _diff_segment_tokens(before_seg: str, after_seg: str) -> tuple[str, str]:
+    """Word-level diff for a single aligned folder or filename segment (with anti-confetti fallback)."""
+    if before_seg == after_seg:
+        return _html.escape(before_seg), _html.escape(after_seg)
+    b_toks = _DIFF_TOKEN_RE.findall(before_seg)
+    a_toks = _DIFF_TOKEN_RE.findall(after_seg)
+    sm = difflib.SequenceMatcher(None, b_toks, a_toks, autojunk=False)
+    if sm.ratio() < 0.35:
+        b_out = (
+            f'<span style="{_DIFF_DEL_STYLE}">{_html.escape(before_seg)}</span>'
+            if before_seg
+            else ""
+        )
+        a_out = (
+            f'<span style="{_DIFF_ADD_STYLE}">{_html.escape(after_seg)}</span>'
+            if after_seg
+            else ""
+        )
+        return b_out, a_out
+
+    b_parts: list[str] = []
+    a_parts: list[str] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        b_chunk = "".join(b_toks[i1:i2])
+        a_chunk = "".join(a_toks[j1:j2])
+        if tag == "equal":
+            b_parts.append(_html.escape(b_chunk))
+            a_parts.append(_html.escape(a_chunk))
+        elif tag == "delete":
+            b_parts.append(f'<span style="{_DIFF_DEL_STYLE}">{_html.escape(b_chunk)}</span>')
+        elif tag == "insert":
+            a_parts.append(f'<span style="{_DIFF_ADD_STYLE}">{_html.escape(a_chunk)}</span>')
+        elif tag == "replace":
+            b_parts.append(f'<span style="{_DIFF_DEL_STYLE}">{_html.escape(b_chunk)}</span>')
+            a_parts.append(f'<span style="{_DIFF_ADD_STYLE}">{_html.escape(a_chunk)}</span>')
+    return "".join(b_parts), "".join(a_parts)
+
+
+def build_path_diff_html(before: str, after: str) -> tuple[str, str]:
+    """Builds 2-level path-aware HTML diff strings (folder/file segments + word-level inside)."""
+    if not before or not after or after == "—" or before == after:
+        return _html.escape(before), _html.escape(after)
+
+    sep = "\\" if ("\\" in before and "/" not in before) else "/"
+    b_segs = re.split(r"[\\/]", before)
+    a_segs = re.split(r"[\\/]", after)
+    b_dirs, b_file = b_segs[:-1], b_segs[-1]
+    a_dirs, a_file = a_segs[:-1], a_segs[-1]
+
+    b_out_segs: list[str] = []
+    a_out_segs: list[str] = []
+
+    if b_dirs or a_dirs:
+        sm_dirs = difflib.SequenceMatcher(None, b_dirs, a_dirs, autojunk=False)
+        for tag, i1, i2, j1, j2 in sm_dirs.get_opcodes():
+            if tag == "equal":
+                for s in b_dirs[i1:i2]:
+                    esc = _html.escape(s)
+                    b_out_segs.append(esc)
+                    a_out_segs.append(esc)
+            elif tag == "delete":
+                for s in b_dirs[i1:i2]:
+                    b_out_segs.append(
+                        f'<span style="{_DIFF_DEL_STYLE}">{_html.escape(s)}</span>' if s else ""
+                    )
+            elif tag == "insert":
+                for s in a_dirs[j1:j2]:
+                    a_out_segs.append(
+                        f'<span style="{_DIFF_ADD_STYLE}">{_html.escape(s)}</span>' if s else ""
+                    )
+            elif tag == "replace":
+                b_slice = b_dirs[i1:i2]
+                a_slice = a_dirs[j1:j2]
+                if len(b_slice) == len(a_slice):
+                    for bs, as_ in zip(b_slice, a_slice):
+                        bh, ah = _diff_segment_tokens(bs, as_)
+                        b_out_segs.append(bh)
+                        a_out_segs.append(ah)
+                else:
+                    for s in b_slice:
+                        b_out_segs.append(
+                            f'<span style="{_DIFF_DEL_STYLE}">{_html.escape(s)}</span>' if s else ""
+                        )
+                    for s in a_slice:
+                        a_out_segs.append(
+                            f'<span style="{_DIFF_ADD_STYLE}">{_html.escape(s)}</span>' if s else ""
+                        )
+
+    b_stem, b_ext = os.path.splitext(b_file)
+    a_stem, a_ext = os.path.splitext(a_file)
+    if b_ext and b_ext == a_ext:
+        bf_html, af_html = _diff_segment_tokens(b_stem, a_stem)
+        ext_esc = _html.escape(b_ext)
+        b_out_segs.append(bf_html + ext_esc)
+        a_out_segs.append(af_html + ext_esc)
+    else:
+        bf_html, af_html = _diff_segment_tokens(b_file, a_file)
+        b_out_segs.append(bf_html)
+        a_out_segs.append(af_html)
+
+    sep_esc = _html.escape(sep)
+    return sep_esc.join(b_out_segs), sep_esc.join(a_out_segs)
+
+
+def is_track_path_out_of_sync(
+    track: Track,
+    base_dir: str,
+    pattern: str,
+    *,
+    require_inside_base: bool = True,
+) -> bool:
+    """Returns True if track's current path differs from its evaluated Tag -> File path."""
+    pat = (pattern or "").strip()
+    if not pat:
+        return False
+    abs_pat = is_absolute_pattern(pat)
+    base = (base_dir or "").strip()
+    if not abs_pat:
+        if not base:
+            return False
+        if require_inside_base and not _is_path_inside_base(track.abs_path, base):
+            return False
+    ev = evaluate_pattern(pat, track, base_dir=base)
+    if ev.error or ev.missing_tags or ev.dst is None:
+        return False
+    return not _paths_equal_exact(Path(track.abs_path), ev.dst)
+
+
+def detect_matching_pattern(
+    track: Track,
+    base_dir: str,
+    candidate_patterns: Iterable[str] = DEFAULT_PATTERNS,
+) -> Optional[str]:
+    """Returns the first candidate pattern whose evaluated path matches track.abs_path exactly."""
+    base = (base_dir or "").strip()
+    src = Path(track.abs_path)
+    seen: set[str] = set()
+    for raw_pat in candidate_patterns:
+        pat = (raw_pat or "").strip()
+        if not pat or pat in seen:
+            continue
+        seen.add(pat)
+        abs_pat = is_absolute_pattern(pat)
+        if not abs_pat and (not base or not _is_path_inside_base(track.abs_path, base)):
+            continue
+        ev = evaluate_pattern(pat, track, base_dir=base)
+        if ev.error or ev.missing_tags or ev.dst is None:
+            continue
+        if _paths_equal_exact(src, ev.dst):
+            return pat
+    return None
+
+
+def check_edited_track_path_sync(
+    old_track: Optional[Track],
+    new_track: Track,
+    *,
+    organize_pattern: str,
+    organize_base_dir: str,
+    library_root: str,
+    candidate_patterns: Iterable[str] = DEFAULT_PATTERNS,
+) -> tuple[bool, Optional[str]]:
+    """Deterministically checks whether a tag edit left new_track out of sync with Tag -> File.
+
+    Returns (is_out_of_sync, detected_pattern_or_none).
+    - Tier 1 (organize_pattern saved): evaluates the saved pattern and requires that the
+      edit actually changed the expected destination path (avoiding false alerts when
+      editing unrelated tags on pre-existing non-standard folders).
+    - Tier 2 (no organize_pattern saved yet): checks if old_track matched any candidate
+      preset under library_root and new_track no longer matches it.
+    """
+    pat = (organize_pattern or "").strip()
+    if pat:
+        base = _resolve_base_dir(organize_base_dir) or _resolve_base_dir(library_root)
+        abs_pat = is_absolute_pattern(pat)
+        if not abs_pat and (not base or not _is_path_inside_base(new_track.abs_path, base)):
+            return False, None
+        new_ev = evaluate_pattern(pat, new_track, base_dir=base)
+        if new_ev.error or new_ev.missing_tags or new_ev.dst is None:
+            return False, None
+        if _paths_equal_exact(Path(new_track.abs_path), new_ev.dst):
+            return False, None
+        if old_track is not None:
+            old_ev = evaluate_pattern(pat, old_track, base_dir=base)
+            if (
+                not old_ev.error
+                and not old_ev.missing_tags
+                and old_ev.dst is not None
+                and _paths_equal_exact(old_ev.dst, new_ev.dst)
+            ):
+                return False, None
+        return True, None
+
+    # Tier 2: zero-config exact preset match against old_track inside library_root
+    root = _resolve_base_dir(library_root)
+    if not root or old_track is None or not _is_path_inside_base(new_track.abs_path, root):
+        return False, None
+    detected = detect_matching_pattern(old_track, root, candidate_patterns)
+    if not detected:
+        return False, None
+    new_ev = evaluate_pattern(detected, new_track, base_dir=root)
+    if new_ev.error or new_ev.missing_tags or new_ev.dst is None:
+        return False, None
+    if _paths_equal_exact(Path(new_track.abs_path), new_ev.dst):
+        return False, None
+    return True, detected
 
 
 def _is_same_file_case_diff(src: Path, dst: Path) -> bool:
