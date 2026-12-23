@@ -192,7 +192,7 @@ class ReplayGainDialog(QDialog):
             if self.engine == "rsgain"
             else ("ffmpeg (ebur128)" if self.engine == "ffmpeg" else "No scanner found")
         )
-        self.status_lbl = QLabel(
+        self.status_lbl = ElidedLabel(
             f"Ready — {len(self.tracks)} song(s) selected · Engine: {engine_disp}"
         )
         prog_row.addWidget(self.status_lbl, 1)
@@ -695,7 +695,7 @@ class FindDuplicatesDialog(QDialog):
         # --- Status + Inline Progress ---
         prog_row = QHBoxLayout()
         prog_row.setSpacing(8)
-        self.status_lbl = QLabel("Choose a match mode and click Scan to find duplicates.")
+        self.status_lbl = ElidedLabel("Choose a match mode and click Scan to find duplicates.")
         prog_row.addWidget(self.status_lbl, 1)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
@@ -1599,7 +1599,7 @@ class FolderCleanerDialog(QDialog):
         # --- Inline Progress + Status ---
         prog_row = QHBoxLayout()
         prog_row.setSpacing(8)
-        self.status_lbl = QLabel(
+        self.status_lbl = ElidedLabel(
             "Safety-first: audio files are never touched, junk/orphan items go to OS Trash, and Ctrl+Z restores everything."
         )
         prog_row.addWidget(self.status_lbl, 1)

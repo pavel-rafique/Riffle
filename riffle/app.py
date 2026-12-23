@@ -308,6 +308,30 @@ from riffle.ui.dialogs.tags import (
 
 
 
+class _ElidedProgressDialog(QProgressDialog):
+    """Fixed-width progress dialog whose label elides long paths instead of widening."""
+
+    def __init__(
+        self,
+        label_text: str,
+        cancel_text: str,
+        minimum: int,
+        maximum: int,
+        parent: Optional[QWidget] = None,
+        width: int = 440,
+    ):
+        super().__init__("", cancel_text, minimum, maximum, parent)
+        self._elided_label = ElidedLabel(label_text, self)
+        self.setLabel(self._elided_label)
+        self.setFixedWidth(width)
+
+    def setLabelText(self, text: str):  # type: ignore[override]
+        self._elided_label.set_full_text(text)
+
+    def labelText(self) -> str:  # type: ignore[override]
+        return self._elided_label.full_text()
+
+
 class MainWindow(QMainWindow):
     DECADES = [
         ("≤50s", 1000, 1959),
@@ -3861,6 +3885,22 @@ class MainWindow(QMainWindow):
             per_file_artwork=art_changes or None,
         )
 
+    def _make_progress_dialog(
+        self,
+        title: str,
+        text: str,
+        maximum: int,
+        *,
+        auto_close: bool = False,
+    ) -> _ElidedProgressDialog:
+        prog = _ElidedProgressDialog(text, "Cancel", 0, max(1, maximum), self)
+        prog.setWindowTitle(title)
+        prog.setWindowModality(Qt.WindowModality.WindowModal)
+        prog.setAutoClose(auto_close)
+        prog.setAutoReset(auto_close)
+        prog.setMinimumDuration(250)
+        return prog
+
     def _start_metadata_write(
         self,
         tracks: list[Track],
@@ -3890,12 +3930,9 @@ class MainWindow(QMainWindow):
         self._release_player_if_affected(tracks)
         lib_path = Path(self.library_root) if self.library_root else None
 
-        self._meta_prog = QProgressDialog(f"{label}...", "Cancel", 0, len(tracks), self)
-        self._meta_prog.setWindowTitle(label)
-        self._meta_prog.setWindowModality(Qt.WindowModality.WindowModal)
-        self._meta_prog.setAutoClose(False)
-        self._meta_prog.setAutoReset(False)
-        self._meta_prog.setMinimumDuration(250)
+        self._meta_prog = self._make_progress_dialog(
+            label, f"{label}...", len(tracks), auto_close=False
+        )
 
         self._meta_label = label
         self._pending_undo_action = None
@@ -5265,12 +5302,9 @@ class MainWindow(QMainWindow):
         self._quick_org_prune = prune_empty
         self._quick_org_protected = [str(p) for p in protected]
 
-        self._organize_prog = QProgressDialog(
-            "Organizing files from tags...", "Cancel", 0, max(1, len(active_tracks)), self
+        self._organize_prog = self._make_progress_dialog(
+            "Tag → File", "Organizing files from tags...", max(1, len(active_tracks)), auto_close=True
         )
-        self._organize_prog.setWindowTitle("Tag → File")
-        self._organize_prog.setWindowModality(Qt.WindowModality.WindowModal)
-        self._organize_prog.setMinimumDuration(250)
 
         self.organize_worker = OrganizeWorker(
             plan=plan,
@@ -5499,14 +5533,9 @@ class MainWindow(QMainWindow):
 
         self._release_player_if_affected(tracks)
 
-        self._trash_prog = QProgressDialog(
-            "Moving songs to Trash...", "Cancel", 0, len(tracks), self
+        self._trash_prog = self._make_progress_dialog(
+            "Moving to Trash", "Moving songs to Trash...", len(tracks), auto_close=False
         )
-        self._trash_prog.setWindowTitle("Moving to Trash")
-        self._trash_prog.setWindowModality(Qt.WindowModality.WindowModal)
-        self._trash_prog.setAutoClose(False)
-        self._trash_prog.setAutoReset(False)
-        self._trash_prog.setMinimumDuration(250)
 
         self.trash_worker = TrashWorker(tracks)
         self.trash_worker.progress.connect(self._on_trash_worker_progress)

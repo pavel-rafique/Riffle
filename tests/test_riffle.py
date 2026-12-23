@@ -6300,6 +6300,55 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertEqual(loaded.date_format, "year_only")
             self.assertEqual(loaded.custom_gemini_rules, "Prefer Bangla Natok album titles.")
 
+            # 5. Custom rule presets save / load / delete (never storing API key)
+            from riffle.tag_lookup import (
+                delete_custom_rule_preset,
+                load_custom_rule_presets,
+                save_custom_rule_preset,
+            )
+
+            r_with_key = TagLookupRules(
+                feat_style="title",
+                ost_single_album_artist="various_artists",
+                date_format="year_only",
+                custom_gemini_rules="Bangla Natok rules",
+                gemini_api_key="secret-key-123",
+            )
+            save_custom_rule_preset(s, "My OST Preset", r_with_key)
+            presets_map = load_custom_rule_presets(s)
+            self.assertIn("My OST Preset", presets_map)
+            self.assertNotIn("gemini_api_key", presets_map["My OST Preset"])
+            restored = TagLookupRules.from_preset_dict(
+                presets_map["My OST Preset"], base=TagLookupRules(gemini_api_key="keep-me")
+            )
+            self.assertEqual(restored.feat_style, "title")
+            self.assertEqual(restored.ost_single_album_artist, "various_artists")
+            self.assertEqual(restored.date_format, "year_only")
+            self.assertEqual(restored.custom_gemini_rules, "Bangla Natok rules")
+            self.assertEqual(restored.gemini_api_key, "keep-me")
+
+            # Headless TagLookupRulesDialog auto-detects matching preset, switches to Custom (Unsaved) on edit, and loads on selection
+            from riffle.ui.dialogs.tag_lookup import TagLookupRulesDialog
+
+            app = QApplication.instance() or QApplication([])
+            rdlg = TagLookupRulesDialog(restored, settings=s)
+            self.assertEqual(rdlg.preset_combo.currentData(), "custom:My OST Preset")
+            self.assertTrue(rdlg.del_preset_btn.isEnabled())
+            # Editing any control flips preset_combo to "unsaved"
+            rdlg.date_format_combo.setCurrentIndex(0)  # full
+            self.assertEqual(rdlg.preset_combo.currentData(), "unsaved")
+            self.assertFalse(rdlg.del_preset_btn.isEnabled())
+            # Selecting a built-in preset loads it immediately without an extra Load button
+            rdlg.preset_combo.setCurrentIndex(2)  # builtin:minimal
+            rdlg._on_preset_activated(2)
+            self.assertEqual(rdlg.rules().date_format, "year_only")
+            self.assertEqual(rdlg.rules().custom_gemini_rules, "")
+            self.assertEqual(rdlg.rules().gemini_api_key, "keep-me")
+            rdlg.close()
+
+            delete_custom_rule_preset(s, "My OST Preset")
+            self.assertNotIn("My OST Preset", load_custom_rule_presets(s))
+
     def test_tag_lookup_messy_filename_and_providers_mocked(self):
         """Deep filename parser, Free DB parsers, Gemini single/album JSON, and Hybrid merge work offline."""
         import json
@@ -6553,6 +6602,69 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertIn("fallback:gemini-2.5-flash-lite", meta_fb)
             self.assertIn("no-search-fallback", meta_fb)
             self.assertTrue(len(calls) >= 3)
+
+        # 6. Original Album release date preferred over earlier pre-release Single; Single used only if single-only
+        mb_single_and_album = {
+            "recordings": [
+                {
+                    "id": "rec-sa",
+                    "title": "Lead Single Track",
+                    "length": 210000,
+                    "artist-credit": [{"name": "Artist X"}],
+                    "releases": [
+                        {
+                            "id": "rel-single",
+                            "title": "Lead Single Track",
+                            "date": "2023-11-10",
+                            "release-group": {
+                                "id": "rg-single",
+                                "primary-type": "Single",
+                                "first-release-date": "2023-11-10",
+                            },
+                        },
+                        {
+                            "id": "rel-album",
+                            "title": "Full Studio Album",
+                            "date": "2024-02-16",
+                            "release-group": {
+                                "id": "rg-album",
+                                "primary-type": "Album",
+                                "first-release-date": "2024-02-16",
+                            },
+                        },
+                    ],
+                }
+            ]
+        }
+        cands_sa = tl.parse_musicbrainz_recordings(mb_single_and_album, "Lead Single Track", "Artist X")
+        self.assertEqual(cands_sa[0].album, "Full Studio Album")
+        self.assertEqual(cands_sa[0].original_date, "2024-02-16")
+
+        mb_single_only = {
+            "recordings": [
+                {
+                    "id": "rec-so",
+                    "title": "Loose Single",
+                    "length": 200000,
+                    "artist-credit": [{"name": "Artist Y"}],
+                    "releases": [
+                        {
+                            "id": "rel-so",
+                            "title": "Loose Single",
+                            "date": "2023-11-10",
+                            "release-group": {
+                                "id": "rg-so",
+                                "primary-type": "Single",
+                                "first-release-date": "2023-11-10",
+                            },
+                        }
+                    ],
+                }
+            ]
+        }
+        cands_so = tl.parse_musicbrainz_recordings(mb_single_only, "Loose Single", "Artist Y")
+        self.assertEqual(cands_so[0].original_date, "2023-11-10")
+        self.assertIn("ALBUM the song belongs to", tl.TagLookupRules().to_gemini_instructions())
 
     def test_tag_lookup_dialog_single_field_rules_atomic_write_and_compound_undo(self):
         """TagLookupDialog obeys active rules in single-field & full modes, writes tags+cover atomically, and Ctrl+Z restores both."""
@@ -6841,6 +6953,36 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             win.clear_filters()
             self.assertEqual(win.proxy.rowCount(), 3)
             self.assertTrue(win.isolate_banner.isHidden())
+            win.close()
+
+    def test_progress_dialog_fixed_width_and_elided_labels(self):
+        from riffle.app import MainWindow, _ElidedProgressDialog
+        from riffle.player import ElidedLabel
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "prog_width.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            prog = win._make_progress_dialog("Saving Tags", "Starting...", 10)
+            self.assertIsInstance(prog, _ElidedProgressDialog)
+            prog.show()
+            app.processEvents()
+            self.assertEqual(prog.width(), 440)
+
+            long_name = "01 - " + ("Very Long Symphonic Movement Title " * 8) + ".flac"
+            prog.setLabelText(f"Saving Tags (1/10): {long_name}")
+            app.processEvents()
+            self.assertEqual(prog.width(), 440)
+            self.assertEqual(prog.labelText(), f"Saving Tags (1/10): {long_name}")
+            self.assertIsInstance(prog._elided_label, ElidedLabel)
+            self.assertNotEqual(prog._elided_label.text(), prog.labelText())
+
+            prog.setLabelText("Saving Tags (2/10): short.mp3")
+            app.processEvents()
+            self.assertEqual(prog.width(), 440)
+            self.assertEqual(prog._elided_label.text(), "Saving Tags (2/10): short.mp3")
+
+            prog.close()
             win.close()
 
 

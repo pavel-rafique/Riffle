@@ -391,13 +391,12 @@ class TagLookupRules:
 
     @classmethod
     def preset(cls, name: str, base: Optional["TagLookupRules"] = None) -> "TagLookupRules":
-        """Returns a named rule preset while preserving Gemini credentials from `base`."""
+        """Returns a named built-in preset while preserving Gemini API credentials from `base`."""
         keep = {
             "gemini_api_key": base.gemini_api_key if base else "",
             "gemini_model": base.gemini_model if base else DEFAULT_GEMINI_MODEL,
             "gemini_use_search": base.gemini_use_search if base else True,
             "hybrid_fallback_threshold": base.hybrid_fallback_threshold if base else 70,
-            "custom_gemini_rules": base.custom_gemini_rules if base else "",
         }
         if name == "soundtrack":
             return cls(
@@ -412,7 +411,10 @@ class TagLookupRules:
                 bengali_name="Bangla",
                 soundtrack_subgenre=True,
                 clean_verbose_album_suffixes=True,
+                track_disc_format="with_total",
+                single_disc_mode="multi_only",
                 cover_art_policy="missing_only",
+                custom_gemini_rules="",
                 **keep,
             )
         if name == "minimal":
@@ -428,11 +430,48 @@ class TagLookupRules:
                 bengali_name="Bangla",
                 soundtrack_subgenre=False,
                 clean_verbose_album_suffixes=True,
+                track_disc_format="with_total",
+                single_disc_mode="multi_only",
                 cover_art_policy="never",
+                custom_gemini_rules="",
                 **keep,
             )
         # Default: "universal"
-        return cls(**keep)
+        return cls(custom_gemini_rules="", **keep)
+
+    @classmethod
+    def from_preset_dict(
+        cls, data: dict[str, Any], base: Optional["TagLookupRules"] = None
+    ) -> "TagLookupRules":
+        """Builds TagLookupRules from a saved custom preset dict while preserving Gemini API credentials."""
+        defaults = asdict(cls())
+        kwargs: dict[str, Any] = {}
+        cred_keys = {"gemini_api_key", "gemini_model", "gemini_use_search", "hybrid_fallback_threshold"}
+        for k, def_val in defaults.items():
+            if k in cred_keys:
+                kwargs[k] = getattr(base, k, def_val) if base is not None else def_val
+                continue
+            if k in data:
+                val = data[k]
+                if isinstance(def_val, bool):
+                    kwargs[k] = bool(val)
+                elif isinstance(def_val, int):
+                    try:
+                        kwargs[k] = int(val)
+                    except (TypeError, ValueError):
+                        kwargs[k] = def_val
+                else:
+                    kwargs[k] = str(val) if val is not None else def_val
+            else:
+                kwargs[k] = def_val
+        return cls(**kwargs)
+
+    def to_preset_dict(self) -> dict[str, Any]:
+        """Serializes rule options (including custom_gemini_rules, excluding API credentials) for custom presets."""
+        d = asdict(self)
+        for cred_k in ("gemini_api_key", "gemini_model", "gemini_use_search", "hybrid_fallback_threshold"):
+            d.pop(cred_k, None)
+        return d
 
     def to_settings(self, settings: QSettings) -> None:
         data = asdict(self)
@@ -505,7 +544,7 @@ class TagLookupRules:
                 f"- Album Artist (Single-Composer Film/Drama/Game OST): {ost_single_desc}",
                 f"- Album Artist (Multi-Composer OST / Compilation): {ost_multi_desc}",
                 f"- Album Artist (2-3 Artist Joint Album): {joint_desc}",
-                f"- Release Date: Always return BOTH `original_date` (true first release date of the song/album) AND `release_date` (specific edition/remaster date if different). Use strict YYYY-MM-DD (or YYYY if month/day unknown). User prefers: {'Original Release Date' if self.date_source == 'original' else 'Remaster/Reissue Edition Date' if self.date_source == 'remaster' else 'Keep existing if valid'} in {'YYYY-MM-DD' if self.date_format == 'full' else 'YYYY only'} format.",
+                f"- Release Date: Always return BOTH `original_date` AND `release_date` (specific edition/remaster date if different). For `original_date`, ALWAYS use the original release date of the ALBUM the song belongs to (so all tracks on an album share the exact same date — do NOT use an earlier pre-release lead-single date); use the single release date ONLY if the song was released solely as a standalone single and never on an album. Use strict YYYY-MM-DD (or YYYY if month/day unknown). User prefers: {'Original Release Date' if self.date_source == 'original' else 'Remaster/Reissue Edition Date' if self.date_source == 'remaster' else 'Keep existing if valid'} in {'YYYY-MM-DD' if self.date_format == 'full' else 'YYYY only'} format.",
                 f"- Language: Use full English language names (e.g. '{self.bengali_name}', 'Hindi', 'English', 'Japanese', 'Korean', 'Instrumental'). For bilingual songs return multiple entries in `languages`.",
                 "- Composer: Populate `composers` accurately, especially for film/drama/game soundtracks, classical, and instrumental tracks.",
                 f"- Genre: Return 1-3 clean standard genres in `genres`. Always use 'Soundtrack' (never 'Original Motion Picture Soundtrack'). "
@@ -522,6 +561,53 @@ class TagLookupRules:
         if custom:
             lines.append(f"- User Custom Rules (HIGH PRIORITY): {custom}")
         return "\n".join(lines)
+
+
+def load_custom_rule_presets(settings: Optional[QSettings]) -> dict[str, dict[str, Any]]:
+    """Loads saved custom TagLookupRules presets from QSettings."""
+    if settings is None:
+        return {}
+    raw = settings.value("tag_lookup_custom_presets", "", type=str) or ""
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {
+                str(k).strip(): v
+                for k, v in parsed.items()
+                if str(k).strip() and isinstance(v, dict)
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def save_custom_rule_preset(
+    settings: Optional[QSettings], name: str, rules: TagLookupRules
+) -> dict[str, dict[str, Any]]:
+    """Saves or overwrites a named custom TagLookupRules preset in QSettings (excluding API key)."""
+    clean = (name or "").strip()
+    presets = load_custom_rule_presets(settings)
+    if not clean or settings is None:
+        return presets
+    presets[clean] = rules.to_preset_dict()
+    settings.setValue("tag_lookup_custom_presets", json.dumps(presets, ensure_ascii=False))
+    settings.sync()
+    return presets
+
+
+def delete_custom_rule_preset(
+    settings: Optional[QSettings], name: str
+) -> dict[str, dict[str, Any]]:
+    """Deletes a named custom TagLookupRules preset from QSettings."""
+    presets = load_custom_rule_presets(settings)
+    if settings is None or name not in presets:
+        return presets
+    presets.pop(name, None)
+    settings.setValue("tag_lookup_custom_presets", json.dumps(presets, ensure_ascii=False))
+    settings.sync()
+    return presets
 
 
 # ---------------------------------------------------------------------------
@@ -1266,25 +1352,37 @@ def parse_musicbrainz_recordings(
 
         releases = rec.get("releases") or []
         best_rel: Optional[dict[str, Any]] = None
-        orig_dates: list[str] = []
+        best_rel_rank: tuple[float, int, int] = (-1.0, -1, -1)
+        album_orig_dates: list[str] = []
+        other_orig_dates: list[str] = []
         for rel in releases:
             if not isinstance(rel, dict):
                 continue
             rg = rel.get("release-group") or {}
+            p_type = str(rg.get("primary-type") or "").strip().lower()
+            s_types = {str(x).strip().lower() for x in (rg.get("secondary-types") or [])}
+            is_album_rg = p_type == "album" and "compilation" not in s_types
             frd = str(rg.get("first-release-date") or "").strip()
             rd = str(rel.get("date") or "").strip()
-            if frd:
-                orig_dates.append(frd)
-            elif rd:
-                orig_dates.append(rd)
-            if best_rel is None:
-                best_rel = rel
-            elif album_hint and _text_similarity(album_hint, str(rel.get("title") or "")) > _text_similarity(
-                album_hint, str(best_rel.get("title") or "")
-            ):
-                best_rel = rel
+            eff_d = frd or rd
+            if eff_d:
+                if is_album_rg:
+                    album_orig_dates.append(eff_d)
+                else:
+                    other_orig_dates.append(eff_d)
 
-        earliest_orig = min((d for d in orig_dates if d), default="")
+            alb_sim = _text_similarity(album_hint, str(rel.get("title") or "")) if album_hint else 0.0
+            # Prefer official Album releases over Single/EP/Compilation (unless album_hint strongly matches another)
+            type_pri = 3 if is_album_rg else (2 if p_type == "album" else (1 if p_type == "ep" else 0))
+            has_date = 1 if eff_d else 0
+            rank = (round(alb_sim, 2) if alb_sim >= 0.75 else 0.0, type_pri, has_date)
+            if best_rel is None or rank > best_rel_rank:
+                best_rel = rel
+                best_rel_rank = rank
+
+        earliest_orig = min((d for d in album_orig_dates if d), default="") or min(
+            (d for d in other_orig_dates if d), default=""
+        )
         rel_title = ""
         rel_date = ""
         rel_aa = ""

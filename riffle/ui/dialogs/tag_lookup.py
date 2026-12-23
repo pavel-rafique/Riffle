@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -36,6 +37,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from riffle.player import ElidedLabel
 from riffle.scanner import Track
 from riffle.tag_editor import ArtworkPayload, extract_track_artwork
 from riffle.tag_lookup import (
@@ -48,9 +50,12 @@ from riffle.tag_lookup import (
     TagLookupRules,
     TagLookupWorker,
     TrackLookupResult,
+    delete_custom_rule_preset,
     fetch_cover_art_payload,
     list_gemini_models,
+    load_custom_rule_presets,
     normalize_candidate_for_riffle,
+    save_custom_rule_preset,
     test_gemini_connection,
 )
 from riffle.ui.common import ui_icon
@@ -113,13 +118,18 @@ class TagLookupRulesDialog(QDialog):
         preset_row = QHBoxLayout()
         preset_row.addWidget(QLabel("<b>Rule Preset:</b>"))
         self.preset_combo = QComboBox()
-        self.preset_combo.addItem("Universal Standard (Default)", "universal")
-        self.preset_combo.addItem("Soundtrack / Film Library", "soundtrack")
-        self.preset_combo.addItem("Minimal (Year Only, No Cover Art)", "minimal")
+        self.preset_combo.setToolTip("Select a built-in or saved custom preset to load it immediately.")
         preset_row.addWidget(self.preset_combo, 1)
-        apply_preset_btn = QPushButton("Load Preset")
-        apply_preset_btn.clicked.connect(self._apply_selected_preset)
-        preset_row.addWidget(apply_preset_btn)
+        self.save_preset_btn = QPushButton("Save Preset...")
+        self.save_preset_btn.setToolTip("Save current Tagging Rules (and Custom Gemini Rules) as a reusable preset.")
+        self.save_preset_btn.clicked.connect(self._on_save_custom_preset)
+        preset_row.addWidget(self.save_preset_btn)
+        self.del_preset_btn = QPushButton("Delete")
+        self.del_preset_btn.setToolTip("Delete the selected custom preset.")
+        self.del_preset_btn.setEnabled(False)
+        self.del_preset_btn.clicked.connect(self._on_delete_custom_preset)
+        preset_row.addWidget(self.del_preset_btn)
+        self.preset_combo.activated.connect(self._on_preset_activated)
         rules_lay.addLayout(preset_row)
 
         # Group 1: Artist & Album Artist
@@ -380,15 +390,17 @@ class TagLookupRulesDialog(QDialog):
         foot.addWidget(save_btn)
         root.addLayout(foot)
 
+        self._loading_widgets = False
         self._load_into_widgets(self._rules)
+        self._refresh_preset_combo()
 
-        # Connect live preview updates
+        # Connect live preview & preset-match sync
         for w in (
             self.clean_title_chk,
             self.ost_subgenre_chk,
             self.clean_album_suffix_chk,
         ):
-            w.toggled.connect(self._update_preview)
+            w.toggled.connect(self._on_rule_widget_changed)
         for c in (
             self.feat_style_combo,
             self.composer_in_artist_combo,
@@ -402,30 +414,41 @@ class TagLookupRulesDialog(QDialog):
             self.single_disc_combo,
             self.cover_policy_combo,
         ):
-            c.currentIndexChanged.connect(self._update_preview)
+            c.currentIndexChanged.connect(self._on_rule_widget_changed)
+        self.custom_rules_edit.textChanged.connect(self._on_rule_widget_changed)
         self._update_preview()
 
-    def _load_into_widgets(self, r: TagLookupRules):
-        self.clean_title_chk.setChecked(r.clean_title_noise)
-        _set_combo_by_data(self.feat_style_combo, r.feat_style)
-        _set_combo_by_data(self.composer_in_artist_combo, r.composer_in_artist)
-        _set_combo_by_data(self.ost_single_combo, r.ost_single_album_artist)
-        _set_combo_by_data(self.ost_multi_combo, r.ost_multi_album_artist)
-        _set_combo_by_data(self.joint_aa_combo, r.joint_album_artist)
-        _set_combo_by_data(self.date_source_combo, r.date_source)
-        _set_combo_by_data(self.date_format_combo, r.date_format)
-        _set_combo_by_data(self.bengali_combo, r.bengali_name)
-        self.ost_subgenre_chk.setChecked(r.soundtrack_subgenre)
-        self.clean_album_suffix_chk.setChecked(r.clean_verbose_album_suffixes)
-        _set_combo_by_data(self.track_disc_fmt_combo, r.track_disc_format)
-        _set_combo_by_data(self.single_disc_combo, r.single_disc_mode)
-        _set_combo_by_data(self.cover_policy_combo, r.cover_art_policy)
+    def _on_rule_widget_changed(self, *_args):
+        if self._loading_widgets:
+            return
+        self._update_preview()
+        self._sync_preset_selection_to_current_rules()
 
-        self.api_key_edit.setText(r.gemini_api_key)
-        self.model_combo.setCurrentText(r.gemini_model or DEFAULT_GEMINI_MODEL)
-        self.use_search_chk.setChecked(r.gemini_use_search)
-        self.hybrid_thresh_spin.setValue(int(r.hybrid_fallback_threshold))
-        self.custom_rules_edit.setPlainText(r.custom_gemini_rules)
+    def _load_into_widgets(self, r: TagLookupRules):
+        self._loading_widgets = True
+        try:
+            self.clean_title_chk.setChecked(r.clean_title_noise)
+            _set_combo_by_data(self.feat_style_combo, r.feat_style)
+            _set_combo_by_data(self.composer_in_artist_combo, r.composer_in_artist)
+            _set_combo_by_data(self.ost_single_combo, r.ost_single_album_artist)
+            _set_combo_by_data(self.ost_multi_combo, r.ost_multi_album_artist)
+            _set_combo_by_data(self.joint_aa_combo, r.joint_album_artist)
+            _set_combo_by_data(self.date_source_combo, r.date_source)
+            _set_combo_by_data(self.date_format_combo, r.date_format)
+            _set_combo_by_data(self.bengali_combo, r.bengali_name)
+            self.ost_subgenre_chk.setChecked(r.soundtrack_subgenre)
+            self.clean_album_suffix_chk.setChecked(r.clean_verbose_album_suffixes)
+            _set_combo_by_data(self.track_disc_fmt_combo, r.track_disc_format)
+            _set_combo_by_data(self.single_disc_combo, r.single_disc_mode)
+            _set_combo_by_data(self.cover_policy_combo, r.cover_art_policy)
+
+            self.api_key_edit.setText(r.gemini_api_key)
+            self.model_combo.setCurrentText(r.gemini_model or DEFAULT_GEMINI_MODEL)
+            self.use_search_chk.setChecked(r.gemini_use_search)
+            self.hybrid_thresh_spin.setValue(int(r.hybrid_fallback_threshold))
+            self.custom_rules_edit.setPlainText(r.custom_gemini_rules)
+        finally:
+            self._loading_widgets = False
 
     def rules(self) -> TagLookupRules:
         return TagLookupRules(
@@ -450,16 +473,124 @@ class TagLookupRulesDialog(QDialog):
             hybrid_fallback_threshold=int(self.hybrid_thresh_spin.value()),
         )
 
+    def _detect_matching_preset_key(self, cur_rules: TagLookupRules) -> str:
+        """Returns matching preset key ('custom:<name>' or 'builtin:<key>'), or 'unsaved'."""
+        cur_dict = cur_rules.to_preset_dict()
+        # Check custom presets first so user-named presets take precedence
+        for name in sorted(self._custom_presets.keys(), key=str.lower):
+            p_rules = TagLookupRules.from_preset_dict(self._custom_presets[name], base=cur_rules)
+            if p_rules.to_preset_dict() == cur_dict:
+                return f"custom:{name}"
+        for bkey in ("universal", "soundtrack", "minimal"):
+            if TagLookupRules.preset(bkey, base=cur_rules).to_preset_dict() == cur_dict:
+                return f"builtin:{bkey}"
+        return "unsaved"
+
+    def _refresh_preset_combo(self, select_key: Optional[str] = None):
+        self._custom_presets = load_custom_rule_presets(self._settings)
+        target_key = select_key or self._detect_matching_preset_key(self.rules())
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        self.preset_combo.addItem("Universal Standard (Default)", "builtin:universal")
+        self.preset_combo.addItem("Soundtrack / Film Library", "builtin:soundtrack")
+        self.preset_combo.addItem("Minimal (Year Only, No Cover Art)", "builtin:minimal")
+        for name in sorted(self._custom_presets.keys(), key=str.lower):
+            self.preset_combo.addItem(f"★ {name}", f"custom:{name}")
+        if target_key == "unsaved":
+            self.preset_combo.addItem("Custom (Unsaved)", "unsaved")
+        _set_combo_by_data(self.preset_combo, target_key)
+        self.preset_combo.blockSignals(False)
+        self._sync_preset_buttons()
+
+    def _sync_preset_selection_to_current_rules(self):
+        target_key = self._detect_matching_preset_key(self.rules())
+        self.preset_combo.blockSignals(True)
+        # Ensure "Custom (Unsaved)" entry exists only when needed
+        unsaved_idx = -1
+        for i in range(self.preset_combo.count()):
+            if self.preset_combo.itemData(i) == "unsaved":
+                unsaved_idx = i
+                break
+        if target_key == "unsaved":
+            if unsaved_idx < 0:
+                self.preset_combo.addItem("Custom (Unsaved)", "unsaved")
+        elif unsaved_idx >= 0:
+            self.preset_combo.removeItem(unsaved_idx)
+        _set_combo_by_data(self.preset_combo, target_key)
+        self.preset_combo.blockSignals(False)
+        self._sync_preset_buttons()
+
+    def _sync_preset_buttons(self):
+        key = str(self.preset_combo.currentData() or "")
+        self.del_preset_btn.setEnabled(key.startswith("custom:"))
+
+    def _on_preset_activated(self, _index: int):
+        self._apply_selected_preset()
+
     def _apply_selected_preset(self):
-        preset_key = str(self.preset_combo.currentData() or "universal")
-        new_r = TagLookupRules.preset(preset_key, base=self.rules())
-        self._load_into_widgets(new_r)
+        key = str(self.preset_combo.currentData() or "builtin:universal")
+        if key == "unsaved":
+            self._sync_preset_buttons()
+            return
+        if key.startswith("custom:"):
+            name = key[len("custom:") :]
+            if name in self._custom_presets:
+                new_r = TagLookupRules.from_preset_dict(self._custom_presets[name], base=self.rules())
+                self._load_into_widgets(new_r)
+        elif key.startswith("builtin:"):
+            bkey = key[len("builtin:") :]
+            new_r = TagLookupRules.preset(bkey, base=self.rules())
+            self._load_into_widgets(new_r)
         self._update_preview()
+        self._sync_preset_selection_to_current_rules()
+
+    def _on_save_custom_preset(self):
+        cur_key = str(self.preset_combo.currentData() or "")
+        default_name = cur_key[len("custom:") :] if cur_key.startswith("custom:") else ""
+        name, ok = QInputDialog.getText(
+            self,
+            "Save Rule Preset",
+            "Preset name (saves all Tagging Rules & Custom Gemini Rules):",
+            text=default_name,
+        )
+        clean_name = (name or "").strip()
+        if not ok or not clean_name:
+            return
+        if clean_name in self._custom_presets and clean_name != default_name:
+            ans = QMessageBox.question(
+                self,
+                "Overwrite Preset",
+                f'A preset named "{clean_name}" already exists. Overwrite it?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        save_custom_rule_preset(self._settings, clean_name, self.rules())
+        self._refresh_preset_combo(select_key=f"custom:{clean_name}")
+
+    def _on_delete_custom_preset(self):
+        cur_key = str(self.preset_combo.currentData() or "")
+        if not cur_key.startswith("custom:"):
+            return
+        name = cur_key[len("custom:") :]
+        ans = QMessageBox.question(
+            self,
+            "Delete Preset",
+            f'Delete custom rule preset "{name}"?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        delete_custom_rule_preset(self._settings, name)
+        self._refresh_preset_combo()
 
     def _reset_defaults(self):
         new_r = TagLookupRules.preset("universal", base=self.rules())
         self._load_into_widgets(new_r)
         self._update_preview()
+        self._sync_preset_selection_to_current_rules()
 
     def _update_preview(self):
         r = self.rules()
@@ -926,7 +1057,7 @@ class TagLookupDialog(QDialog):
         # ---- Footer ----
         foot = QHBoxLayout()
         foot.setSpacing(8)
-        self.summary_lbl = QLabel("Ready — adjust Mode, Source, or Tagging Rules, then click Start Lookup.")
+        self.summary_lbl = ElidedLabel("Ready — adjust Mode, Source, or Tagging Rules, then click Start Lookup.")
         foot.addWidget(self.summary_lbl, 1)
 
         self.progress_bar = QProgressBar()

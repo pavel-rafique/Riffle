@@ -298,7 +298,7 @@ class TagToFileDialog(QDialog):
         self.progress_bar.setVisible(False)
         layout.addWidget(self.progress_bar)
 
-        self.status_label = QLabel("")
+        self.status_label = ElidedLabel("")
         self.status_label.setVisible(False)
         layout.addWidget(self.status_label)
 
