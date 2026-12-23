@@ -6286,6 +6286,57 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
         self.assertEqual(om_joint["album_artist"], "Habib Wahid & Fuad Almuqtadir")
         self.assertEqual(om_joint["language"], "Bengali")
 
+        # 3b. Multi-composer OST where THIS single track has only 1 composer (e.g. Ajogyo 2024)
+        cand_ost_multi_single_track = LookupCandidate(
+            source="Gemini (Google Search)",
+            title="Ajogyo Ami",
+            artists=["Anupam Roy"],
+            album_artist="Various Artists",
+            album="Ajogyo",
+            composers=["Anupam Roy"],
+            album_composers=["Anupam Roy", "Indraadip Dasgupta", "Ranajoy Bhattacharjee"],
+            genres=["Soundtrack"],
+            languages=["Bengali"],
+            original_date="2024-06-06",
+            is_soundtrack=True,
+            is_multi_composer_ost=True,
+            soundtrack_kind="film",
+        )
+        om_st_va = normalize_candidate_for_riffle(
+            cand_ost_multi_single_track, TagLookupRules(ost_single_album_artist="composer", ost_multi_album_artist="various_artists")
+        )
+        self.assertEqual(om_st_va["album_artist"], "Various Artists")
+        self.assertEqual(om_st_va["composer"], "Anupam Roy")
+
+        om_st_joint = normalize_candidate_for_riffle(
+            cand_ost_multi_single_track, TagLookupRules(ost_multi_album_artist="joint_3")
+        )
+        self.assertEqual(om_st_joint["album_artist"], "Anupam Roy, Indraadip Dasgupta & Ranajoy Bhattacharjee")
+
+        # Multi-composer OST flag respected even when album_composers list is omitted
+        cand_ost_flag_only = LookupCandidate(
+            source="Gemini (Google Search)",
+            title="Ajogyo Ami",
+            artists=["Anupam Roy"],
+            album_artist="Various Artists",
+            album="Ajogyo",
+            composers=["Anupam Roy"],
+            genres=["Soundtrack"],
+            languages=["Bengali"],
+            is_soundtrack=True,
+            is_multi_composer_ost=True,
+            soundtrack_kind="film",
+        )
+        om_flag = normalize_candidate_for_riffle(
+            cand_ost_flag_only, TagLookupRules(ost_single_album_artist="composer", ost_multi_album_artist="various_artists")
+        )
+        self.assertEqual(om_flag["album_artist"], "Various Artists")
+
+        # Prompt & JSON parser carry album-level OST composer fields
+        inst_text = TagLookupRules().to_gemini_instructions()
+        self.assertIn("is_multi_composer_ost", inst_text)
+        self.assertIn("album_composers", inst_text)
+
         # 4. Invalid date placeholders rejected cleanly & QSettings roundtrip
         self.assertEqual(normalize_date_string("1973-00-00"), "1973")
         self.assertEqual(normalize_date_string("1973-03-01", year_only=True), "1973")
@@ -6799,6 +6850,68 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
                 "1/1",
             )
 
+            # 1b. Diff-table copy/paste/edit & media transport preview callbacks
+            played: list[str] = []
+            dlg_edit = TagLookupDialog(
+                [t0],
+                settings=settings,
+                auto_start=False,
+                play_track_cb=lambda tr: played.append(tr.abs_path),
+            )
+            dlg_edit.apply_lookup_results(
+                [
+                    TrackLookupResult(
+                        track=t0,
+                        query="Time",
+                        candidates=[
+                            LookupCandidate(
+                                source="Gemini (Google Search)",
+                                score=95.0,
+                                title="Time",
+                                artists=["Pink Floyd"],
+                                album="The Dark Side of the Moon",
+                                original_date="1973-03-01",
+                            )
+                        ],
+                    )
+                ]
+            )
+            # Copy Current Value (row 0 = title -> "Time (Old)") and paste into Proposed
+            dlg_edit.diff_table.setCurrentCell(0, 2)
+            dlg_edit._copy_active_diff_cell()
+            self.assertEqual(app.clipboard().text(), "Time (Old)")
+            app.clipboard().setText("Time (Custom Edit)")
+            dlg_edit._paste_into_active_diff_proposed()
+            self.assertEqual(dlg_edit.diff_table.item(0, 3).text(), "Time (Custom Edit)")
+            self.assertEqual(dlg_edit._proposed_values[0]["title"], "Time (Custom Edit)")
+            self.assertTrue(dlg_edit._field_checked[0]["title"])
+            # Copy Current -> Proposed resets Proposed back to Current and unchecks Apply
+            dlg_edit._copy_current_to_proposed(0)
+            self.assertEqual(dlg_edit.diff_table.item(0, 3).text(), "Time (Old)")
+            self.assertFalse(dlg_edit._field_checked[0]["title"])
+            # Field dropdown switches cleanly between single-field focus and All Fields
+            date_idx = dlg_edit.focus_field_combo.findData("date")
+            self.assertGreaterEqual(date_idx, 0)
+            dlg_edit.focus_field_combo.setCurrentIndex(date_idx)
+            self.assertEqual(dlg_edit._focus_field, "date")
+            self.assertTrue(dlg_edit._field_checked[0]["date"])
+            self.assertFalse(dlg_edit._field_checked[0]["album"])
+            dlg_edit._clear_focus_field()
+            self.assertIsNone(dlg_edit._focus_field)
+            self.assertEqual(dlg_edit.focus_field_combo.currentData(), "")
+            # Transport Space callback previews active track
+            dlg_edit._toggle_or_preview_active_track()
+            self.assertEqual(played, [t0.abs_path])
+            dlg_edit.close()
+
+            # Player bar volume adjustment clamping (Ctrl+Up / Ctrl+Down)
+            from riffle.player import PreviewPlayerBar
+            pb_test = PreviewPlayerBar(initial_volume=95)
+            self.assertEqual(pb_test.adjust_volume(10), 100)
+            self.assertEqual(pb_test.adjust_volume(-15), 85)
+            self.assertEqual(pb_test.adjust_volume(-200), 0)
+            pb_test.stop_and_hide()
+
             # 2. Full atomic write of tags + per-file cover art via MainWindow + single-step Compound Ctrl+Z / Ctrl+Y
             img = QImage(32, 32, QImage.Format.Format_RGB32)
             img.fill(Qt.GlobalColor.darkBlue)
@@ -7061,13 +7174,39 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             )
             self.assertTrue(out)
 
-            # Tier 1: file outside organize_base_dir -> ignored
+            # Tier 1: file outside both organize_base_dir and library_root -> ignored
             old_out = _mk(p_outside)
             new_out = replace(old_out, title="Changed")
             out, _ = check_edited_track_path_sync(
                 old_out, new_out, organize_pattern=DEFAULT_PATTERNS[0], organize_base_dir=str(root), library_root=str(root)
             )
             self.assertFalse(out)
+
+            # Tier 1: stale/unrelated organize_base_dir falls back to currently scanned library_root
+            from riffle.organizer import resolve_effective_organize_base
+            stale_tmp = Path(tmp) / "TemporaryLib"
+            stale_tmp.mkdir(parents=True, exist_ok=True)
+            self.assertEqual(
+                resolve_effective_organize_base(str(stale_tmp), str(root)),
+                str(root.resolve()),
+            )
+            # Subfolder of organize_base_dir keeps parent organize_base_dir (avoids double nesting)
+            sub_dir = root / "Pink Floyd"
+            self.assertEqual(
+                resolve_effective_organize_base(str(root), str(sub_dir)),
+                str(root.resolve()),
+            )
+            # Editing a track in scanned library_root IS detected even when organize_base_dir is stale
+            old_stale = _mk(p_synced)
+            new_stale = replace(old_stale, album="Dark Side (Renamed)")
+            out, _ = check_edited_track_path_sync(
+                old_stale,
+                new_stale,
+                organize_pattern=DEFAULT_PATTERNS[0],
+                organize_base_dir=str(stale_tmp),
+                library_root=str(root),
+            )
+            self.assertTrue(out)
 
             # Tier 2: empty organize_pattern detects exact DEFAULT_PATTERNS match on old_track
             old_s = _mk(p_synced)

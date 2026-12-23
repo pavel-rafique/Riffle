@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import html
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from PyQt6.QtCore import QSettings, Qt
-from PyQt6.QtGui import QBrush, QCloseEvent, QColor, QImage, QPixmap
+from PyQt6.QtGui import QBrush, QCloseEvent, QColor, QImage, QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -338,7 +339,7 @@ class TagLookupRulesDialog(QDialog):
         ggrid.addLayout(mdl_row, 1, 1)
 
         self.use_search_chk = QCheckBox(
-            "Enable Google Search Grounding (recommended for verified dates, composers & OSTs)"
+            "Enable Google Search Grounding (recommended for verified dates, composers && OSTs)"
         )
         ggrid.addWidget(self.use_search_chk, 2, 0, 1, 2)
 
@@ -707,6 +708,8 @@ class TagLookupDialog(QDialog):
         settings: Optional[QSettings] = None,
         focus_field: Optional[str] = None,
         auto_start: bool = True,
+        play_track_cb: Optional[Callable[[Track], None]] = None,
+        player_bar=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -714,6 +717,8 @@ class TagLookupDialog(QDialog):
         self._settings = settings
         self._rules = TagLookupRules.from_settings(settings)
         self._focus_field: Optional[str] = focus_field  # e.g. "date", "composer", "cover_art", or None
+        self._play_track_cb = play_track_cb
+        self._player_bar = player_bar
         self._worker: Optional[TagLookupWorker] = None
 
         # Per-track lookup state
@@ -899,14 +904,18 @@ class TagLookupDialog(QDialog):
             self.tracks_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
             self.tracks_table.verticalHeader().setVisible(False)
             self.tracks_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.tracks_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+            self.tracks_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
             hdr = self.tracks_table.horizontalHeader()
+            hdr.setStretchLastSection(False)
             hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
             self.tracks_table.setColumnWidth(0, 32)
             hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
             self.tracks_table.setColumnWidth(1, 240)
-            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-            hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-            self.tracks_table.setColumnWidth(3, 105)
+            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+            self.tracks_table.setColumnWidth(2, 280)
+            hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+            self.tracks_table.setColumnWidth(3, 95)
             hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
             self.tracks_table.setColumnWidth(4, 210)
             self.tracks_table.currentCellChanged.connect(self._on_track_row_changed)
@@ -922,16 +931,20 @@ class TagLookupDialog(QDialog):
             self.candidates_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
             self.candidates_table.verticalHeader().setVisible(False)
             self.candidates_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.candidates_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+            self.candidates_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
             hdr = self.candidates_table.horizontalHeader()
+            hdr.setStretchLastSection(False)
             hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
             self.candidates_table.setColumnWidth(0, 170)
-            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+            self.candidates_table.setColumnWidth(1, 220)
             hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
             self.candidates_table.setColumnWidth(2, 200)
             hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
             self.candidates_table.setColumnWidth(3, 250)
-            hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-            self.candidates_table.setColumnWidth(4, 70)
+            hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+            self.candidates_table.setColumnWidth(4, 65)
             self.candidates_table.currentCellChanged.connect(self._on_single_candidate_selected)
             tp_lay.addWidget(self.candidates_table, 1)
 
@@ -948,6 +961,19 @@ class TagLookupDialog(QDialog):
         self.diff_header_lbl = QLabel("<b>Before → After Tag Preview</b>")
         self.diff_header_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         diff_bar.addWidget(self.diff_header_lbl, 1)
+
+        diff_bar.addWidget(QLabel("Field:"))
+        self.focus_field_combo = QComboBox()
+        self.focus_field_combo.setToolTip(
+            "Focus on a single tag field (or All Fields) across all loaded songs without re-running lookup."
+        )
+        self.focus_field_combo.addItem("All Fields", "")
+        for fk, flabel in TAG_LOOKUP_FIELDS:
+            self.focus_field_combo.addItem(flabel, fk)
+        self.focus_field_combo.addItem("Cover Art", "cover_art")
+        _set_combo_by_data(self.focus_field_combo, self._focus_field or "")
+        self.focus_field_combo.currentIndexChanged.connect(self._on_focus_field_changed)
+        diff_bar.addWidget(self.focus_field_combo)
 
         chk_changed_btn = QPushButton("Check Changed")
         chk_changed_btn.clicked.connect(lambda: self._bulk_check_active("changed"))
@@ -977,14 +1003,30 @@ class TagLookupDialog(QDialog):
         )
         self.diff_table.verticalHeader().setVisible(False)
         self.diff_table.verticalHeader().setDefaultSectionSize(24)
-        self.diff_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.diff_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
+        self.diff_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.diff_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.diff_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.diff_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.diff_table.customContextMenuRequested.connect(self._show_diff_context_menu)
         dhdr = self.diff_table.horizontalHeader()
+        dhdr.setStretchLastSection(False)
         dhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.diff_table.setColumnWidth(0, 44)
-        dhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        dhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         self.diff_table.setColumnWidth(1, 105)
-        dhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        dhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        dhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        self.diff_table.setColumnWidth(2, 255)
+        dhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.diff_table.setColumnWidth(3, 255)
+        self._diff_check_boxes: dict[str, QCheckBox] = {}
+        for r_idx, (field_key, _label) in enumerate(TAG_LOOKUP_FIELDS):
+            chk_w, chk = _centered_checkbox_widget(
+                False,
+                lambda ch, fk=field_key: self._on_field_check_toggled(fk, ch),
+            )
+            self.diff_table.setCellWidget(r_idx, 0, chk_w)
+            self._diff_check_boxes[field_key] = chk
         self.diff_table.itemChanged.connect(self._on_diff_item_edited)
         left_diff.addWidget(self.diff_table, 1)
 
@@ -1085,9 +1127,171 @@ class TagLookupDialog(QDialog):
 
         self._populate_initial_tracks_table()
         self._render_diff_for_active()
+        self._bind_dialog_shortcuts()
 
         if auto_start and self.auto_start_chk.isChecked() and self._tracks:
             self._start_lookup(force_deep=False)
+
+    def _bind_dialog_shortcuts(self):
+        """Binds diff-table copy/paste/edit and media transport shortcuts without clobbering text inputs."""
+        ctx = Qt.ShortcutContext.WidgetShortcut
+
+        QShortcut(QKeySequence("Ctrl+C"), self.diff_table, context=ctx).activated.connect(
+            self._copy_active_diff_cell
+        )
+        QShortcut(QKeySequence("Ctrl+V"), self.diff_table, context=ctx).activated.connect(
+            self._paste_into_active_diff_proposed
+        )
+        QShortcut(QKeySequence(Qt.Key.Key_F2), self.diff_table, context=ctx).activated.connect(
+            self._edit_active_diff_proposed
+        )
+
+        # Media transport shortcuts scoped to tables so typing in search/cell editors is never hijacked
+        for tbl in (self.tracks_table, self.candidates_table, self.diff_table):
+            if tbl is None:
+                continue
+            QShortcut(QKeySequence(Qt.Key.Key_Space), tbl, context=ctx).activated.connect(
+                self._toggle_or_preview_active_track
+            )
+            QShortcut(QKeySequence("Shift+Space"), tbl, context=ctx).activated.connect(
+                self._stop_preview
+            )
+            QShortcut(QKeySequence("Ctrl+Left"), tbl, context=ctx).activated.connect(
+                lambda: self._seek_preview(-2000)
+            )
+            QShortcut(QKeySequence("Ctrl+Right"), tbl, context=ctx).activated.connect(
+                lambda: self._seek_preview(2000)
+            )
+            QShortcut(QKeySequence("Ctrl+Shift+Left"), tbl, context=ctx).activated.connect(
+                lambda: self._seek_preview(-5000)
+            )
+            QShortcut(QKeySequence("Ctrl+Shift+Right"), tbl, context=ctx).activated.connect(
+                lambda: self._seek_preview(5000)
+            )
+            QShortcut(QKeySequence("Ctrl+Up"), tbl, context=ctx).activated.connect(
+                lambda: self._adjust_preview_volume(5)
+            )
+            QShortcut(QKeySequence("Ctrl+Down"), tbl, context=ctx).activated.connect(
+                lambda: self._adjust_preview_volume(-5)
+            )
+            QShortcut(QKeySequence("Alt+Left"), tbl, context=ctx).activated.connect(
+                lambda: self._step_active_track(-1)
+            )
+            QShortcut(QKeySequence("Alt+Right"), tbl, context=ctx).activated.connect(
+                lambda: self._step_active_track(1)
+            )
+
+    def _copy_active_diff_cell(self):
+        r_idx = self.diff_table.currentRow()
+        c_idx = self.diff_table.currentColumn()
+        if r_idx < 0:
+            return
+        if c_idx in (2, 3):
+            it = self.diff_table.item(r_idx, c_idx)
+            txt = it.text() if it is not None else ""
+        else:
+            prop_it = self.diff_table.item(r_idx, 3)
+            cur_it = self.diff_table.item(r_idx, 2)
+            txt = (prop_it.text() if prop_it and prop_it.text() else (cur_it.text() if cur_it else ""))
+        if txt:
+            QApplication.clipboard().setText(txt)
+
+    def _paste_into_active_diff_proposed(self):
+        r_idx = self.diff_table.currentRow()
+        if r_idx < 0:
+            return
+        clip = (QApplication.clipboard().text() or "").strip()
+        if not clip:
+            return
+        prop_it = self.diff_table.item(r_idx, 3)
+        if prop_it is not None:
+            prop_it.setText(clip)
+
+    def _edit_active_diff_proposed(self):
+        r_idx = self.diff_table.currentRow()
+        if r_idx < 0:
+            return
+        prop_it = self.diff_table.item(r_idx, 3)
+        if prop_it is not None:
+            self.diff_table.setCurrentCell(r_idx, 3)
+            self.diff_table.editItem(prop_it)
+
+    def _copy_current_to_proposed(self, r_idx: int):
+        if r_idx < 0:
+            return
+        cur_it = self.diff_table.item(r_idx, 2)
+        prop_it = self.diff_table.item(r_idx, 3)
+        if cur_it is not None and prop_it is not None:
+            prop_it.setText(cur_it.text())
+
+    def _show_diff_context_menu(self, pos):
+        idx = self.diff_table.indexAt(pos)
+        if not idx.isValid():
+            return
+        r_idx = idx.row()
+        self.diff_table.setCurrentCell(r_idx, idx.column())
+        cur_it = self.diff_table.item(r_idx, 2)
+        prop_it = self.diff_table.item(r_idx, 3)
+        cur_txt = cur_it.text() if cur_it is not None else ""
+        prop_txt = prop_it.text() if prop_it is not None else ""
+
+        menu = QMenu(self)
+        copy_cur_act = menu.addAction("Copy Current Value")
+        copy_cur_act.setEnabled(bool(cur_txt))
+        copy_cur_act.triggered.connect(lambda: QApplication.clipboard().setText(cur_txt))
+
+        copy_prop_act = menu.addAction("Copy Proposed Value")
+        copy_prop_act.setEnabled(bool(prop_txt))
+        copy_prop_act.triggered.connect(lambda: QApplication.clipboard().setText(prop_txt))
+
+        menu.addSeparator()
+        use_cur_act = menu.addAction("Copy Current → Proposed")
+        use_cur_act.triggered.connect(lambda: self._copy_current_to_proposed(r_idx))
+
+        paste_act = menu.addAction("Paste into Proposed (Ctrl+V)")
+        paste_act.setEnabled(bool((QApplication.clipboard().text() or "").strip()))
+        paste_act.triggered.connect(self._paste_into_active_diff_proposed)
+
+        edit_act = menu.addAction("Edit Proposed Value (F2)")
+        edit_act.triggered.connect(self._edit_active_diff_proposed)
+
+        menu.exec(self.diff_table.viewport().mapToGlobal(pos))
+
+    def _toggle_or_preview_active_track(self):
+        if not (0 <= self._active_row < len(self._tracks)):
+            return
+        trk = self._tracks[self._active_row]
+        pb = self._player_bar
+        if pb is not None and pb.current_track is not None:
+            if pb.current_track.abs_path == trk.abs_path:
+                pb.toggle_play_pause()
+                return
+        if self._play_track_cb is not None:
+            self._play_track_cb(trk)
+
+    def _stop_preview(self):
+        if self._player_bar is not None:
+            self._player_bar.stop_and_hide()
+
+    def _seek_preview(self, delta_ms: int):
+        if self._player_bar is not None:
+            self._player_bar.seek_relative(delta_ms)
+
+    def _adjust_preview_volume(self, delta: int):
+        if self._player_bar is not None:
+            self._player_bar.adjust_volume(delta)
+
+    def _step_active_track(self, delta: int):
+        if self.tracks_table is None or len(self._tracks) <= 1:
+            return
+        new_row = max(0, min(len(self._tracks) - 1, self._active_row + delta))
+        if new_row == self._active_row:
+            return
+        was_playing = bool(self._player_bar is not None and self._player_bar.is_playing())
+        self.tracks_table.selectRow(new_row)
+        self.tracks_table.setCurrentCell(new_row, 1)
+        if was_playing and self._play_track_cb is not None:
+            self._play_track_cb(self._tracks[new_row])
 
     # ---- Initialization & Tables ----
 
@@ -1428,18 +1632,22 @@ class TagLookupDialog(QDialog):
                 is_checked = bool(checks.get(field_key, False))
                 will_change = bool(prop_val) and prop_val != cur_val
 
-                chk_w, _chk = _centered_checkbox_widget(
-                    is_checked,
-                    lambda ch, fk=field_key: self._on_field_check_toggled(fk, ch),
-                )
-                self.diff_table.setCellWidget(r_idx, 0, chk_w)
+                chk = self._diff_check_boxes.get(field_key)
+                if chk is not None:
+                    chk.blockSignals(True)
+                    chk.setChecked(is_checked)
+                    chk.blockSignals(False)
 
                 lbl_item = QTableWidgetItem(label)
                 lbl_item.setFlags(lbl_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 cur_item = QTableWidgetItem(cur_val)
                 cur_item.setFlags(cur_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if cur_val:
+                    cur_item.setToolTip(cur_val)
                 prop_item = QTableWidgetItem(prop_val)
                 prop_item.setData(Qt.ItemDataRole.UserRole, field_key)
+                if prop_val:
+                    prop_item.setToolTip(prop_val)
 
                 if will_change:
                     lbl_item.setBackground(changed_bg)
@@ -1590,6 +1798,7 @@ class TagLookupDialog(QDialog):
         bg = QBrush(QColor(255, 215, 110, 48)) if will_change else QBrush()
         self._rebuilding_diff = True
         try:
+            item.setToolTip(new_val)
             for c_i in (1, 2, 3):
                 it = self.diff_table.item(r_idx, c_i)
                 if it is not None:
@@ -1630,9 +1839,41 @@ class TagLookupDialog(QDialog):
             self._rules.to_settings(self._settings)
         self.reapply_rules()
 
+    def _update_focus_banner_and_title(self):
+        title_suffix = (
+            f" — {TAG_LOOKUP_FIELD_LABELS.get(self._focus_field, 'Cover Art')}"
+            if self._focus_field
+            else ""
+        )
+        self.setWindowTitle(
+            f"Online Auto-Tagger ({len(self._tracks)} song{'s' if len(self._tracks) != 1 else ''}){title_suffix}"
+        )
+        if self._focus_field:
+            f_name = (
+                "Cover Art"
+                if self._focus_field == "cover_art"
+                else TAG_LOOKUP_FIELD_LABELS.get(self._focus_field, self._focus_field)
+            )
+            self.focus_banner_lbl.setText(
+                f"<b>Single-Field Lookup:</b> Focused on <b>{f_name}</b> "
+                "(following active Tagging Rules — other fields unchecked)."
+            )
+            self.focus_banner.setVisible(True)
+        else:
+            self.focus_banner.setVisible(False)
+
+    def _on_focus_field_changed(self):
+        val = str(self.focus_field_combo.currentData() or "").strip()
+        self._focus_field = val or None
+        self._update_focus_banner_and_title()
+        self.reapply_rules()
+
     def _clear_focus_field(self):
         self._focus_field = None
-        self.focus_banner.setVisible(False)
+        self.focus_field_combo.blockSignals(True)
+        _set_combo_by_data(self.focus_field_combo, "")
+        self.focus_field_combo.blockSignals(False)
+        self._update_focus_banner_and_title()
         self.reapply_rules()
 
     def _open_rules_dialog(self, initial_tab: int = 0):

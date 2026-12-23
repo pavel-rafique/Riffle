@@ -148,6 +148,7 @@ from riffle.organizer import (
     is_absolute_pattern,
     is_track_path_out_of_sync,
     prune_empty_dirs,
+    resolve_effective_organize_base,
 )
 from riffle.player import ElidedLabel, PreviewPlayerBar, SeekSlider, _fmt_ms
 from riffle.replaygain import (
@@ -1362,6 +1363,10 @@ class MainWindow(QMainWindow):
         tag_lookup_shortcut = QShortcut(QKeySequence("Ctrl+Shift+L"), self)
         tag_lookup_shortcut.activated.connect(lambda: self.open_tag_lookup_dialog())
 
+        tag_lookup_col_shortcut = QShortcut(QKeySequence("Alt+L"), self.table)
+        tag_lookup_col_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        tag_lookup_col_shortcut.activated.connect(self.open_tag_lookup_for_current_column)
+
         isolate_shortcut = QShortcut(QKeySequence("Ctrl+I"), self.table)
         isolate_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         isolate_shortcut.activated.connect(self.isolate_current_cell)
@@ -1416,6 +1421,14 @@ class MainWindow(QMainWindow):
         crate_space_shortcut.activated.connect(self._on_crate_space_pressed)
         self._crate_space_shortcut = crate_space_shortcut
 
+        stop_table_shortcut = QShortcut(QKeySequence("Shift+Space"), self.table)
+        stop_table_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        stop_table_shortcut.activated.connect(self.player_bar.stop_and_hide)
+
+        stop_crate_shortcut = QShortcut(QKeySequence("Shift+Space"), self.crate_panel.tree)
+        stop_crate_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        stop_crate_shortcut.activated.connect(self.player_bar.stop_and_hide)
+
         prev_track_shortcut = QShortcut(QKeySequence("Alt+Left"), self)
         prev_track_shortcut.activated.connect(lambda: self._step_preview_track(-1))
 
@@ -1433,6 +1446,12 @@ class MainWindow(QMainWindow):
 
         seek_fwd_5_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Right"), self)
         seek_fwd_5_shortcut.activated.connect(lambda: self._on_seek_shortcut(5000, True))
+
+        vol_up_shortcut = QShortcut(QKeySequence("Ctrl+Up"), self)
+        vol_up_shortcut.activated.connect(lambda: self._adjust_preview_volume(5))
+
+        vol_down_shortcut = QShortcut(QKeySequence("Ctrl+Down"), self)
+        vol_down_shortcut.activated.connect(lambda: self._adjust_preview_volume(-5))
 
         self._restore_ui_state()
         self._restoring_ui = False
@@ -2354,7 +2373,10 @@ class MainWindow(QMainWindow):
             isolate_value=self._isolate_value,
         )
         org_pattern = self.settings.value("organize_pattern", "", type=str).strip()
-        org_base = self.settings.value("organize_base_dir", "", type=str).strip() or self.library_root
+        org_base = resolve_effective_organize_base(
+            self.settings.value("organize_base_dir", "", type=str).strip(),
+            self.library_root,
+        )
         self.proxy.set_organize_context(org_base, org_pattern)
         criteria_changed = criteria != self.proxy.criteria
         self.proxy.set_criteria(criteria)
@@ -3218,7 +3240,7 @@ class MainWindow(QMainWindow):
             autotag_menu = menu.addMenu("Auto-Tag Online")
             autotag_menu.setIcon(ui_icon("edit-find", QStyle.StandardPixmap.SP_BrowserReload))
             if ctx_field_key and ctx_field_key != "comment":
-                autotag_col_act = QAction(f"Auto-Tag {col_name} Only...", self)
+                autotag_col_act = QAction(f"Auto-Tag {col_name} Only...\tAlt+L", self)
                 autotag_col_act.triggered.connect(
                     lambda _chk=False, fk=ctx_field_key: self.open_tag_lookup_dialog(focus_field=fk)
                 )
@@ -3922,6 +3944,15 @@ class MainWindow(QMainWindow):
         dlg = TagLookupRulesDialog(rules, settings=self.settings, parent=self)
         dlg.exec()
 
+    def open_tag_lookup_for_current_column(self):
+        """Opens Online Auto-Tagger focused on the active main-table column's tag field (Alt+L)."""
+        idx = self.table.currentIndex()
+        fk = TrackTableModel.COLUMN_TO_TAG_FIELD.get(idx.column()) if idx.isValid() else None
+        if fk and any(k == fk for k, _ in TAG_LOOKUP_FIELDS):
+            self.open_tag_lookup_dialog(focus_field=fk)
+        else:
+            self.open_tag_lookup_dialog()
+
     def open_tag_lookup_dialog(self, focus_field: Optional[str] = None):
         tracks = self.selected_tracks()
         if not tracks:
@@ -3949,6 +3980,8 @@ class MainWindow(QMainWindow):
             settings=self.settings,
             focus_field=focus_field,
             auto_start=True,
+            play_track_cb=self._play_track_in_preview,
+            player_bar=self.player_bar,
             parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -4387,6 +4420,10 @@ class MainWindow(QMainWindow):
                     le.cursorWordBackward(select)
                 return
         self.player_bar.seek_relative(delta_ms)
+
+    def _adjust_preview_volume(self, delta: int):
+        vol = self.player_bar.adjust_volume(delta)
+        self.statusBar().showMessage(f"Volume: {vol}%", 1200)
 
     def _on_undo_shortcut(self):
         fw = QApplication.focusWidget()
@@ -5114,9 +5151,9 @@ class MainWindow(QMainWindow):
             org_pat = self.settings.value("organize_pattern", "", type=str).strip() or (
                 self._inferred_sync_pattern or ""
             )
-            org_base = _resolve_base_dir(
-                self.settings.value("organize_base_dir", "", type=str).strip()
-                or self.library_root
+            org_base = resolve_effective_organize_base(
+                self.settings.value("organize_base_dir", "", type=str).strip(),
+                self.library_root,
             )
             remapped_sync: set[str] = set()
             for p in self._pending_path_sync:
@@ -5183,9 +5220,9 @@ class MainWindow(QMainWindow):
         if saved_pat:
             self._inferred_sync_pattern = None
             if self._pending_path_sync:
-                saved_base = _resolve_base_dir(
-                    self.settings.value("organize_base_dir", "", type=str).strip()
-                    or self.library_root
+                saved_base = resolve_effective_organize_base(
+                    self.settings.value("organize_base_dir", "", type=str).strip(),
+                    self.library_root,
                 )
                 for p in list(self._pending_path_sync):
                     r = self.model.row_for_path(p)
@@ -5376,7 +5413,7 @@ class MainWindow(QMainWindow):
         org_base = self.settings.value("organize_base_dir", "", type=str).strip()
         candidates = self._candidate_organize_patterns() if not org_pattern else DEFAULT_PATTERNS
         eff_pat = org_pattern or (self._inferred_sync_pattern or "")
-        eff_base = _resolve_base_dir(org_base) or _resolve_base_dir(self.library_root)
+        eff_base = resolve_effective_organize_base(org_base, self.library_root)
 
         for old_abs, new_trk in updated_pairs:
             old_trk = old_tracks_by_path.get(old_abs)
@@ -5424,6 +5461,10 @@ class MainWindow(QMainWindow):
             )
             return
         org_pattern = self.settings.value("organize_pattern", "", type=str).strip()
+        eff_base = resolve_effective_organize_base(
+            self.settings.value("organize_base_dir", "", type=str).strip(),
+            self.library_root,
+        )
         init_pat = self._inferred_sync_pattern if not org_pattern else None
         if init_pat:
             banner = (
@@ -5441,6 +5482,7 @@ class MainWindow(QMainWindow):
             library_root=self.library_root,
             warning_banner=banner,
             initial_pattern=init_pat,
+            initial_base_dir=eff_base,
             before_start_cb=self._release_player_if_affected,
             on_organized_cb=self._on_organize_finished,
             parent=self,

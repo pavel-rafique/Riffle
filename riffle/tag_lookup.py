@@ -541,8 +541,8 @@ class TagLookupRules:
 
         lines.extend(
             [
-                f"- Album Artist (Single-Composer Film/Drama/Game OST): {ost_single_desc}",
-                f"- Album Artist (Multi-Composer OST / Compilation): {ost_multi_desc}",
+                f"- Album Artist (Single-Composer Film/Drama/Game OST — ONE composer/music director composed ALL songs on the entire soundtrack album): {ost_single_desc}",
+                f"- Album Artist (Multi-Composer OST / Compilation — DIFFERENT tracks across the full soundtrack album have different composers, even if THIS single track has only 1 composer): {ost_multi_desc} IMPORTANT: For any soundtrack, verify the composers of the ENTIRE soundtrack album (not just this track), set `is_multi_composer_ost` to true/false accordingly, and list all composers across the album in `album_composers` (while keeping `composers` as THIS track's composer(s) only).",
                 f"- Album Artist (2-3 Artist Joint Album): {joint_desc}",
                 f"- Release Date: Always return BOTH `original_date` AND `release_date` (specific edition/remaster date if different). For `original_date`, ALWAYS use the original release date of the ALBUM the song belongs to (so all tracks on an album share the exact same date — do NOT use an earlier pre-release lead-single date); use the single release date ONLY if the song was released solely as a standalone single and never on an album. Use strict YYYY-MM-DD (or YYYY if month/day unknown). User prefers: {'Original Release Date' if self.date_source == 'original' else 'Remaster/Reissue Edition Date' if self.date_source == 'remaster' else 'Keep existing if valid'} in {'YYYY-MM-DD' if self.date_format == 'full' else 'YYYY only'} format.",
                 f"- Language: Use full English language names (e.g. '{self.bengali_name}', 'Hindi', 'English', 'Japanese', 'Korean', 'Instrumental'). For bilingual songs return multiple entries in `languages`.",
@@ -626,6 +626,7 @@ class LookupCandidate:
     album_artists: list[str] = field(default_factory=list)
     album: str = ""
     composers: list[str] = field(default_factory=list)
+    album_composers: list[str] = field(default_factory=list)
     genres: list[str] = field(default_factory=list)
     languages: list[str] = field(default_factory=list)
     original_date: str = ""
@@ -633,6 +634,7 @@ class LookupCandidate:
     edition_note: str = ""
     is_remaster: bool = False
     is_soundtrack: bool = False
+    is_multi_composer_ost: Optional[bool] = None
     soundtrack_kind: str = ""  # "film", "drama", "game", "anime", ""
     track_num: Optional[int] = None
     track_total: Optional[int] = None
@@ -978,27 +980,38 @@ def normalize_candidate_for_riffle(
             return _natural_join(clean)
         return "Various Artists"
 
+    album_composers: list[str] = []
+    for c in cand.album_composers:
+        album_composers.extend(_split_artist_string(c))
+    album_composers = _dedup_preserve(album_composers)
+
     if is_ost:
-        if len(composers) == 1:
-            if rules.ost_single_album_artist == "composer":
-                final_aa = composers[0]
-            elif rules.ost_single_album_artist == "various_artists":
-                final_aa = "Various Artists"
-            elif rules.ost_single_album_artist == "lead_artist":
-                final_aa = final_artists[0] if final_artists else composers[0]
-            else:
-                final_aa = source_aa or composers[0]
-        elif len(composers) > 1:
+        ost_composers = album_composers or composers
+        is_multi_ost = bool(
+            cand.is_multi_composer_ost is True
+            or len(album_composers) > 1
+            or len(composers) > 1
+        )
+        if is_multi_ost:
             if rules.ost_multi_album_artist == "various_artists":
                 final_aa = "Various Artists"
             elif rules.ost_multi_album_artist == "joint_3":
-                final_aa = _natural_join(composers) if len(composers) <= 3 else "Various Artists"
+                final_aa = _natural_join(ost_composers) if 2 <= len(ost_composers) <= 3 else "Various Artists"
             elif rules.ost_multi_album_artist == "semicolon":
-                final_aa = "; ".join(composers)
+                final_aa = "; ".join(ost_composers) if len(ost_composers) >= 2 else (source_aa or "Various Artists")
             elif rules.ost_multi_album_artist == "primary_composer":
-                final_aa = composers[0]
+                final_aa = ost_composers[0] if ost_composers else (source_aa or "Various Artists")
             else:
                 final_aa = source_aa or "Various Artists"
+        elif len(ost_composers) == 1:
+            if rules.ost_single_album_artist == "composer":
+                final_aa = ost_composers[0]
+            elif rules.ost_single_album_artist == "various_artists":
+                final_aa = "Various Artists"
+            elif rules.ost_single_album_artist == "lead_artist":
+                final_aa = final_artists[0] if final_artists else ost_composers[0]
+            else:
+                final_aa = source_aa or ost_composers[0]
         else:
             # OST without known composer
             if source_aa_parts and source_aa_parts[0].lower() != "various artists":
@@ -2006,6 +2019,9 @@ def _gemini_dict_to_candidate(item: dict[str, Any], sources: Sequence[str] = ())
     if sources:
         note_parts.append(f"Sources: {', '.join(sources[:3])}")
 
+    raw_multi_ost = item.get("is_multi_composer_ost")
+    is_multi_ost: Optional[bool] = raw_multi_ost if isinstance(raw_multi_ost, bool) else None
+
     return LookupCandidate(
         source="Gemini (Google Search)",
         score=round(conf, 1),
@@ -2016,6 +2032,7 @@ def _gemini_dict_to_candidate(item: dict[str, Any], sources: Sequence[str] = ())
         album_artists=_to_list(item.get("album_artists")),
         album=str(item.get("album") or "").strip(),
         composers=_to_list(item.get("composers") or item.get("composer")),
+        album_composers=_to_list(item.get("album_composers")),
         genres=_to_list(item.get("genres") or item.get("genre")),
         languages=_to_list(item.get("languages") or item.get("language")),
         original_date=str(item.get("original_date") or "").strip(),
@@ -2023,6 +2040,7 @@ def _gemini_dict_to_candidate(item: dict[str, Any], sources: Sequence[str] = ())
         edition_note=str(item.get("edition_note") or "").strip(),
         is_remaster=bool(item.get("is_remaster")),
         is_soundtrack=bool(item.get("is_soundtrack")),
+        is_multi_composer_ost=is_multi_ost,
         soundtrack_kind=str(item.get("soundtrack_kind") or "").strip(),
         track_num=_to_int(item.get("track_num")),
         track_total=_to_int(item.get("track_total")),
@@ -2073,7 +2091,8 @@ def search_gemini_track(
         '  "album_artist": "string",\n'
         '  "album_artists": ["album-level artist(s)"],\n'
         '  "album": "string",\n'
-        '  "composers": ["string"],\n'
+        '  "composers": ["composer(s) of THIS track"],\n'
+        '  "album_composers": ["all composers across the full soundtrack album if soundtrack, else []"],\n'
         '  "genres": ["string"],\n'
         '  "languages": ["string"],\n'
         '  "original_date": "YYYY-MM-DD or YYYY",\n'
@@ -2081,6 +2100,7 @@ def search_gemini_track(
         '  "edition_note": "string (e.g. 2011 Remaster or empty)",\n'
         '  "is_remaster": false,\n'
         '  "is_soundtrack": false,\n'
+        '  "is_multi_composer_ost": false,\n'
         '  "soundtrack_kind": "film | drama | game | anime | empty",\n'
         '  "track_num": null,\n'
         '  "track_total": null,\n'
@@ -2149,9 +2169,9 @@ def search_gemini_batch(
         + "\n\nTracks:\n"
         + "\n".join(lines)
         + "\n\nReturn ONLY a valid JSON array (1 object per track, matching `index` 1..N):\n"
-        '[{"index": 1, "title": "", "artists": [""], "album_artist": "", "album": "", "composers": [""], '
+        '[{"index": 1, "title": "", "artists": [""], "album_artist": "", "album": "", "composers": [""], "album_composers": [], '
         '"genres": [""], "languages": [""], "original_date": "YYYY-MM-DD", "release_date": "YYYY-MM-DD", '
-        '"edition_note": "", "is_remaster": false, "is_soundtrack": false, "soundtrack_kind": "", '
+        '"edition_note": "", "is_remaster": false, "is_soundtrack": false, "is_multi_composer_ost": false, "soundtrack_kind": "", '
         '"track_num": null, "track_total": null, "disc_num": null, "disc_total": null, "confidence": 95, "notes": ""}]'
     )
 
@@ -2211,9 +2231,9 @@ def search_gemini_album(
         "Tracks:\n"
         + "\n".join(lines)
         + "\n\nReturn ONLY valid JSON: an array of objects in the EXACT same order (1 object per track, matching `index` 1..N):\n"
-        '[{"index": 1, "title": "", "artists": [""], "album_artist": "", "album": "", "composers": [""], '
+        '[{"index": 1, "title": "", "artists": [""], "album_artist": "", "album": "", "composers": [""], "album_composers": [], '
         '"genres": [""], "languages": [""], "original_date": "YYYY-MM-DD", "release_date": "YYYY-MM-DD", '
-        '"edition_note": "", "is_remaster": false, "is_soundtrack": false, "soundtrack_kind": "", '
+        '"edition_note": "", "is_remaster": false, "is_soundtrack": false, "is_multi_composer_ost": false, "soundtrack_kind": "", '
         '"track_num": 1, "track_total": 10, "disc_num": 1, "disc_total": 1, "confidence": 95, "notes": ""}]'
     )
 
@@ -2279,6 +2299,7 @@ def _merge_candidates(primary: LookupCandidate, secondary: LookupCandidate, labe
         album_artists=primary.album_artists or secondary.album_artists,
         album=primary.album or secondary.album,
         composers=primary.composers or secondary.composers,
+        album_composers=primary.album_composers or secondary.album_composers,
         genres=primary.genres or secondary.genres,
         languages=primary.languages or secondary.languages,
         original_date=primary.original_date or secondary.original_date,
@@ -2286,6 +2307,11 @@ def _merge_candidates(primary: LookupCandidate, secondary: LookupCandidate, labe
         edition_note=primary.edition_note or secondary.edition_note,
         is_remaster=primary.is_remaster or secondary.is_remaster,
         is_soundtrack=primary.is_soundtrack or secondary.is_soundtrack,
+        is_multi_composer_ost=(
+            primary.is_multi_composer_ost
+            if primary.is_multi_composer_ost is not None
+            else secondary.is_multi_composer_ost
+        ),
         soundtrack_kind=primary.soundtrack_kind or secondary.soundtrack_kind,
         track_num=primary.track_num or secondary.track_num,
         track_total=primary.track_total or secondary.track_total,

@@ -509,6 +509,23 @@ def _is_path_inside_base(track_path: str, base_dir: str) -> bool:
         return False
 
 
+def resolve_effective_organize_base(organize_base_dir: str, library_root: str) -> str:
+    """Resolves the active Tag -> File base folder for path-sync & audit checks.
+
+    Uses `organize_base_dir` when `library_root` is empty (drag-and-drop only) or is
+    equal to / inside `organize_base_dir` (scanning a subfolder of the library).
+    Otherwise uses `library_root` so a stale/unrelated `organize_base_dir` never hides
+    mismatched paths in the currently scanned library.
+    """
+    org = _resolve_base_dir(organize_base_dir)
+    root = _resolve_base_dir(library_root)
+    if root and org:
+        if _is_path_inside_base(root, org):
+            return org
+        return root
+    return root or org
+
+
 def format_display_path(path: Path | str, base_dir: str = "") -> str:
     """Returns path relative to base_dir when inside it, else the full path string."""
     p_str = str(path)
@@ -704,10 +721,17 @@ def check_edited_track_path_sync(
     """
     pat = (organize_pattern or "").strip()
     if pat:
-        base = _resolve_base_dir(organize_base_dir) or _resolve_base_dir(library_root)
+        base = resolve_effective_organize_base(organize_base_dir, library_root)
         abs_pat = is_absolute_pattern(pat)
-        if not abs_pat and (not base or not _is_path_inside_base(new_track.abs_path, base)):
-            return False, None
+        if not abs_pat:
+            if not base:
+                return False, None
+            if not _is_path_inside_base(new_track.abs_path, base):
+                org_only = _resolve_base_dir(organize_base_dir)
+                if org_only and _is_path_inside_base(new_track.abs_path, org_only):
+                    base = org_only
+                else:
+                    return False, None
         new_ev = evaluate_pattern(pat, new_track, base_dir=base)
         if new_ev.error or new_ev.missing_tags or new_ev.dst is None:
             return False, None

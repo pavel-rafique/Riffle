@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.8.2 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.8.3 Main Window" width="960" />
 </p>
 
 ---
@@ -141,6 +141,7 @@ python3 -B main.py
 | `Alt+Enter` | Open **Properties & All Tags** on the **Properties** tab |
 | `Ctrl+E` | Open **Properties & All Tags** on the **All Tags** tab (`Alt+Left` / `Alt+Right` for Prev / Next song) |
 | `Ctrl+Shift+L` | Open **Online Auto-Tagger** (or **Auto-Tagger Rules & Gemini** when no song is selected) |
+| `Alt+L` | Open **Online Auto-Tagger** focused on the active column's tag field only |
 | `Ctrl+Shift+F` | Open **Find Duplicates** (metadata & SHA-256 duplicate finder) |
 | `Ctrl+Shift+K` | Open **Clean Folders** (safety-first junk & empty folder cleaner) |
 | `Ctrl+Shift+R` | Open **ReplayGain Scanner** |
@@ -151,10 +152,12 @@ python3 -B main.py
 | `Ctrl+Q` | **Clear All Filters** (resets search, filters, decades & isolation) |
 | `Ctrl+R` | **Refresh Filters** (unpin edited rows & re-apply active filters) |
 | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Multi-step Undo / Redo (up to 50 steps) |
-| `Space` | Play / Pause selected track in the built-in preview bar (Main list, Crate, or Duplicate Finder) |
+| `Space` | Play / Pause selected track in the built-in preview bar (Main list, Crate, Auto-Tagger, or Duplicate Finder) |
+| `Shift+Space` | Stop preview playback |
 | `Alt+Left` / `Alt+Right` | Play Previous / Next track |
 | `Ctrl+Left` / `Ctrl+Right` | Seek backward / forward 2 seconds |
 | `Ctrl+Shift+Left` / `Ctrl+Shift+Right` | Seek backward / forward 5 seconds |
+| `Ctrl+Up` / `Ctrl+Down` | Increase / decrease preview volume (±5%) |
 | `Drag unselected row` | Sweep-select multiple tracks in the main table |
 | `Ctrl+D` / `Drag selected row → Crate` | Add selected tracks to **The Crate** (in `Ctrl+Click` selection order) |
 | `Ctrl+M` | Show selected **Crate** song(s) in the main list (when Crate is focused) |

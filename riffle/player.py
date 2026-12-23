@@ -218,7 +218,7 @@ class PreviewPlayerBar(QFrame):
         self.stop_btn.setIcon(
             _theme_icon("media-playback-stop", QStyle.StandardPixmap.SP_MediaStop)
         )
-        self.stop_btn.setToolTip("Stop Playback")
+        self.stop_btn.setToolTip("Stop Playback (Shift+Space)")
         self.stop_btn.clicked.connect(self.stop_and_hide)
 
         self.track_label = ElidedLabel("")
@@ -272,6 +272,7 @@ class PreviewPlayerBar(QFrame):
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
         self.vol_slider.setRange(0, 100)
         self.vol_slider.setFixedWidth(56)
+        self.vol_slider.setToolTip("Preview Volume (Ctrl+Up / Ctrl+Down)")
         clamped_vol = max(0, min(100, initial_volume))
         self.vol_slider.setValue(clamped_vol)
         self.vol_slider.valueChanged.connect(self._on_volume_changed)
@@ -408,6 +409,15 @@ class PreviewPlayerBar(QFrame):
         if self.audio_output is not None:
             self.audio_output.setMuted(self._muted)
         self._update_volume_icon()
+
+    def adjust_volume(self, delta: int) -> int:
+        """Adjusts preview volume by delta (-100..+100), clamped to 0..100."""
+        new_vol = max(0, min(100, self.vol_slider.value() + int(delta)))
+        if new_vol != self.vol_slider.value():
+            self.vol_slider.setValue(new_vol)
+        elif self._muted and new_vol > 0:
+            self.toggle_mute()
+        return self.vol_slider.value()
 
     def _on_volume_changed(self, value: int):
         if self._muted and value > 0:

@@ -148,6 +148,7 @@ class TagToFileDialog(QDialog):
         library_root: str = "",
         warning_banner: str = "",
         initial_pattern: Optional[str] = None,
+        initial_base_dir: Optional[str] = None,
         before_start_cb: Optional[Callable[[list[Track]], None]] = None,
         on_organized_cb: Optional[
             Callable[[OrganizeResult, str, str, bool, list[str]], None]
@@ -198,7 +199,9 @@ class TagToFileDialog(QDialog):
         self.dest_edit = QLineEdit()
         self.dest_edit.setPlaceholderText("e.g. /home/pavel/Music/Library")
         saved_base = self.settings.value("organize_base_dir", "", type=str)
-        if saved_base:
+        if initial_base_dir and initial_base_dir.strip():
+            self.dest_edit.setText(initial_base_dir.strip())
+        elif saved_base:
             self.dest_edit.setText(saved_base)
         elif library_root:
             self.dest_edit.setText(library_root)

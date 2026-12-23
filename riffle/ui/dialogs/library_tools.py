@@ -854,6 +854,9 @@ class FindDuplicatesDialog(QDialog):
         QShortcut(QKeySequence(Qt.Key.Key_Space), self).activated.connect(
             self._toggle_or_preview_current_item
         )
+        QShortcut(QKeySequence("Shift+Space"), self).activated.connect(
+            self._stop_preview
+        )
         QShortcut(QKeySequence("Ctrl+Left"), self).activated.connect(
             lambda: self._seek_preview(-2000)
         )
@@ -865,6 +868,12 @@ class FindDuplicatesDialog(QDialog):
         )
         QShortcut(QKeySequence("Ctrl+Shift+Right"), self).activated.connect(
             lambda: self._seek_preview(5000)
+        )
+        QShortcut(QKeySequence("Ctrl+Up"), self).activated.connect(
+            lambda: self._adjust_preview_volume(5)
+        )
+        QShortcut(QKeySequence("Ctrl+Down"), self).activated.connect(
+            lambda: self._adjust_preview_volume(-5)
         )
 
         self._preview_sync_timer = QTimer(self)
@@ -1155,10 +1164,19 @@ class FindDuplicatesDialog(QDialog):
         if cur_trk is not None and cur_trk.abs_path not in self._trashed_paths:
             self._preview_current_item()
 
+    def _stop_preview(self):
+        if self._player_bar is not None:
+            self._player_bar.stop_and_hide()
+            self._sync_preview_bar()
+
     def _seek_preview(self, delta_ms: int):
         if self._player_bar is not None:
             if self._player_bar.seek_relative(delta_ms):
                 self._sync_preview_bar()
+
+    def _adjust_preview_volume(self, delta: int):
+        if self._player_bar is not None:
+            self._player_bar.adjust_volume(delta)
 
     def _on_dup_slider_pressed(self):
         self._dup_scrubbing = True
