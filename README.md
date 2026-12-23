@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.8.3 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.8.4 Main Window" width="960" />
 </p>
 
 ---
@@ -93,7 +93,7 @@ python3 -B main.py
 * **foobar2000-Accurate ReplayGain Scanner (`Ctrl+Shift+R`):** Uses `rsgain` (`libebur128`, strictly read-only) with automatic `ffmpeg ebur128` fallback. Supports **Albums (by tags)**, **Albums (by folders)**, **Single album**, and **Track gain only** at `-18 LUFS` (configurable), Sample Peak or 4× oversampled **True Peak**, **Skip already tagged**, in-place tag removal, optional sortable table columns, and full Undo/Redo.
 
 ### 3. Organizing, Duplicate Finding & Safe Cleanup
-* **Puddletag-Compatible `Tag → File` Organizer (`Ctrl+P` / `Ctrl+Shift+T`):** Rename files and folder trees from tags using formulas like `%albumartist%/%album%/$num(%track%,2) - %title% - $join(%artist%)` (supports `$if2()`, `$lower()`, `$replace()`, `'...'` literals, and optional `[...]` blocks). Includes separate **Library Folder** and **Naming Pattern** presets, clickable tag chips, live previews with relative/full path toggle, smart 2-level word-aware inline diff highlighting, a wrapped selected-row diff strip, smooth horizontal scrolling, live **`Tag → File (N)`** out-of-sync path badge & exit reminder guard, **Quick Tag → File** with inline diff confirmation (auto-pauses on missing tags or conflicts), companion file moves (`cover.jpg`, `.lrc`, `.cue`, `.log`), and empty-folder trash cleanup.
+* **Puddletag-Compatible `Tag → File` Organizer (`Ctrl+T` / `Ctrl+Shift+T`):** Rename files and folder trees from tags using formulas like `%albumartist%/%album%/$num(%track%,2) - %title% - $join(%artist%)` (supports `$if2()`, `$lower()`, `$replace()`, `'...'` literals, and optional `[...]` blocks). Includes separate **Library Folder** and **Naming Pattern** presets, clickable tag chips, live previews with relative/full path toggle, smart 2-level word-aware inline diff highlighting, a wrapped selected-row diff strip, smooth horizontal scrolling, live **`Tag → File (N)`** out-of-sync path badge & exit reminder guard, **Quick Tag → File** with inline diff confirmation (auto-pauses on missing tags or conflicts), companion file moves (`cover.jpg`, `.lrc`, `.cue`, `.log`), and empty-folder trash cleanup.
 * **4-Mode Duplicate Finder (`Ctrl+Shift+F`):** Detect duplicates by **Same Artist + Title (±3s)**, **Same Artist + Album + Title**, **Same Title (±3s)**, or 3-stage **Exact Identical Files (SHA-256)**. Features automatic **`★ Best`** quality badges, **Auto-Select Lower Quality**, built-in mini preview player, **Keep Only This Copy**, red `[Moved to Trash]` indicators, and live Undo/Redo inside the dialog.
 * **Safety-First Junk & Empty Folder Cleaner (`Ctrl+Shift+K`):** Finds **Empty Folders**, OS junk files (`.DS_Store`, `Thumbs.db`, `ehthumbs.db`, `._*`, `.tmp`, `.part`, `.crdownload` — never touching `.directory`, `desktop.ini`, `.desktop`, cover art, or lyrics), and optional **Orphan / Audio-less Folders**. Everything goes to **OS System Trash** with protected-root/symlink guards and full Undo/Redo.
 
@@ -141,12 +141,12 @@ python3 -B main.py
 | `Alt+Enter` | Open **Properties & All Tags** on the **Properties** tab |
 | `Ctrl+E` | Open **Properties & All Tags** on the **All Tags** tab (`Alt+Left` / `Alt+Right` for Prev / Next song) |
 | `Ctrl+Shift+L` | Open **Online Auto-Tagger** (or **Auto-Tagger Rules & Gemini** when no song is selected) |
-| `Alt+L` | Open **Online Auto-Tagger** focused on the active column's tag field only |
+| `Ctrl+L` | Open **Online Auto-Tagger** focused on the active column's tag field only |
 | `Ctrl+Shift+F` | Open **Find Duplicates** (metadata & SHA-256 duplicate finder) |
 | `Ctrl+Shift+K` | Open **Clean Folders** (safety-first junk & empty folder cleaner) |
 | `Ctrl+Shift+R` | Open **ReplayGain Scanner** |
-| `Ctrl+P` | Open **Tag → File** preview & naming pattern editor |
-| `Ctrl+Shift+T` | Run **Quick Tag → File** using saved pattern |
+| `Ctrl+T` | Run **Quick Tag → File** using saved pattern |
+| `Ctrl+Shift+T` | Open **Tag → File** preview & naming pattern editor |
 | `Ctrl+O` | **Open Containing Folder** for the selected song (Main list or Crate) |
 | `Ctrl+I` / `Ctrl+Shift+I` | **Isolate** songs matching the active cell's column & value / **Clear Isolation** |
 | `Ctrl+Q` | **Clear All Filters** (resets search, filters, decades & isolation) |

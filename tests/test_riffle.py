@@ -7427,6 +7427,181 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertTrue(settings.value("organize_show_full_paths", False, type=bool))
             dlg.close()
 
+    def test_tag_lookup_apply_current_button(self):
+        from riffle.tag_lookup import LookupCandidate, TrackLookupResult
+        from riffle.ui.dialogs.tag_lookup import TagLookupDialog
+
+        app = QApplication.instance() or QApplication([])
+        t1 = Track(
+            abs_path="/music/a.flac",
+            rel_path="a.flac",
+            title="Old A",
+            artist="Artist A",
+            album_artist="Artist A",
+            album="Album A",
+            composer="",
+            genre="",
+            language="",
+            comment="",
+            year=None,
+            raw_date="",
+            track_num=1,
+            disc_num=1,
+            fmt="FLAC",
+            is_lossless=True,
+            is_hires=False,
+            sample_rate=44100,
+            bit_depth=16,
+            bitrate=900,
+            duration=180.0,
+            size=1000,
+        )
+        t2 = dataclasses.replace(t1, abs_path="/music/b.flac", rel_path="b.flac", title="Old B")
+
+        # Hidden when only 1 song is open
+        dlg_single = TagLookupDialog([t1], auto_start=False)
+        self.assertTrue(dlg_single.apply_current_btn.isHidden())
+        dlg_single.close()
+
+        # Visible for multiple songs; applies only active row, stays on same row, keeps dialog open
+        applied_calls: list[tuple[str, dict[str, str]]] = []
+
+        def _fake_apply(trk: Track, changes: dict[str, str], _art):
+            applied_calls.append((trk.abs_path, dict(changes)))
+            updated = dataclasses.replace(
+                trk,
+                title=changes.get("title", trk.title),
+                raw_date=changes.get("date", trk.raw_date),
+                language=changes.get("language", trk.language),
+            )
+            return updated, None
+
+        dlg = TagLookupDialog([t1, t2], auto_start=False, apply_single_cb=_fake_apply)
+        self.assertFalse(dlg.apply_current_btn.isHidden())
+        c1 = LookupCandidate(
+            source="Gemini",
+            title="New A",
+            artists=["Artist A"],
+            album_artist="Artist A",
+            album="Album A",
+            original_date="2024-05-01",
+            languages=["English"],
+            score=95.0,
+        )
+        c2 = LookupCandidate(
+            source="Gemini",
+            title="New B",
+            artists=["Artist A"],
+            album_artist="Artist A",
+            album="Album A",
+            original_date="2024-05-02",
+            languages=["English"],
+            score=95.0,
+        )
+        dlg.apply_lookup_results([
+            TrackLookupResult(track=t1, query="a", candidates=[c1]),
+            TrackLookupResult(track=t2, query="b", candidates=[c2]),
+        ])
+        self.assertEqual(dlg._active_row, 0)
+        self.assertTrue(dlg.apply_current_btn.isEnabled())
+
+        dlg._on_apply_current()
+        self.assertEqual(len(applied_calls), 1)
+        self.assertEqual(applied_calls[0][0], "/music/a.flac")
+        self.assertEqual(applied_calls[0][1]["title"], "New A")
+        # Stays on same row (0), Current Value updated, top & diff checkboxes unchecked, button disabled
+        self.assertEqual(dlg._active_row, 0)
+        self.assertEqual(dlg.diff_table.item(0, 2).text(), "New A")
+        self.assertEqual(dlg.tracks_table.item(0, 3).text(), "✓ Applied")
+        self.assertFalse(dlg._track_enabled[0])
+        self.assertFalse(dlg._track_check_boxes[0].isChecked())
+        self.assertFalse(dlg._diff_check_boxes["title"].isChecked())
+        self.assertTrue(dlg._track_enabled[1])
+        self.assertTrue(dlg._track_check_boxes[1].isChecked())
+        self.assertFalse(dlg.apply_current_btn.isEnabled())
+        # Row 1 still pending and Apply Checked still enabled
+        self.assertTrue(dlg.apply_btn.isEnabled())
+        pending_tags, _ = dlg._compute_pending_changes()
+        self.assertNotIn("/music/a.flac", pending_tags)
+        self.assertIn("/music/b.flac", pending_tags)
+
+        # Switching to row 1 re-enables Apply Current
+        dlg.tracks_table.selectRow(1)
+        dlg.tracks_table.setCurrentCell(1, 1)
+        app.processEvents()
+        self.assertEqual(dlg._active_row, 1)
+        self.assertTrue(dlg.apply_current_btn.isEnabled())
+        dlg.close()
+
+    def test_tag_lookup_deep_search_source_mode(self):
+        from unittest.mock import patch
+        from riffle.tag_lookup import (
+            SOURCE_MODES,
+            TagLookupRules,
+            TagLookupWorker,
+            TrackLookupResult,
+        )
+        from riffle.ui.dialogs.tag_lookup import TagLookupDialog
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIn(("deep", "Deep Search"), SOURCE_MODES)
+        self.assertIn(("deep_gemini", "Deep Search (Gemini Only)"), SOURCE_MODES)
+
+        t1 = Track(
+            abs_path="/music/a.flac",
+            rel_path="a.flac",
+            title="Song A",
+            artist="Artist A",
+            album_artist="Artist A",
+            album="Album A",
+            composer="",
+            genre="",
+            language="",
+            comment="",
+            year=None,
+            raw_date="",
+            track_num=1,
+            disc_num=1,
+            fmt="FLAC",
+            is_lossless=True,
+            is_hires=False,
+            sample_rate=44100,
+            bit_depth=16,
+            bitrate=900,
+            duration=180.0,
+            size=1000,
+        )
+        t2 = dataclasses.replace(t1, abs_path="/music/b.flac", rel_path="b.flac", title="Song B")
+
+        dlg = TagLookupDialog([t1, t2], auto_start=False)
+        keys = [dlg.source_combo.itemData(i) for i in range(dlg.source_combo.count())]
+        self.assertIn("deep", keys)
+        self.assertIn("deep_gemini", keys)
+        dlg.close()
+
+        # TagLookupWorker with source="deep" / "deep_gemini" runs 1-by-1 lookup_single_track with force_deep=True
+        for mode_key in ("deep", "deep_gemini"):
+            calls: list[tuple[str, str, bool]] = []
+
+            def _fake_single(trk, source, rules, query_override="", force_deep=False, cancel_check=None):
+                calls.append((trk.abs_path, source, force_deep))
+                return TrackLookupResult(track=trk, query=trk.title, candidates=[])
+
+            worker = TagLookupWorker(
+                [t1, t2],
+                source=mode_key,
+                rules=TagLookupRules(gemini_api_key="test-key"),
+                mode="album",
+                force_deep=False,
+            )
+            with patch("riffle.tag_lookup.lookup_single_track", side_effect=_fake_single):
+                worker.run()
+
+            self.assertEqual(
+                calls,
+                [("/music/a.flac", mode_key, True), ("/music/b.flac", mode_key, True)],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

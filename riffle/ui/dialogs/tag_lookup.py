@@ -710,6 +710,12 @@ class TagLookupDialog(QDialog):
         auto_start: bool = True,
         play_track_cb: Optional[Callable[[Track], None]] = None,
         player_bar=None,
+        apply_single_cb: Optional[
+            Callable[
+                [Track, dict[str, str], Optional[ArtworkPayload]],
+                tuple[Optional[Track], Optional[str]],
+            ]
+        ] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -719,6 +725,9 @@ class TagLookupDialog(QDialog):
         self._focus_field: Optional[str] = focus_field  # e.g. "date", "composer", "cover_art", or None
         self._play_track_cb = play_track_cb
         self._player_bar = player_bar
+        self._apply_single_cb = apply_single_cb
+        self._applied_rows: set[int] = set()
+        self._lookup_active: bool = False
         self._worker: Optional[TagLookupWorker] = None
 
         # Per-track lookup state
@@ -726,6 +735,7 @@ class TagLookupDialog(QDialog):
             TrackLookupResult(track=t, query="") for t in self._tracks
         ]
         self._track_enabled: list[bool] = [True for _ in self._tracks]
+        self._track_check_boxes: list[QCheckBox] = []
         # Per-track proposed tag values & checked flags (track_idx -> {field: val/bool})
         self._proposed_values: dict[int, dict[str, str]] = {}
         self._field_checked: dict[int, dict[str, bool]] = {}
@@ -1112,6 +1122,17 @@ class TagLookupDialog(QDialog):
         self.cancel_lookup_btn.clicked.connect(self._cancel_lookup)
         foot.addWidget(self.cancel_lookup_btn)
 
+        self.apply_current_btn = QPushButton("Apply Current")
+        self.apply_current_btn.setToolTip(
+            "Apply only the currently selected song's checked changes immediately without closing this window."
+        )
+        self.apply_current_btn.setAutoDefault(False)
+        self.apply_current_btn.setDefault(False)
+        self.apply_current_btn.setEnabled(False)
+        self.apply_current_btn.setVisible(len(self._tracks) > 1)
+        self.apply_current_btn.clicked.connect(self._on_apply_current)
+        foot.addWidget(self.apply_current_btn)
+
         self.apply_btn = QPushButton("Apply Checked")
         self.apply_btn.setAutoDefault(False)
         self.apply_btn.setDefault(False)
@@ -1295,15 +1316,26 @@ class TagLookupDialog(QDialog):
 
     # ---- Initialization & Tables ----
 
+    def _set_track_enabled_ui(self, row: int, enabled: bool):
+        if 0 <= row < len(self._track_enabled):
+            self._track_enabled[row] = enabled
+        if 0 <= row < len(self._track_check_boxes):
+            chk = self._track_check_boxes[row]
+            chk.blockSignals(True)
+            chk.setChecked(enabled)
+            chk.blockSignals(False)
+
     def _populate_initial_tracks_table(self):
         if self.tracks_table is None:
             return
+        self._track_check_boxes = []
         self.tracks_table.setUpdatesEnabled(False)
         try:
             for row, trk in enumerate(self._tracks):
-                chk_w, _chk = _centered_checkbox_widget(
+                chk_w, chk = _centered_checkbox_widget(
                     True, lambda ch, r=row: self._on_track_enabled_toggled(r, ch)
                 )
+                self._track_check_boxes.append(chk)
                 self.tracks_table.setCellWidget(row, 0, chk_w)
                 disp = f"{trk.artist} — {trk.title}" if trk.artist and trk.title else Path(trk.abs_path).name
                 self.tracks_table.setItem(row, 1, QTableWidgetItem(disp))
@@ -1329,7 +1361,7 @@ class TagLookupDialog(QDialog):
         if self._settings is not None:
             self._settings.setValue("tag_lookup_source", source)
 
-        if source == "gemini" and not self._rules.gemini_api_key.strip():
+        if source in {"gemini", "deep_gemini"} and not self._rules.gemini_api_key.strip():
             ans = QMessageBox.question(
                 self,
                 "Gemini API Key Required",
@@ -1345,9 +1377,11 @@ class TagLookupDialog(QDialog):
         for res in self._results:
             res.error = ""
         self.run_btn.setText("Re-Run Lookup")
+        self._lookup_active = True
         self.run_btn.setEnabled(False)
         self.re_search_btn.setEnabled(False)
         self.deep_btn.setEnabled(False)
+        self.apply_current_btn.setEnabled(False)
         self.cancel_lookup_btn.setVisible(True)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, max(1, len(self._tracks)))
@@ -1389,9 +1423,11 @@ class TagLookupDialog(QDialog):
         trk = self._tracks[row]
         self._results[row].error = ""
         self._clear_notes()
+        self._lookup_active = True
         self.run_btn.setEnabled(False)
         self.re_search_btn.setEnabled(False)
         self.deep_btn.setEnabled(False)
+        self.apply_current_btn.setEnabled(False)
         self.cancel_lookup_btn.setVisible(True)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 1)
@@ -1418,9 +1454,13 @@ class TagLookupDialog(QDialog):
             return
         if results:
             row = getattr(self, "_single_target_row", self._active_row)
+            was_applied = row in self._applied_rows
             self._results[row] = results[0]
             self._user_edited_fields.pop(row, None)
             self._cover_payloads.pop(row, None)
+            self._applied_rows.discard(row)
+            if was_applied:
+                self._set_track_enabled_ui(row, True)
             self._recompute_row_from_candidate(row)
             self._update_top_row_ui(row)
             if row == self._active_row:
@@ -1439,9 +1479,13 @@ class TagLookupDialog(QDialog):
 
     def _on_worker_track_done(self, idx: int, res: TrackLookupResult):
         if 0 <= idx < len(self._results):
+            was_applied = idx in self._applied_rows
             self._results[idx] = res
             self._user_edited_fields.pop(idx, None)
             self._cover_payloads.pop(idx, None)
+            self._applied_rows.discard(idx)
+            if was_applied:
+                self._set_track_enabled_ui(idx, True)
             self._recompute_row_from_candidate(idx)
             self._update_top_row_ui(idx)
             if idx == self._active_row:
@@ -1456,6 +1500,7 @@ class TagLookupDialog(QDialog):
         self._update_summary()
 
     def _finish_worker_ui(self):
+        self._lookup_active = False
         self.run_btn.setEnabled(True)
         self.re_search_btn.setEnabled(True)
         self.deep_btn.setEnabled(True)
@@ -1467,9 +1512,13 @@ class TagLookupDialog(QDialog):
     def apply_lookup_results(self, results: list[TrackLookupResult]) -> None:
         """Applies pre-fetched TrackLookupResults directly (used by tests and programmatic callers)."""
         for idx, res in enumerate(results[: len(self._results)]):
+            was_applied = idx in self._applied_rows
             self._results[idx] = res
             self._user_edited_fields.pop(idx, None)
             self._cover_payloads.pop(idx, None)
+            self._applied_rows.discard(idx)
+            if was_applied:
+                self._set_track_enabled_ui(idx, True)
             self._recompute_row_from_candidate(idx)
             self._update_top_row_ui(idx)
         self._render_diff_for_active()
@@ -1540,13 +1589,23 @@ class TagLookupDialog(QDialog):
     def _update_top_row_ui(self, row: int):
         res = self._results[row]
         if self.tracks_table is not None:
+            trk = self._tracks[row]
+            disp = f"{trk.artist} — {trk.title}" if trk.artist and trk.title else Path(trk.abs_path).name
+            self.tracks_table.setItem(row, 1, QTableWidgetItem(disp))
             cand = res.active_candidate()
             norm = self._proposed_values.get(row, {})
+            row_diff, row_has_cover = self._compute_row_pending_changes(row)
             if cand is not None:
                 summary = f"{norm.get('artist') or '?'} — {norm.get('title') or '?'}"
                 if norm.get("date"):
                     summary += f" ({norm['date']})"
-                status = f"✓ {cand.score:.0f}%" if cand.score >= 75 else f"⚠ {cand.score:.0f}%"
+                if row in self._applied_rows and not row_diff and not row_has_cover:
+                    status = "✓ Applied"
+                else:
+                    status = f"✓ {cand.score:.0f}%" if cand.score >= 75 else f"⚠ {cand.score:.0f}%"
+            elif row in self._applied_rows and not row_diff and not row_has_cover:
+                summary = disp
+                status = "✓ Applied"
             elif res.error:
                 summary = f"Error: {res.error[:60]}"
                 status = "✗ Error"
@@ -1737,6 +1796,7 @@ class TagLookupDialog(QDialog):
         if 0 <= current_row < len(self._tracks):
             self._active_row = current_row
             self._render_diff_for_active()
+            self._update_summary()
 
     def _on_single_candidate_selected(self, current_row: int, *_args):
         res = self._results[0]
@@ -1756,9 +1816,13 @@ class TagLookupDialog(QDialog):
     def _on_track_candidate_changed(self, row: int, cand_idx: int):
         res = self._results[row]
         if 0 <= cand_idx < len(res.candidates):
+            was_applied = row in self._applied_rows
             res.selected_idx = cand_idx
             self._user_edited_fields.pop(row, None)
             self._cover_payloads.pop(row, None)
+            self._applied_rows.discard(row)
+            if was_applied:
+                self._set_track_enabled_ui(row, True)
             self._recompute_row_from_candidate(row)
             self._update_top_row_ui(row)
             if row == self._active_row:
@@ -1900,26 +1964,34 @@ class TagLookupDialog(QDialog):
 
     # ---- Summary & Apply ----
 
+    def _compute_row_pending_changes(self, row: int) -> tuple[dict[str, str], bool]:
+        if not (0 <= row < len(self._tracks)):
+            return {}, False
+        trk = self._tracks[row]
+        norm = self._proposed_values.get(row, {})
+        checks = self._field_checked.get(row, {})
+        row_diff: dict[str, str] = {}
+        for field_key, _label in TAG_LOOKUP_FIELDS:
+            if not checks.get(field_key, False):
+                continue
+            prop_val = norm.get(field_key, "")
+            cur_val = TrackTableModel._field_value_for_track(trk, field_key)
+            if prop_val != cur_val:
+                row_diff[field_key] = prop_val
+        cand = self._results[row].active_candidate()
+        has_cover = bool(self._cover_checked.get(row, False) and cand and cand.cover_url)
+        return row_diff, has_cover
+
     def _compute_pending_changes(self) -> tuple[dict[str, dict[str, str]], list[int]]:
         tag_changes: dict[str, dict[str, str]] = {}
         cover_rows: list[int] = []
         for row, trk in enumerate(self._tracks):
             if not self._track_enabled[row]:
                 continue
-            norm = self._proposed_values.get(row, {})
-            checks = self._field_checked.get(row, {})
-            row_diff: dict[str, str] = {}
-            for field_key, _label in TAG_LOOKUP_FIELDS:
-                if not checks.get(field_key, False):
-                    continue
-                prop_val = norm.get(field_key, "")
-                cur_val = TrackTableModel._field_value_for_track(trk, field_key)
-                if prop_val != cur_val:
-                    row_diff[field_key] = prop_val
+            row_diff, has_cover = self._compute_row_pending_changes(row)
             if row_diff:
                 tag_changes[trk.abs_path] = row_diff
-            cand = self._results[row].active_candidate()
-            if self._cover_checked.get(row, False) and cand and cand.cover_url:
+            if has_cover:
                 cover_rows.append(row)
         return tag_changes, cover_rows
 
@@ -1941,6 +2013,84 @@ class TagLookupDialog(QDialog):
                 f"Will update {' and '.join(parts)} across {len(affected)} song{'s' if len(affected) != 1 else ''}."
             )
             self.apply_btn.setEnabled(True)
+
+        if len(self._tracks) > 1:
+            cur_diff, cur_cover = self._compute_row_pending_changes(self._active_row)
+            self.apply_current_btn.setEnabled(
+                not self._lookup_active
+                and self._apply_single_cb is not None
+                and bool(cur_diff or cur_cover)
+            )
+
+    def _on_apply_current(self):
+        if self._lookup_active:
+            return
+        if self._apply_single_cb is None or not (0 <= self._active_row < len(self._tracks)):
+            return
+        row = self._active_row
+        trk = self._tracks[row]
+        row_diff, has_cover = self._compute_row_pending_changes(row)
+        if not row_diff and not has_cover:
+            return
+
+        payload: Optional[ArtworkPayload] = None
+        if has_cover:
+            cand = self._results[row].active_candidate()
+            if cand and cand.cover_url:
+                payload = self._cover_payloads.get(row)
+                if payload is None:
+                    self.summary_lbl.setText(f"Downloading cover art: {Path(trk.abs_path).name}...")
+                    QApplication.processEvents()
+                    try:
+                        payload = fetch_cover_art_payload(cand.cover_url)
+                        self._cover_payloads[row] = payload
+                    except Exception as exc:
+                        QMessageBox.warning(
+                            self,
+                            "Cover Download Failed",
+                            f"{Path(trk.abs_path).name}: {exc}",
+                        )
+                        payload = None
+
+        if not row_diff and payload is None:
+            self._update_summary()
+            return
+
+        self.apply_current_btn.setEnabled(False)
+        try:
+            updated_trk, err = self._apply_single_cb(trk, row_diff, payload)
+        except Exception as exc:
+            updated_trk, err = None, str(exc)
+
+        if err or updated_trk is None:
+            QMessageBox.warning(
+                self,
+                "Tag Save Failed",
+                err or f"Could not save changes for {Path(trk.abs_path).name}.",
+            )
+            self._update_summary()
+            return
+
+        self._tracks[row] = updated_trk
+        self._results[row].track = updated_trk
+        self._current_cover_cache.pop(updated_trk.abs_path, None)
+        checks = self._field_checked.setdefault(row, {})
+        norm = self._proposed_values.get(row, {})
+        for field_key, _label in TAG_LOOKUP_FIELDS:
+            if field_key in row_diff or (
+                checks.get(field_key, False)
+                and norm.get(field_key, "") == TrackTableModel._field_value_for_track(updated_trk, field_key)
+            ):
+                checks[field_key] = False
+        if payload is not None:
+            self._cover_checked[row] = False
+        self._applied_rows.add(row)
+        rem_diff, rem_cover = self._compute_row_pending_changes(row)
+        if not rem_diff and not rem_cover:
+            self._set_track_enabled_ui(row, False)
+        self._update_top_row_ui(row)
+        self._render_diff_for_active()
+        self._update_summary()
 
     def _on_apply(self):
         tag_changes, cover_rows = self._compute_pending_changes()

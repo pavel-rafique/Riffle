@@ -866,6 +866,23 @@ def atomic_set_track_artwork(
     )
 
 
+def atomic_update_track_tags_and_artwork(
+    track: Track,
+    changes: dict[str, str],
+    payload: Optional[ArtworkPayload],
+    library_root: Optional[Path] = None,
+) -> Track:
+    unknown = set(changes.keys()) - EDITABLE_TAG_FIELDS
+    if unknown:
+        raise ValueError(f"Unknown tag fields: {unknown}")
+
+    def _combined(audio):
+        _apply_tag_changes_to_audio(audio, changes)
+        _apply_artwork_to_audio(audio, payload)
+
+    return _atomic_mutate_track(track, _combined, library_root=library_root)
+
+
 class MetadataWriteWorker(QThread):
     """Runs batch or large-file atomic tag/artwork updates off the GUI thread."""
 

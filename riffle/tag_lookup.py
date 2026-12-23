@@ -56,6 +56,8 @@ TAG_LOOKUP_FIELD_LABELS: dict[str, str] = dict(TAG_LOOKUP_FIELDS)
 SOURCE_MODES: tuple[tuple[str, str], ...] = (
     ("hybrid", "Free DBs + Gemini Enhance"),
     ("gemini", "Gemini (Google Search)"),
+    ("deep", "Deep Search"),
+    ("deep_gemini", "Deep Search (Gemini Only)"),
     ("free_all", "Free DBs (MusicBrainz + iTunes + Deezer)"),
     ("musicbrainz", "MusicBrainz Only"),
     ("itunes", "iTunes Only"),
@@ -2335,6 +2337,13 @@ def lookup_single_track(
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> TrackLookupResult:
     """Looks up metadata candidates for a single track with multi-pass deep fallback."""
+    if source == "deep":
+        source = "hybrid" if rules.gemini_api_key.strip() else "free_all"
+        force_deep = True
+    elif source == "deep_gemini":
+        source = "gemini"
+        force_deep = True
+
     if query_override.strip():
         title_hint = query_override.strip()
         artist_hint = ""
@@ -2612,7 +2621,8 @@ class TagLookupWorker(QThread):
     def run(self):
         results: list[TrackLookupResult] = []
         try:
-            if self.mode == "album" and len(self.tracks) > 1:
+            eff_force_deep = self.force_deep or self.source in {"deep", "deep_gemini"}
+            if not eff_force_deep and self.mode == "album" and len(self.tracks) > 1:
                 results = lookup_album_tracks(
                     self.tracks,
                     source=self.source,
@@ -2623,7 +2633,12 @@ class TagLookupWorker(QThread):
                 )
                 for idx, res in enumerate(results):
                     self.track_done.emit(idx, res)
-            elif self.source == "gemini" and len(self.tracks) > 1 and not self.query_override.strip():
+            elif (
+                not eff_force_deep
+                and self.source == "gemini"
+                and len(self.tracks) > 1
+                and not self.query_override.strip()
+            ):
                 # Batch independent tracks in chunks of 8 to save free-tier RPM/RPD quota & cut latency
                 total = len(self.tracks)
                 chunk_size = 8
@@ -2660,7 +2675,7 @@ class TagLookupWorker(QThread):
                         source=self.source,
                         rules=self.rules,
                         query_override=q_ov,
-                        force_deep=self.force_deep,
+                        force_deep=eff_force_deep,
                         cancel_check=lambda: self._cancelled,
                     )
                     results.append(res)

@@ -190,6 +190,7 @@ from riffle.tag_editor import (
     atomic_apply_raw_tag_changes,
     atomic_set_track_artwork,
     atomic_update_track_tags,
+    atomic_update_track_tags_and_artwork,
     extract_track_artwork,
     prepare_artwork_payload,
     prepare_artwork_payload_from_bytes,
@@ -1086,8 +1087,8 @@ class MainWindow(QMainWindow):
             QToolButton.ToolButtonPopupMode.MenuButtonPopup
         )
         self._ttf_default_tooltip = (
-            "Quick Tag → File using your saved folder & pattern (Ctrl+Shift+T)\n"
-            "Click the arrow for Preview & Pattern editor (Ctrl+P)"
+            "Quick Tag → File using your saved folder & pattern (Ctrl+T)\n"
+            "Click the arrow for Preview & Pattern editor (Ctrl+Shift+T)"
         )
         self.tag_to_file_btn.setToolTip(self._ttf_default_tooltip)
         self.tag_to_file_btn.clicked.connect(self.run_quick_tag_to_file)
@@ -1109,7 +1110,7 @@ class MainWindow(QMainWindow):
         self.ttf_sync_sep = ttf_menu.addSeparator()
         self.ttf_sync_sep.setVisible(False)
 
-        self.ttf_preview_act = QAction("Preview && Edit Pattern...\tCtrl+P", ttf_menu)
+        self.ttf_preview_act = QAction("Preview && Edit Pattern...\tCtrl+Shift+T", ttf_menu)
         self.ttf_preview_act.setIcon(
             ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
         )
@@ -1349,7 +1350,7 @@ class MainWindow(QMainWindow):
         focus_cycle_shortcut.activated.connect(self.toggle_main_crate_focus)
         self._focus_cycle_shortcut = focus_cycle_shortcut
 
-        ttf_preview_shortcut = QShortcut(QKeySequence("Ctrl+P"), self)
+        ttf_preview_shortcut = QShortcut(QKeySequence("Ctrl+Shift+T"), self)
         ttf_preview_shortcut.activated.connect(lambda: self.open_tag_to_file_dialog())
 
         refresh_filters_shortcut = QShortcut(QKeySequence("Ctrl+R"), self)
@@ -1357,13 +1358,13 @@ class MainWindow(QMainWindow):
             lambda: self.refresh_filters() if self.refresh_filters_btn.isEnabled() else None
         )
 
-        ttf_quick_shortcut = QShortcut(QKeySequence("Ctrl+Shift+T"), self)
+        ttf_quick_shortcut = QShortcut(QKeySequence("Ctrl+T"), self)
         ttf_quick_shortcut.activated.connect(self.run_quick_tag_to_file)
 
         tag_lookup_shortcut = QShortcut(QKeySequence("Ctrl+Shift+L"), self)
         tag_lookup_shortcut.activated.connect(lambda: self.open_tag_lookup_dialog())
 
-        tag_lookup_col_shortcut = QShortcut(QKeySequence("Alt+L"), self.table)
+        tag_lookup_col_shortcut = QShortcut(QKeySequence("Ctrl+L"), self.table)
         tag_lookup_col_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         tag_lookup_col_shortcut.activated.connect(self.open_tag_lookup_for_current_column)
 
@@ -2384,7 +2385,7 @@ class MainWindow(QMainWindow):
             self.table.scrollToTop()
             if criteria.audit == "Path Out of Sync (Tag → File)" and not org_pattern:
                 self.statusBar().showMessage(
-                    "Set a naming pattern in Tag → File (Ctrl+P) first to audit mismatched paths.",
+                    "Set a naming pattern in Tag → File (Ctrl+Shift+T) first to audit mismatched paths.",
                     4500,
                 )
         self._update_refresh_filters_button()
@@ -3240,7 +3241,7 @@ class MainWindow(QMainWindow):
             autotag_menu = menu.addMenu("Auto-Tag Online")
             autotag_menu.setIcon(ui_icon("edit-find", QStyle.StandardPixmap.SP_BrowserReload))
             if ctx_field_key and ctx_field_key != "comment":
-                autotag_col_act = QAction(f"Auto-Tag {col_name} Only...\tAlt+L", self)
+                autotag_col_act = QAction(f"Auto-Tag {col_name} Only...\tCtrl+L", self)
                 autotag_col_act.triggered.connect(
                     lambda _chk=False, fk=ctx_field_key: self.open_tag_lookup_dialog(focus_field=fk)
                 )
@@ -3378,12 +3379,12 @@ class MainWindow(QMainWindow):
 
         org_menu = menu.addMenu("Organize && Playlist")
         org_menu.setIcon(make_move_icon())
-        ttf_quick_ctx = QAction("Tag → File (Quick)\tCtrl+Shift+T", self)
+        ttf_quick_ctx = QAction("Tag → File (Quick)\tCtrl+T", self)
         ttf_quick_ctx.setIcon(make_move_icon())
         ttf_quick_ctx.triggered.connect(self.run_quick_tag_to_file)
         org_menu.addAction(ttf_quick_ctx)
 
-        ttf_prev_ctx = QAction("Tag → File (Preview && Pattern)...\tCtrl+P", self)
+        ttf_prev_ctx = QAction("Tag → File (Preview && Pattern)...\tCtrl+Shift+T", self)
         ttf_prev_ctx.setIcon(
             ui_icon("document-edit", QStyle.StandardPixmap.SP_FileDialogDetailedView)
         )
@@ -3945,7 +3946,7 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def open_tag_lookup_for_current_column(self):
-        """Opens Online Auto-Tagger focused on the active main-table column's tag field (Alt+L)."""
+        """Opens Online Auto-Tagger focused on the active main-table column's tag field (Ctrl+L)."""
         idx = self.table.currentIndex()
         fk = TrackTableModel.COLUMN_TO_TAG_FIELD.get(idx.column()) if idx.isValid() else None
         if fk and any(k == fk for k, _ in TAG_LOOKUP_FIELDS):
@@ -3982,6 +3983,7 @@ class MainWindow(QMainWindow):
             auto_start=True,
             play_track_cb=self._play_track_in_preview,
             player_bar=self.player_bar,
+            apply_single_cb=self._apply_single_track_from_lookup,
             parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -3993,7 +3995,13 @@ class MainWindow(QMainWindow):
             return
 
         affected_paths = set(tag_changes.keys()) | set(art_changes.keys())
-        affected_tracks = [t for t in writable if t.abs_path in affected_paths]
+        affected_tracks: list[Track] = []
+        for t in writable:
+            if t.abs_path not in affected_paths:
+                continue
+            r = self.model.row_for_path(t.abs_path)
+            latest = self.model.track_at(r) if r is not None else None
+            affected_tracks.append(latest if latest is not None else t)
         if not affected_tracks:
             return
 
@@ -4003,6 +4011,100 @@ class MainWindow(QMainWindow):
             per_file_tag_changes=tag_changes or None,
             per_file_artwork=art_changes or None,
         )
+
+    def _apply_single_track_from_lookup(
+        self,
+        track: Track,
+        tag_changes: dict[str, str],
+        artwork_payload: Optional[ArtworkPayload],
+    ) -> tuple[Optional[Track], Optional[str]]:
+        """Atomically writes one song's Auto-Tagger edits immediately while keeping the dialog open."""
+        if self.meta_worker and self.meta_worker.isRunning():
+            return None, "Please wait for the current tag save to finish."
+        if not tag_changes and artwork_payload is None:
+            return track, None
+
+        self._release_player_if_affected([track])
+        lib_path = Path(self.library_root) if self.library_root else None
+
+        r = self.model.row_for_path(track.abs_path)
+        old_trk = self.model.track_at(r) if r is not None else track
+        if old_trk is None:
+            old_trk = track
+
+        before_tags: dict[str, dict[str, str]] = {}
+        after_tags: dict[str, dict[str, str]] = {}
+        if tag_changes:
+            before_tags[old_trk.abs_path] = {
+                fn: TrackTableModel._field_value_for_track(old_trk, fn) for fn in tag_changes
+            }
+            after_tags[old_trk.abs_path] = dict(tag_changes)
+
+        before_art: dict[str, Optional[ArtworkPayload]] = {}
+        after_art: dict[str, Optional[ArtworkPayload]] = {}
+        if artwork_payload is not None:
+            try:
+                before_art[old_trk.abs_path] = extract_track_artwork(old_trk.abs_path)
+            except Exception:
+                before_art[old_trk.abs_path] = None
+            after_art[old_trk.abs_path] = artwork_payload
+
+        cur_track = old_trk
+        try:
+            if tag_changes and artwork_payload is not None:
+                cur_track = atomic_update_track_tags_and_artwork(
+                    cur_track, tag_changes, artwork_payload, lib_path
+                )
+            elif tag_changes:
+                cur_track = atomic_update_track_tags(cur_track, tag_changes, lib_path)
+            elif artwork_payload is not None:
+                cur_track = atomic_set_track_artwork(cur_track, artwork_payload, lib_path)
+        except Exception as exc:
+            return None, f"{Path(old_trk.abs_path).name}: {exc}"
+
+        updated_pairs = [(old_trk.abs_path, cur_track)]
+        if after_tags and after_art:
+            self.model.record_session_tag_edits(before_tags, updated_pairs)
+            self._record_undo(
+                CompoundTagArtworkAction(
+                    label="Online Auto-Tagger (1 song)",
+                    before_tags=before_tags,
+                    after_tags=after_tags,
+                    before_art=before_art,
+                    after_art=after_art,
+                )
+            )
+        elif after_tags:
+            self.model.record_session_tag_edits(before_tags, updated_pairs)
+            self._record_undo(
+                TagEditAction(
+                    label="Online Auto-Tagger (1 song)",
+                    before_tags=before_tags,
+                    after_tags=after_tags,
+                )
+            )
+        elif after_art:
+            self._record_undo(
+                ArtworkEditAction(
+                    label="Online Auto-Tagger (1 song)",
+                    before_art=before_art,
+                    after_art=after_art,
+                )
+            )
+
+        self._pin_edited_tracks_if_filtered(updated_pairs)
+        self.model.apply_updated_tracks(updated_pairs)
+        self.crate_panel.apply_updated_tracks(updated_pairs)
+        if after_tags:
+            self._update_path_sync_after_tag_edits({old_trk.abs_path: old_trk}, updated_pairs)
+        self._refresh_filter_combos_from_model()
+        self.proxy.invalidate()
+        self.update_stats()
+        self._refresh_artwork_panel()
+        self.statusBar().showMessage(
+            f"Online Auto-Tagger: saved {Path(cur_track.abs_path).name}.", 3500
+        )
+        return cur_track, None
 
     def _make_progress_dialog(
         self,
