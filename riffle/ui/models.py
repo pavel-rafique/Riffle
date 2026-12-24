@@ -611,6 +611,7 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
         self._norm_composer = ""
         self._norm_comment = ""
         self._norm_isolate = ""
+        self._isolate_paths: set[str] = set()
         self._pinned_paths: set[str] = set()
         self._organize_base_dir = ""
         self._organize_pattern = ""
@@ -660,6 +661,11 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
         self._norm_composer = normalize_search_str(criteria.composer)
         self._norm_comment = normalize_search_str(criteria.comment)
         self._norm_isolate = normalize_search_str(criteria.isolate_value)
+        self._isolate_paths = (
+            set(criteria.isolate_value.splitlines())
+            if criteria.isolate_field == "paths"
+            else set()
+        )
         self.invalidateFilter()
 
     def _get_track_haystack(self, track: Track) -> tuple[str, str]:
@@ -909,6 +915,8 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
             return ("1" if track.has_cover else "0") == raw_val
         if field == "folder":
             return str(Path(track.abs_path).parent).replace("\\", "/").lower() == raw_val
+        if field == "paths":
+            return track.abs_path in self._isolate_paths
         return True
 
     @staticmethod

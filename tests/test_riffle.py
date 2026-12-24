@@ -7707,6 +7707,355 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
                 [("/music/a.flac", mode_key, True), ("/music/b.flac", mode_key, True)],
             )
 
+    def test_audio_quality_spectral_bitdepth_integrity_and_spectrogram(self):
+        import shutil
+        import subprocess
+        from riffle.quality import (
+            analyze_track_quality,
+            export_quality_report_csv,
+            export_quality_report_html,
+            render_spectrogram_png,
+        )
+        from riffle.scanner import read_track_metadata
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def _gen(args: list[str], out_path: Path):
+                subprocess.run(
+                    ["ffmpeg", "-nostdin", "-y", "-v", "error", *args, str(out_path)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=True,
+                )
+
+            # 1. Genuine 44.1 kHz / 16-bit full-band lossless FLAC
+            genuine_p = root / "genuine.flac"
+            _gen(
+                ["-f", "lavfi", "-i", "anoisesrc=color=white:r=44100:d=4:a=0.25", "-ac", "2", "-sample_fmt", "s16"],
+                genuine_p,
+            )
+            tr_gen = read_track_metadata(genuine_p, root)
+            res_gen = analyze_track_quality(tr_gen, scan_mode="full")
+            self.assertEqual(res_gen.verdict, "Genuine Lossless")
+            self.assertGreater(res_gen.cutoff_hz, 20500.0)
+            self.assertEqual(res_gen.integrity_status, "OK")
+            self.assertIsNotNone(res_gen.lufs_integrated)
+            self.assertIsNotNone(res_gen.dr_score)
+            self.assertGreater(len(res_gen.psd_freqs_hz), 40)
+
+            # 2. Fake lossless / Transcode (real 128 kbps MP3 transcoded into 44.1 kHz FLAC)
+            mp3_128 = root / "tmp128.mp3"
+            fake_tr_p = root / "transcode.flac"
+            _gen(["-i", str(genuine_p), "-c:a", "libmp3lame", "-b:a", "128k"], mp3_128)
+            _gen(["-i", str(mp3_128), "-sample_fmt", "s16"], fake_tr_p)
+            tr_fake = read_track_metadata(fake_tr_p, root)
+            res_fake = analyze_track_quality(tr_fake, scan_mode="fast")
+            self.assertEqual(res_fake.verdict, "Likely Transcode")
+            self.assertIn("transcode", res_fake.flags)
+            self.assertLess(res_fake.cutoff_hz, 17500.0)
+
+            # 3. Fake 24-bit (16-bit PCM zero-padded into 24-bit WAV)
+            src16 = root / "src16.wav"
+            fake24 = root / "fake24.wav"
+            _gen(
+                ["-f", "lavfi", "-i", "anoisesrc=color=white:r=44100:d=3:a=0.25", "-ac", "2", "-c:a", "pcm_s16le"],
+                src16,
+            )
+            _gen(["-i", str(src16), "-c:a", "pcm_s24le"], fake24)
+            tr_f24 = read_track_metadata(fake24, root)
+            res_f24 = analyze_track_quality(tr_f24, scan_mode="fast")
+            self.assertEqual(res_f24.effective_bit_depth, 16)
+            self.assertIn("fake_24bit", res_f24.flags)
+            self.assertEqual(res_f24.verdict, "Fake 24-bit")
+
+            # 4. Fake Hi-Res (44.1 kHz upsampled to 96 kHz / 24-bit FLAC with 22 kHz wall)
+            fake_hr = root / "fake_hires.flac"
+            _gen(
+                ["-i", str(src16), "-ar", "96000", "-sample_fmt", "s32"],
+                fake_hr,
+            )
+            tr_hr = read_track_metadata(fake_hr, root)
+            res_hr = analyze_track_quality(tr_hr, scan_mode="fast")
+            self.assertIn("fake_hires", res_hr.flags)
+            self.assertEqual(res_hr.verdict, "Fake Hi-Res")
+
+            # 5. Corrupt FLAC
+            corrupt_p = root / "corrupt.flac"
+            corrupt_p.write_bytes(b"fLaC" + b"\x00\xff\x12\x34" * 200)
+            tr_bad = Track(
+                abs_path=str(corrupt_p),
+                rel_path="corrupt.flac",
+                title="Corrupt",
+                artist="Test",
+                album_artist="",
+                album="",
+                composer="",
+                genre="",
+                language="",
+                comment="",
+                year=None,
+                raw_date="",
+                track_num=None,
+                disc_num=None,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                bitrate=0,
+                sample_rate=44100,
+                bit_depth=16,
+                duration=3,
+                size=corrupt_p.stat().st_size,
+            )
+            res_bad = analyze_track_quality(tr_bad, scan_mode="full")
+            self.assertEqual(res_bad.verdict, "Corrupt")
+            self.assertEqual(res_bad.integrity_status, "Corrupt")
+
+            # 6. Spectrogram PNG generation
+            png, nyq = render_spectrogram_png(str(genuine_p), width=400, height=200, sample_rate=44100)
+            self.assertTrue(png.startswith(b"\x89PNG"))
+            self.assertAlmostEqual(nyq, 22050.0, delta=10.0)
+
+            # 7. CSV & HTML Report Export
+            csv_p = root / "report.csv"
+            html_p = root / "report.html"
+            export_quality_report_csv([res_gen, res_fake, res_bad], str(csv_p))
+            export_quality_report_html([res_gen, res_fake, res_bad], str(html_p))
+            self.assertIn("Likely Transcode", csv_p.read_text(encoding="utf-8-sig"))
+            self.assertIn("Riffle Audio Quality Report", html_p.read_text(encoding="utf-8"))
+
+    def test_audio_quality_dialog_ui_filters_and_path_isolation(self):
+        from riffle.quality import AudioQualityResult
+        from riffle.ui.dialogs.quality import AudioQualityDialog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "qual.ini"), QSettings.Format.IniFormat)
+
+            t1 = Track(
+                abs_path=str(root / "good.flac"),
+                rel_path="good.flac",
+                title="Good Track",
+                artist="Artist A",
+                album_artist="Artist A",
+                album="Alb",
+                composer="",
+                genre="",
+                language="",
+                comment="",
+                year=2024,
+                raw_date="2024",
+                track_num=1,
+                disc_num=1,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                bitrate=900,
+                sample_rate=44100,
+                bit_depth=16,
+                duration=180,
+                size=10_000_000,
+            )
+            t2 = Track(
+                abs_path=str(root / "bad.flac"),
+                rel_path="bad.flac",
+                title="Fake Track",
+                artist="Artist B",
+                album_artist="Artist B",
+                album="Alb",
+                composer="",
+                genre="",
+                language="",
+                comment="",
+                year=2024,
+                raw_date="2024",
+                track_num=2,
+                disc_num=1,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                bitrate=900,
+                sample_rate=44100,
+                bit_depth=16,
+                duration=180,
+                size=10_000_000,
+            )
+
+            dlg = AudioQualityDialog(
+                selected_tracks=[t1, t2],
+                filtered_tracks=[t1, t2],
+                all_tracks=[t1, t2],
+                settings=settings,
+                auto_start=False,
+            )
+            r1 = AudioQualityResult(
+                abs_path=t1.abs_path,
+                title=t1.title,
+                artist=t1.artist,
+                album=t1.album,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                is_dsd=False,
+                sample_rate=44100,
+                bit_depth=16,
+                bitrate=900,
+                duration=180,
+                size=t1.size,
+                verdict="Genuine Lossless",
+                severity=0,
+                quality_score=100,
+                cutoff_hz=21800.0,
+                integrity_status="OK",
+            )
+            r2 = AudioQualityResult(
+                abs_path=t2.abs_path,
+                title=t2.title,
+                artist=t2.artist,
+                album=t2.album,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                is_dsd=False,
+                sample_rate=44100,
+                bit_depth=16,
+                bitrate=900,
+                duration=180,
+                size=t2.size,
+                verdict="Likely Transcode",
+                severity=4,
+                quality_score=55,
+                cutoff_hz=16000.0,
+                shelf_drop_db=28.0,
+                flags=["transcode"],
+                integrity_status="OK",
+            )
+            dlg._on_result_ready(r1)
+            dlg._on_result_ready(r2)
+            self.assertEqual(dlg.table.rowCount(), 2)
+
+            # Filter chips
+            dlg._set_filter("fake")
+            self.assertEqual(dlg.table.rowCount(), 1)
+            dlg._set_filter("clean")
+            self.assertEqual(dlg.table.rowCount(), 1)
+            dlg._set_filter("all")
+            self.assertEqual(dlg.table.rowCount(), 2)
+
+            # Check Issues checks only r2
+            dlg._check_all_problems()
+            self.assertEqual(dlg._checked_paths, {t2.abs_path})
+            dlg.close()
+
+            # MainWindow path isolation from Audio Quality Check
+            win = MainWindow(settings=settings)
+            win.model.set_tracks([t1, t2])
+            self.assertEqual(win.proxy.rowCount(), 2)
+            win._on_quality_isolate([t2.abs_path])
+            self.assertEqual(win.proxy.rowCount(), 1)
+            self.assertEqual(win._track_from_proxy_index(win.proxy.index(0, 0)).abs_path, t2.abs_path)
+            win.clear_isolation()
+            self.assertEqual(win.proxy.rowCount(), 2)
+            win.close()
+
+    def test_audio_quality_forensic_mdct_pattern_md5_and_null_test(self):
+        import shutil
+        import subprocess
+        from riffle.quality import (
+            analyze_lossy_frame_pattern,
+            analyze_track_quality,
+            run_null_test,
+        )
+        from riffle.scanner import read_track_metadata
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def _gen(args: list[str], out_path: Path):
+                subprocess.run(
+                    ["ffmpeg", "-nostdin", "-y", "-v", "error", *args, str(out_path)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=True,
+                )
+
+            gen = root / "gen.flac"
+            mp3 = root / "t192.mp3"
+            mp3f = root / "mp3_192.flac"
+            aac = root / "t256.m4a"
+            aacf = root / "aac_256.flac"
+
+            expr = (
+                "0.25*sin(2*PI*220*t)+0.15*sin(2*PI*660*t)+0.12*sin(2*PI*3500*t)"
+                "+0.08*random(0)*pow(sin(2*PI*2.3*t),8)"
+                "|0.25*sin(2*PI*277*t)+0.15*sin(2*PI*880*t)+0.12*sin(2*PI*4200*t)"
+                "+0.08*random(1)*pow(sin(2*PI*2.3*t+0.4),8)"
+            )
+            _gen(["-f", "lavfi", "-i", f"aevalsrc='{expr}':s=44100:d=14", "-sample_fmt", "s16"], gen)
+            _gen(["-i", str(gen), "-c:a", "libmp3lame", "-b:a", "192k"], mp3)
+            _gen(["-i", str(mp3), "-sample_fmt", "s16"], mp3f)
+            _gen(["-i", str(gen), "-c:a", "aac", "-b:a", "256k"], aac)
+            _gen(["-i", str(aac), "-sample_fmt", "s16"], aacf)
+
+            # 1. Forensic MDCT frame-pattern detection
+            c_gen, s_gen = analyze_lossy_frame_pattern(str(gen), 44100, 14)
+            self.assertEqual(c_gen, "")
+            self.assertLess(s_gen, 11.0)
+
+            c_mp3, s_mp3 = analyze_lossy_frame_pattern(str(mp3f), 44100, 14)
+            self.assertEqual(c_mp3, "MP3 (576-sample)")
+            self.assertGreaterEqual(s_mp3, 15.0)
+
+            c_aac, s_aac = analyze_lossy_frame_pattern(str(aacf), 44100, 14)
+            self.assertEqual(c_aac, "AAC (1024-sample)")
+            self.assertGreaterEqual(s_aac, 15.0)
+
+            # 2. FLAC MD5 hex & total_samples populated in Full Audit
+            res_gen = analyze_track_quality(read_track_metadata(gen, root), scan_mode="full")
+            self.assertEqual(len(res_gen.flac_md5), 32)
+            self.assertGreater(res_gen.total_samples, 500_000)
+
+            # 3. Null Test: identical vs lossy residual
+            nt_same = run_null_test(str(gen), str(gen), sr=44100)
+            self.assertTrue(nt_same.bit_identical)
+            self.assertEqual(nt_same.verdict, "Bit-Identical")
+            self.assertEqual(nt_same.offset_samples, 0)
+
+            nt_diff = run_null_test(str(gen), str(aacf), sr=44100)
+            self.assertFalse(nt_diff.bit_identical)
+            self.assertIn(nt_diff.verdict, ("Lossy / Subtle Difference", "Same Master (Level / EQ Shift)"))
+            self.assertTrue(nt_diff.diff_spec_png.startswith(b"\x89PNG"))
+
+            # 4. Abrupt truncation detection (11s loud sine with zero fade-out)
+            trunc_p = root / "abrupt.flac"
+            _gen(["-f", "lavfi", "-i", "sine=f=440:r=44100:d=11", "-af", "volume=4.0", "-ac", "2", "-sample_fmt", "s16"], trunc_p)
+            res_tr = analyze_track_quality(read_track_metadata(trunc_p, root), scan_mode="full")
+            self.assertTrue(res_tr.abrupt_ending)
+            self.assertIn("abrupt_ending", res_tr.flags)
+
+            # 5. Excessive trailing silence detection (2s tone + 11s silence)
+            sil_p = root / "long_silence.flac"
+            _gen(
+                [
+                    "-f", "lavfi", "-i", "sine=f=440:r=44100:d=2",
+                    "-af", "apad=pad_dur=11",
+                    "-ac", "2", "-sample_fmt", "s16",
+                ],
+                sil_p,
+            )
+            res_sil = analyze_track_quality(read_track_metadata(sil_p, root), scan_mode="full")
+            self.assertGreaterEqual(res_sil.trailing_silence_sec, 10.0)
+            self.assertIn("excessive_silence", res_sil.flags)
+
 
 if __name__ == "__main__":
     unittest.main()

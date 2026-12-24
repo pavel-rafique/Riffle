@@ -302,6 +302,7 @@ from riffle.ui.dialogs.playlists import (
     SpotifyFetchWorker,
     SpotifyImportDialog,
 )
+from riffle.ui.dialogs.quality import AudioQualityDialog
 from riffle.ui.dialogs.tags import (
     AllTagsDialog,
     GoogleSearchDialog,
@@ -1212,6 +1213,12 @@ class MainWindow(QMainWindow):
         )
         self.replaygain_act.triggered.connect(self.open_replaygain_dialog)
 
+        self.audio_quality_act = QAction("Audio Quality Check...\tCtrl+Shift+H", actions_menu)
+        self.audio_quality_act.setIcon(
+            ui_icon("view-statistics", QStyle.StandardPixmap.SP_ComputerIcon)
+        )
+        self.audio_quality_act.triggered.connect(lambda: self.open_audio_quality_dialog())
+
         self.find_dups_act = QAction("Find Duplicates...\tCtrl+Shift+F", actions_menu)
         self.find_dups_act.setIcon(
             ui_icon("edit-find", QStyle.StandardPixmap.SP_FileDialogContentsView)
@@ -1226,6 +1233,7 @@ class MainWindow(QMainWindow):
         actions_menu.addAction(self.tag_lookup_act)
         actions_menu.addAction(self.tag_lookup_rules_act)
         actions_menu.addAction(self.replaygain_act)
+        actions_menu.addAction(self.audio_quality_act)
         actions_menu.addAction(self.find_dups_act)
         actions_menu.addAction(self.clean_folders_act)
         actions_menu.addSeparator()
@@ -1392,6 +1400,9 @@ class MainWindow(QMainWindow):
 
         rg_shortcut = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
         rg_shortcut.activated.connect(self.open_replaygain_dialog)
+
+        quality_shortcut = QShortcut(QKeySequence("Ctrl+Shift+H"), self)
+        quality_shortcut.activated.connect(lambda: self.open_audio_quality_dialog())
 
         dups_shortcut = QShortcut(QKeySequence("Ctrl+Shift+F"), self)
         dups_shortcut.activated.connect(self.open_find_duplicates_dialog)
@@ -3313,6 +3324,13 @@ class MainWindow(QMainWindow):
             rg_ctx.triggered.connect(self.open_replaygain_dialog)
             menu.addAction(rg_ctx)
 
+            qual_ctx = QAction("Audio Quality Check / Spectrogram...\tCtrl+Shift+H", self)
+            qual_ctx.setIcon(
+                ui_icon("view-statistics", QStyle.StandardPixmap.SP_ComputerIcon)
+            )
+            qual_ctx.triggered.connect(lambda: self.open_audio_quality_dialog())
+            menu.addAction(qual_ctx)
+
         menu.addSeparator()
 
         # 4. Copy, Browser Search & Files
@@ -3832,6 +3850,98 @@ class MainWindow(QMainWindow):
             dlg.exec()
         finally:
             self._active_dup_dlg = None
+
+    def open_audio_quality_dialog(self, auto_start: Optional[bool] = None):
+        all_active = [
+            t for t in self.model.all_tracks() if not self.model.is_trashed(t.abs_path)
+        ]
+        if not all_active:
+            QMessageBox.information(
+                self,
+                "No Songs Loaded",
+                "Scan a folder or drop audio files into Riffle before running Audio Quality Check.",
+            )
+            return
+
+        selected_active = [
+            t for t in self.selected_tracks() if not self.model.is_trashed(t.abs_path)
+        ]
+        filtered_active: list[Track] = []
+        for r in range(self.proxy.rowCount()):
+            src_row = self.proxy.mapToSource(self.proxy.index(r, 0)).row()
+            t = self.model.track_at(src_row)
+            if t is not None and not self.model.is_trashed(t.abs_path):
+                filtered_active.append(t)
+
+        lib_path = Path(self.library_root) if self.library_root else None
+        dlg = AudioQualityDialog(
+            selected_tracks=selected_active,
+            filtered_tracks=filtered_active,
+            all_tracks=all_active,
+            settings=self.settings,
+            library_root=lib_path,
+            play_track_cb=self._play_track_in_preview,
+            stop_player_cb=self.player_bar.stop_and_hide,
+            release_player_cb=self._release_player_if_affected,
+            player_bar=self.player_bar,
+            auto_start=auto_start,
+            parent=self,
+        )
+        dlg.tracks_trashed.connect(self._on_quality_trashed)
+        dlg.isolate_requested.connect(self._on_quality_isolate)
+        dlg.add_to_crate_requested.connect(self._on_quality_add_to_crate)
+        dlg.exec()
+
+    def _on_quality_trashed(
+        self,
+        trashed_paths: list[str],
+        trashed_pairs: Optional[list[tuple[str, str]]] = None,
+        prune_empty: bool = False,
+        protected_roots: Optional[list[str]] = None,
+    ):
+        if not trashed_paths:
+            return
+        removed = set(trashed_paths)
+        self.model.mark_trashed_paths(removed)
+        self.crate_panel.remove_by_paths(removed)
+        if trashed_pairs:
+            self._record_undo(
+                TrashFilesAction(
+                    label=f"Move {len(trashed_pairs)} flagged track(s) to Trash",
+                    trashed_pairs=list(trashed_pairs),
+                    prune_empty=bool(prune_empty),
+                    protected_roots=list(protected_roots or []),
+                )
+            )
+        self.table.viewport().update()
+        self.update_stats()
+        self._refresh_artwork_panel()
+        self.statusBar().showMessage(
+            f"Moved {len(trashed_paths)} track(s) to System Trash (Ctrl+Z to restore).",
+            4000,
+        )
+
+    def _on_quality_isolate(self, paths: list[str]):
+        if not paths:
+            return
+        self._isolate_field = "paths"
+        self._isolate_value = "\n".join(sorted(set(paths)))
+        self._isolate_display = f"Audio Quality ({len(set(paths))} track(s))"
+        self._update_isolate_banner()
+        self.apply_filters()
+        self.statusBar().showMessage(
+            f"Isolated {self.proxy.rowCount()} track(s) from Audio Quality Check — Ctrl+Shift+I to clear.",
+            4000,
+        )
+
+    def _on_quality_add_to_crate(self, tracks: list[Track]):
+        if not tracks:
+            return
+        added, skipped = self.crate_panel.add_tracks(tracks)
+        msg = f"Added {added} track(s) to The Crate"
+        if skipped:
+            msg += f" ({skipped} already in Crate)"
+        self.statusBar().showMessage(msg, 3500)
 
     def _on_dups_trashed(
         self,
