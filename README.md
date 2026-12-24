@@ -5,7 +5,7 @@
 <h1 align="center">Riffle</h1>
 
 <p align="center">
-  <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, Tag → File organizer, Crate workbench, and cross-device playlist builder.</b>
+  <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, Audio Quality Check &amp; Spectrogram Analyzer, Tag → File organizer, Crate workbench, and cross-device playlist builder.</b>
 </p>
 
 <p align="center">
@@ -44,13 +44,10 @@
 
 ## Quick Start
 
-### Option 1: Standalone Downloads
-Check the **[GitHub Releases](https://github.com/pavel-rafique/Riffle/releases)** page for prebuilt packages as they are published.
-
-### Option 2: Run from Source (Linux, Windows, macOS)
+### Run from Source (Linux, Windows, macOS)
 
 **Requirements:** Python `3.10+`, `PyQt6 >= 6.4.0`, and `mutagen >= 1.46.0`.  
-*(Optional: install [`rsgain`](https://github.com/complexlogic/rsgain) or `ffmpeg` if you want to scan ReplayGain values inside Riffle.)*
+*(Optional: install `ffmpeg` (and `flac` for native MD5 verification) for **Audio Quality Check & Spectrogram Analyzer**, and [`rsgain`](https://github.com/complexlogic/rsgain) or `ffmpeg` for **ReplayGain** scanning.)*
 
 ```bash
 # 1. Clone the repository
@@ -216,6 +213,7 @@ Riffle/
 │   ├── tag_lookup.py        # Rules-driven Online Auto-Tagger (MusicBrainz, iTunes, Deezer & Gemini)
 │   └── undo.py              # Multi-step Undo/Redo command stack
 ├── scripts/
+│   ├── build_user_manual.py # Clickable PDF User Manual generator
 │   ├── install_desktop.sh   # Portable Linux .desktop launcher installer
 │   └── render_screenshots.py
 ├── tests/
