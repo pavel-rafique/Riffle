@@ -94,11 +94,12 @@ def build_manual_html() -> str:
         ("sec8", "8. Online Auto-Tagger, Tagging Rules & Gemini"),
         ("sec9", "9. Cover Artwork Editor"),
         ("sec10", "10. ReplayGain Scanner (foobar2000-Accurate)"),
-        ("sec11", "11. Tag → File Organizer, Formulas & Path-Sync Guard"),
-        ("sec12", "12. Duplicate Finder & Junk / Empty Folder Cleaner"),
-        ("sec13", "13. The Crate, Cross-Device Playlists & Spotify Converter"),
-        ("sec14", "14. Web Lookups, Safe File Operations & 50-Step Undo / Redo"),
-        ("sec15", "15. Complete Keyboard Shortcuts & Mouse Gestures Reference"),
+        ("sec11", "11. Audio Quality Check, Spectrogram & Null Test"),
+        ("sec12", "12. Tag → File Organizer, Formulas & Path-Sync Guard"),
+        ("sec13", "13. Duplicate Finder & Junk / Empty Folder Cleaner"),
+        ("sec14", "14. The Crate, Cross-Device Playlists & Spotify Converter"),
+        ("sec15", "15. Web Lookups, Safe File Operations & 50-Step Undo / Redo"),
+        ("sec16", "16. Complete Keyboard Shortcuts & Mouse Gestures Reference"),
     ]
     toc_left = "".join(
         f'<li><a class="toc-link" href="#{anchor}">{html.escape(label)}</a></li>'
@@ -468,7 +469,27 @@ def build_manual_html() -> str:
 </ul>
 
 <!-- ==================== SECTION 11 ==================== -->
-{_sec_h2("sec11", "11. Tag → File Organizer, Formulas & Path-Sync Guard")}
+{_sec_h2("sec11", "11. Audio Quality Check, Spectrogram & Null Test (Ctrl+Shift+H)")}
+<p>Open via <span class="kbd">Ctrl+Shift+H</span>, <b>Actions ▾ → Audio Quality Check...</b>, or by right-clicking any track(s) in the main list (<b>Audio Quality Check / Spectrogram...</b>). Works on every audio format Riffle supports (lossless PCM, DSD, and lossy) using <span class="code">ffmpeg</span> and optional <span class="code">flac -t</span> with zero extra Python packages.</p>
+
+<h3>5 Forensic Analysis Pillars</h3>
+<ul>
+  <li><b>Fake Lossless &amp; Upsampling Detection:</b> Analyzes 5 representative windows at native sample rate (up to 192 kHz) to measure effective frequency cutoff and brickwall shelf steepness — distinguishing genuine lossless/Hi-Res and vintage analog <i>Natural Roll-off</i> from <b>Likely Transcode</b> (lossy-in-lossless) and <b>Fake Hi-Res</b> (44.1/48 kHz upsampled to 88.2/96/192 kHz).</li>
+  <li><b>Forensic MDCT Frame-Pattern Detector:</b> Full-track coherent Goertzel DFT detects periodic <b>MP3 (576-sample)</b>, <b>AAC (1024-sample)</b>, and <b>Opus (960-sample @ 48 kHz)</b> block-boundary fingerprints — catching stealth 256–320 kbps transcodes even when there is no visible spectral cutoff.</li>
+  <li><b>True / Effective Bit-Depth Check:</b> Inspects raw 32-bit PCM LSBs to catch 16-bit audio zero-padded into 24/32-bit containers (<b>Fake 24-bit</b>).</li>
+  <li><b>Mastering &amp; Signal Diagnostics:</b> Single-pass EBU R128 + <span class="code">astats</span> + TT-DR analysis reports Dynamic Range (<b>DR1–DR20</b>), Crest Factor, RMS, Integrated LUFS &amp; LRA, 4× oversampled True Peak (<span class="code">dBTP</span>), Sample Peak, per-channel Peak/RMS/DR/Clipping (<span class="code">Ch 1</span> / <span class="code">Ch 2</span>), DC Offset, L/R Balance, Dual-Mono / Phase Correlation, total samples, abrupt mid-note truncation, and excessive leading/trailing silence (≥10 s).</li>
+  <li><b>Bit-Perfect Integrity &amp; Null Test:</b> Verifies FLAC streams and embedded 32-character MD5 checksums (<span class="code">flac -t</span>) and full-stream decode integrity across all formats. Click <b>Compare with Another File (Null Test)...</b> (or right-click → <b>Null Test Against ▸</b>) to sample-align two versions of a song, subtract <span class="code">A − B</span>, and inspect exact difference RMS/Peak/Correlation and the difference spectrogram.</li>
+</ul>
+
+<h3>Interactive Spectrogram, Workflow &amp; Actions</h3>
+<ul>
+  <li><b>Live Pre-Populated Table &amp; Auto-Start:</b> Tracks in the chosen scope load immediately as <span class="code">Ready</span>; toggle the remembered <b>Auto-start</b> checkbox beside <i>Filter results...</i> if you want scans to launch automatically on open. Each row updates live through <span class="code">Spectral...</span> → <span class="code">Bit-Depth...</span> → <span class="code">Mastering...</span> → <span class="code">Forensic...</span> → final verdict.</li>
+  <li><b>Interactive Spectrogram &amp; PSD Curve:</b> Switch between <b>Both (L+R)</b>, <b>Ch 1</b>, and <b>Ch 2</b>, choose from 6 palettes (<i>Magma, Intensity (Spek), Plasma, Fiery, Viridis, Cool</i>), toggle Linear/Log kHz, hover for live <span class="code">mm:ss.s | kHz</span> readouts, <b>Click</b> to Zoom full-size, <b>Ctrl+Click</b> (or right-click → <i>Play from Here</i>) to jump playback directly to that timestamp, or click <b>Save PNG</b>.</li>
+  <li><b>Full Transport &amp; Batch Actions:</b> Use <span class="kbd">Space</span>, <span class="kbd">Shift+Space</span>, <span class="kbd">Ctrl+Left/Right</span>, <span class="kbd">Ctrl+Up/Down</span>, and <span class="kbd">Alt+Left/Right</span> right inside the dialog. Filter by verdict chips, view batch <i>Avg DR · Avg LUFS</i>, then <b>Isolate Checked</b> in the main table, <b>Add Checked to Crate</b>, <b>Move Checked to Trash</b> (Undoable), or <b>Export Report</b> (HTML / CSV).</li>
+</ul>
+
+<!-- ==================== SECTION 12 ==================== -->
+{_sec_h2("sec12", "12. Tag → File Organizer, Formulas & Path-Sync Guard")}
 <p>Rename files and reorganize folder trees directly from your tags using Puddletag-compatible formulas:</p>
 <ul>
   <li><span class="kbd">Ctrl+Shift+T</span> — Open <b>Tag → File (Preview &amp; Pattern Editor)</b>.</li>
@@ -490,8 +511,8 @@ def build_manual_html() -> str:
   <li><b>Safe Extras:</b> Optionally move companion files (<span class="code">cover.jpg</span>, <span class="code">.lrc</span>, <span class="code">.cue</span>, <span class="code">.log</span>) with the album, delete empty folders to OS Trash, and undo the entire move with <span class="kbd">Ctrl+Z</span>.</li>
 </ul>
 
-<!-- ==================== SECTION 12 ==================== -->
-{_sec_h2("sec12", "12. Duplicate Finder & Junk / Empty Folder Cleaner")}
+<!-- ==================== SECTION 13 ==================== -->
+{_sec_h2("sec13", "13. Duplicate Finder & Junk / Empty Folder Cleaner")}
 
 <h3>4-Mode Duplicate Finder (<span class="kbd">Ctrl+Shift+F</span>)</h3>
 <ul>
@@ -506,8 +527,8 @@ def build_manual_html() -> str:
   <li>Protected-root and symlink guards prevent ever deleting your library root; everything moves to OS System Trash with full Undo/Redo.</li>
 </ul>
 
-<!-- ==================== SECTION 13 ==================== -->
-{_sec_h2("sec13", "13. The Crate, Cross-Device Playlists & Spotify Converter")}
+<!-- ==================== SECTION 14 ==================== -->
+{_sec_h2("sec14", "14. The Crate, Cross-Device Playlists & Spotify Converter")}
 <h3>The Crate Workbench</h3>
 <p>Click <b>Crate (N)</b> to open the right-hand staging panel. Collect tracks across different searches with <span class="kbd">Ctrl+D</span> or drag-and-drop, reorder them freely, toggle <b>Allow Duplicates in Crate</b>, check live total duration and file size, or drop any <span class="code">.m3u</span> / <span class="code">.m3u8</span> playlist straight into The Crate (even without scanning your library first — Riffle automatically resolves local files for foreign phone/DAP playlists).</p>
 
@@ -525,8 +546,8 @@ def build_manual_html() -> str:
 <h3>Spotify Playlist → Local <span class="code">.m3u8</span> Converter</h3>
 <p>Open from <b>Actions ▾ → Spotify Playlist to M3U8...</b>. Paste any public Spotify playlist URL (no API key needed for up to 100 tracks; optional API credentials for larger playlists) or load an Exportify <span class="code">.csv</span>. Riffle matches tracks against your local library using exact + fuzzy matching with lossless/hi-res tie-breaking, lets you swap candidates, send matches to <b>The Crate</b>, export <span class="code">.m3u8</span>, or export missing tracks (<span class="code">.txt</span> / <span class="code">.csv</span>).</p>
 
-<!-- ==================== SECTION 14 ==================== -->
-{_sec_h2("sec14", "14. Web Lookups, Safe File Operations & 50-Step Undo / Redo")}
+<!-- ==================== SECTION 15 ==================== -->
+{_sec_h2("sec15", "15. Web Lookups, Safe File Operations & 50-Step Undo / Redo")}
 <ul>
   <li><b>Custom Google Search (<span class="kbd">Ctrl+G</span> / <span class="kbd">Ctrl+Shift+G</span>):</b> Launch your browser with customizable <span class="code">%tag%</span> query templates and saved presets (e.g. searching original release dates, Discogs, or Wikipedia).</li>
   <li><b>Open Containing Folder (<span class="kbd">Ctrl+O</span>):</b> Reveals the selected song directly in your file manager (works from both Main List and Crate).</li>
@@ -535,9 +556,9 @@ def build_manual_html() -> str:
   <li><b>50-Step Undo / Redo History:</b> Click the arrow on the <b>Undo ▾</b> or <b>Redo ▾</b> toolbar buttons to inspect your history stack and step back or forward cleanly.</li>
 </ul>
 
-<!-- ==================== SECTION 15 ==================== -->
+<!-- ==================== SECTION 16 ==================== -->
 <div class="page-break"></div>
-{_sec_h2("sec15", "15. Complete Keyboard Shortcuts & Mouse Gestures Reference")}
+{_sec_h2("sec16", "16. Complete Keyboard Shortcuts & Mouse Gestures Reference")}
 <p>Press <span class="kbd">F1</span> anytime inside Riffle to open the live, searchable version of this cheatsheet.</p>
 {_shortcuts_html()}
 

@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.8.6 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.9.0 Main Window" width="960" />
 </p>
 
 ---
@@ -38,7 +38,7 @@
 * **Built for crate-digging:** Accent-tolerant instant search, 15+ filters (hi-res, DSD, bit depth, sample rate, missing tags/album artist/art/ReplayGain, suspected multi-artist), 1-keystroke column **Isolate (`Ctrl+I`)**, sticky edited rows, pixel-smooth horizontal scrolling, and a built-in inline audio preview player with a live ReplayGain toggle.
 * **Puddletag-compatible `Tag → File` organizer:** Rename and restructure folders from tags using familiar `%tag%` syntax, live Before → After previews with smart 2-level diff highlighting, automatic out-of-sync path reminders & exit guard, companion file moves (`cover.jpg`, `.lrc`, `.cue`), and empty-folder cleanup.
 * **Cross-device DAP playlists & Spotify matching:** Stage tracks in **The Crate**, save up to 100 custom device path prefixes (Android SD cards, FiiO/HiBy/Walkman DAPs, Windows drives), **repair broken `.m3u/.m3u8` paths** after re-tagging/moving, rewrite prefixes, or match a public Spotify playlist directly to your local lossless files.
-* **All-in-one library hygiene:** Includes a foobar2000-accurate **ReplayGain Scanner** (`rsgain` / `ffmpeg`), a 4-mode **Duplicate Finder** (metadata + exact SHA-256 with quality ranking), and a safety-first **Junk & Empty Folder Cleaner**.
+* **All-in-one audiophile quality & library hygiene:** Includes a 5-pillar **Audio Quality Check & Spectrogram Analyzer** (fake lossless/transcode & MP3/AAC/Opus MDCT frame-pattern forensics, fake Hi-Res & fake 24-bit detection, DR/LUFS/True Peak/per-channel clipping, FLAC MD5 integrity, interactive click-to-seek Spectrogram, and sample-aligned **Null Test**), a foobar2000-accurate **ReplayGain Scanner** (`rsgain` / `ffmpeg`), a 4-mode **Duplicate Finder** (metadata + exact SHA-256 with quality ranking), and a safety-first **Junk & Empty Folder Cleaner**.
 
 ---
 
@@ -91,6 +91,7 @@ python3 -B main.py
 * **Unified Properties & All Tags (`Alt+Enter` / `Ctrl+E`):** Two-tab inspector showing cover preview/dimensions, file info, technical audio specs (channels, FLAC MD5, ReplayGain), plus a format-aware **All Tags** editor with tag filtering, validated **Add Tag...**, `Alt+Left/Right` track stepping, and read-only protection for binary/artwork frames.
 * **Cover Artwork Panel:** Drag-and-drop image replacement, clipboard paste (`Ctrl+V`), set/remove/export actions, a clickable filter-bar thumbnail, and visual warnings for missing, low-res, or non-square art.
 * **foobar2000-Accurate ReplayGain Scanner (`Ctrl+Shift+R`):** Uses `rsgain` (`libebur128`, strictly read-only) with automatic `ffmpeg ebur128` fallback. Supports **Albums (by tags)**, **Albums (by folders)**, **Single album**, and **Track gain only** at `-18 LUFS` (configurable), Sample Peak or 4× oversampled **True Peak**, **Skip already tagged**, in-place tag removal, optional sortable table columns, and full Undo/Redo.
+* **Audiophile Audio Quality Check & Spectrogram Analyzer (`Ctrl+Shift+H`):** Works on every audio format Riffle supports (lossless PCM, DSD, and lossy) with zero extra Python dependencies (`ffmpeg` + optional `flac -t`). Combines 5 forensic pillars: **Fake Lossless & Upsampling Detection** (spectral brickwall cutoff vs natural vintage analog roll-off, plus **Fake Hi-Res** ultrasonic checks), **Forensic MDCT Frame-Pattern Detection** (detects stealth MP3 576-sample, AAC 1024-sample, and Opus 960-sample transcodes even without a spectral cutoff), **True Bit-Depth Inspection** (catches 16-bit zero-padded fake 24-bit files), **Mastering & Signal Diagnostics** (TT-DR score, Crest Factor, RMS, LUFS/LRA, 4× True Peak, per-channel Peak/RMS/DR/Clipping, Phase/Dual-Mono, abrupt truncation & excessive silence), and **Bit-Perfect Integrity** (FLAC MD5 hex + full-stream decode). Features a live-updating pre-populated results table, an interactive **Spectrogram** (`Both (L+R) | Ch 1 | Ch 2`, 6 palettes, `-120 dBFS → 0 dBFS` colorbar, live kHz crosshair, `Ctrl+Click` click-to-seek, Zoom & Save PNG), instant **Frequency Curve (PSD)**, sample-aligned **Null Test (`A − B`)**, batch `Avg DR · Avg LUFS`, `Isolate Checked`, `Add to Crate`, undoable `Move to Trash`, and HTML/CSV report export.
 
 ### 3. Organizing, Duplicate Finding & Safe Cleanup
 * **Puddletag-Compatible `Tag → File` Organizer (`Ctrl+T` / `Ctrl+Shift+T`):** Rename files and folder trees from tags using formulas like `%albumartist%/%album%/$num(%track%,2) - %title% - $join(%artist%)` (supports `$if2()`, `$lower()`, `$replace()`, `'...'` literals, and optional `[...]` blocks). Includes separate **Library Folder** and **Naming Pattern** presets, clickable tag chips, live previews with relative/full path toggle, smart 2-level word-aware inline diff highlighting, a wrapped selected-row diff strip, smooth horizontal scrolling, live **`Tag → File (N)`** out-of-sync path badge & exit reminder guard, **Quick Tag → File** with inline diff confirmation (auto-pauses on missing tags or conflicts), companion file moves (`cover.jpg`, `.lrc`, `.cue`, `.log`), and empty-folder trash cleanup.
@@ -143,6 +144,7 @@ python3 -B main.py
 | `Ctrl+Shift+L` | Open **Online Auto-Tagger** (or **Auto-Tagger Rules & Gemini** when no song is selected) |
 | `Ctrl+L` | Open **Online Auto-Tagger** focused on the active column's tag field only |
 | `Ctrl+Shift+F` | Open **Find Duplicates** (metadata & SHA-256 duplicate finder) |
+| `Ctrl+Shift+H` | Open **Audio Quality Check & Spectrogram Analyzer** (fake lossless, MDCT forensics, bit-depth, DR/LUFS, integrity & Null Test) |
 | `Ctrl+Shift+K` | Open **Clean Folders** (safety-first junk & empty folder cleaner) |
 | `Ctrl+Shift+R` | Open **ReplayGain Scanner** |
 | `Ctrl+T` | Run **Quick Tag → File** using saved pattern |
@@ -206,6 +208,7 @@ Riffle/
 │   ├── organizer.py         # Puddletag-compatible Tag -> File pattern engine & move/copy worker
 │   ├── player.py            # Built-in QtMultimedia audio preview bar (with live ReplayGain toggle)
 │   ├── playlist.py          # Cross-device .m3u/.m3u8 builder, sync updater, loader & path rewriter
+│   ├── quality.py           # Audiophile Quality Check, Spectrogram, Forensic MDCT & Null Test engine
 │   ├── replaygain.py        # Read-only rsgain (libebur128) & ffmpeg EBU R128 ReplayGain scanner
 │   ├── scanner.py           # Multi-format Mutagen metadata & audio spec reader
 │   ├── spotify.py           # Zero-dependency Spotify playlist & Exportify CSV matcher
