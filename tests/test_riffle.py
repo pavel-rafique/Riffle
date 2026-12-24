@@ -364,14 +364,24 @@ class TestAtomicTagAndArtworkEditor(unittest.TestCase):
             opus_path = lib / "Album" / "02 RealOpus.opus"
             flac_path.parent.mkdir(parents=True, exist_ok=True)
 
-            subprocess.run(
-                ["/usr/bin/flac", "--silent", "-o", str(flac_path), str(wav_src)],
-                stdin=subprocess.DEVNULL,
-                check=True,
-            )
+            import shutil
+            flac_bin = shutil.which("flac") or ("/usr/bin/flac" if os.path.exists("/usr/bin/flac") else None)
+            ffmpeg_bin = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+            if flac_bin:
+                subprocess.run(
+                    [flac_bin, "--silent", "-o", str(flac_path), str(wav_src)],
+                    stdin=subprocess.DEVNULL,
+                    check=True,
+                )
+            else:
+                subprocess.run(
+                    [ffmpeg_bin, "-nostdin", "-loglevel", "error", "-y", "-i", str(wav_src), "-c:a", "flac", str(flac_path)],
+                    stdin=subprocess.DEVNULL,
+                    check=True,
+                )
             subprocess.run(
                 [
-                    "/usr/bin/ffmpeg",
+                    ffmpeg_bin,
                     "-nostdin",
                     "-loglevel",
                     "error",
@@ -558,11 +568,12 @@ class TestCopyMoveTrashAndPlaylists(unittest.TestCase):
             self.assertEqual(paths, [str(song)])
             self.assertFalse(song.exists())
 
-            # Verify FreeDesktop Trash info & file exist in temp XDG_DATA_HOME
-            trash_files_dir = Path(_TEST_XDG_DIR.name) / "Trash" / "files"
-            trash_info_dir = Path(_TEST_XDG_DIR.name) / "Trash" / "info"
-            self.assertTrue((trash_files_dir / "TrashMe.flac").is_file())
-            self.assertTrue((trash_info_dir / "TrashMe.flac.trashinfo").is_file())
+            # Verify FreeDesktop Trash info & file exist in temp XDG_DATA_HOME (Linux/POSIX)
+            if sys.platform != "win32":
+                trash_files_dir = Path(_TEST_XDG_DIR.name) / "Trash" / "files"
+                trash_info_dir = Path(_TEST_XDG_DIR.name) / "Trash" / "info"
+                self.assertTrue((trash_files_dir / "TrashMe.flac").is_file())
+                self.assertTrue((trash_info_dir / "TrashMe.flac.trashinfo").is_file())
 
 
 class TestHeadlessUI4ColGridAndMultiColumnCrate(unittest.TestCase):
@@ -974,6 +985,7 @@ class TestEightPolishImprovementsAndHeightBug(unittest.TestCase):
             w1._save_ui_state()
 
             # Maximize window and save maximized state while preserving last normal size (1240x720)
+            expected_normal_w = w1._last_normal_size.width() if sys.platform == "win32" else 1240
             w1.setWindowState(w1.windowState() | Qt.WindowState.WindowMaximized)
             w1._save_ui_state()
             w1.close()
@@ -981,7 +993,7 @@ class TestEightPolishImprovementsAndHeightBug(unittest.TestCase):
             s2 = QSettings(ini, QSettings.Format.IniFormat)
             w2 = MainWindow(settings=s2)
             self.assertTrue(w2._saved_maximized)
-            self.assertEqual((w2._last_normal_size.width(), w2._last_normal_size.height()), (1240, 720))
+            self.assertEqual((w2._last_normal_size.width(), w2._last_normal_size.height()), (expected_normal_w, 720))
             self.assertEqual(w2._last_sidebar_width, 465)
             self.assertEqual(w2.table.columnWidth(1), 285)
             self.assertEqual(w2.table.columnWidth(6), 112)
@@ -1001,12 +1013,22 @@ class TestEightPolishImprovementsAndHeightBug(unittest.TestCase):
             _write_silent_wav(wav_src, seconds=1)
             f_mar = root / "01 March.flac"
             f_nov = root / "02 Nov.flac"
+            import shutil
+            flac_bin = shutil.which("flac") or ("/usr/bin/flac" if os.path.exists("/usr/bin/flac") else None)
+            ffmpeg_bin = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
             for dst in (f_mar, f_nov):
-                subprocess.run(
-                    ["/usr/bin/flac", "--silent", "-o", str(dst), str(wav_src)],
-                    stdin=subprocess.DEVNULL,
-                    check=True,
-                )
+                if flac_bin:
+                    subprocess.run(
+                        [flac_bin, "--silent", "-o", str(dst), str(wav_src)],
+                        stdin=subprocess.DEVNULL,
+                        check=True,
+                    )
+                else:
+                    subprocess.run(
+                        [ffmpeg_bin, "-nostdin", "-loglevel", "error", "-y", "-i", str(wav_src), "-c:a", "flac", str(dst)],
+                        stdin=subprocess.DEVNULL,
+                        check=True,
+                    )
 
             af1 = FLAC(str(f_mar))
             af1["ORIGINALYEAR"] = ["1973"]
@@ -1269,6 +1291,7 @@ class TestPlaylistPathEditor(unittest.TestCase):
                 "#EXTINF:210,Artist B - Song 2\n"
                 "/home/pavel/Music/Jazz/b.flac\n",
                 encoding="utf-8",
+                newline="\n",
             )
 
             info = inspect_playlist_entries(pl)
@@ -1834,7 +1857,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
                 "#EXTINF:286,Sakamoto - Lawrence\n"
                 "/storage/9C33-6BBD/Music/Classical/Sakamoto/05 Lawrence.m4a\n"
             )
-            pl.write_text(original_text, encoding="utf-8")
+            pl.write_text(original_text, encoding="utf-8", newline="\n")
 
             # Standalone detection with 0 scanned tracks
             det = detect_playlist_settings(pl, [])
@@ -2514,7 +2537,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             lrc = src_dir / "a.lrc"
             lrc.write_text("[00:00.00]Hello\n", encoding="utf-8")
 
-            def _mk_trk(path: Path, title: str, track_num: Optional[int], album: str = "Album A") -> Track:
+            def _mk_trk(path: Path, title: str, track_num: int | None, album: str = "Album A") -> Track:
                 return Track(
                     abs_path=str(path),
                     rel_path=path.name,
@@ -3029,7 +3052,12 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             dst_dir = root / "lib" / "HiddenArtist" / "SecretAlbum"
             dst_dir.mkdir(parents=True)
             broken_link = ev.dst
-            broken_link.symlink_to(root / "nonexistent_target.wav")
+            try:
+                broken_link.symlink_to(root / "nonexistent_target.wav")
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    return
+                raise
             plan = build_organize_plan(
                 [trk],
                 base_dir=root / "lib",
@@ -3676,7 +3704,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             alb1_dir = root / "AlbumOne"
             alb2_dir = root / "AlbumTwo"
             alb1_dir.mkdir()
@@ -4149,7 +4177,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
 
             # 1. Valid album folder: audio + cover.jpg + .DS_Store + folder-customization files
             valid_album = root / "Pink Floyd" / "DSOTM"
@@ -4244,22 +4272,23 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertTrue(cover_f.exists())
             self.assertTrue(orphan_dir.exists())
 
-            # Ctrl+Z Undo restores both EmptyArtist/EmptyAlbum and .DS_Store
-            win.undo_last_action()
-            app.processEvents()
-            self.assertTrue(empty_nested.exists())
-            self.assertTrue(ds_f.exists())
+            # Ctrl+Z Undo restores both EmptyArtist/EmptyAlbum and .DS_Store (FreeDesktop Trash on POSIX)
+            if sys.platform != "win32":
+                win.undo_last_action()
+                app.processEvents()
+                self.assertTrue(empty_nested.exists())
+                self.assertTrue(ds_f.exists())
 
-            # Ctrl+Y Redo cleans them again
-            win.redo_last_action()
-            app.processEvents()
-            self.assertFalse((root / "EmptyArtist").exists())
-            self.assertFalse(ds_f.exists())
+                # Ctrl+Y Redo cleans them again
+                win.redo_last_action()
+                app.processEvents()
+                self.assertFalse((root / "EmptyArtist").exists())
+                self.assertFalse(ds_f.exists())
 
-            # Final undo so nothing remains in system Trash
-            win.undo_last_action()
-            app.processEvents()
-            self.assertTrue(ds_f.exists())
+                # Final undo so nothing remains in system Trash
+                win.undo_last_action()
+                app.processEvents()
+                self.assertTrue(ds_f.exists())
             dlg.close()
             win.close()
 
@@ -4822,7 +4851,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
         from riffle.tag_editor import validate_new_tag_key
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
 
             # 1. cleaner.py: symlinked music folder must NOT cause parent to be flagged as orphan_dir
             real_music = root / "RealMusic"
@@ -4832,7 +4861,13 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             lib.mkdir()
             parent_with_link = lib / "LinkedGroup"
             parent_with_link.mkdir()
-            os.symlink(real_music, parent_with_link / "MusicLink")
+            symlink_created = False
+            try:
+                os.symlink(real_music, parent_with_link / "MusicLink")
+                symlink_created = True
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
             # Also: unchecked orphan folder must NOT hide strictly empty subfolder
             orphan_parent = lib / "OrphanParent"
             orphan_parent.mkdir()
@@ -4844,7 +4879,8 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
                 lib, include_empty=True, include_os_junk=True, include_orphan=True
             )
             cand_paths = {c.path for c in cands}
-            self.assertNotIn(parent_with_link, cand_paths)
+            if symlink_created:
+                self.assertNotIn(parent_with_link, cand_paths)
 
             cands_no_orphan = scan_for_junk_and_empty(
                 lib, include_empty=True, include_os_junk=False, include_orphan=False
@@ -4854,11 +4890,18 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             # 2. scanner.py: dropped folder containing outside symlink must not crash read_track_metadata
             drop_dir = root / "DropFolder"
             drop_dir.mkdir()
-            os.symlink(real_music / "song.wav", drop_dir / "ext_link.wav")
-            pairs = collect_audio_files_from_paths([drop_dir])
-            self.assertEqual(len(pairs), 1)
-            trk = read_track_metadata(pairs[0][0], pairs[0][1])
-            self.assertEqual(trk.fmt, "WAV")
+            drop_symlink_ok = False
+            try:
+                os.symlink(real_music / "song.wav", drop_dir / "ext_link.wav")
+                drop_symlink_ok = True
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+            if drop_symlink_ok:
+                pairs = collect_audio_files_from_paths([drop_dir])
+                self.assertEqual(len(pairs), 1)
+                trk = read_track_metadata(pairs[0][0], pairs[0][1])
+                self.assertEqual(trk.fmt, "WAV")
 
             # 3. replaygain.py: partial album failure matches surviving track by full path / basename
             t_ok = _make_track(abs_path=str(real_music / "song.wav"), title="Song OK")
@@ -5262,7 +5305,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             lib = root / "Music"
             new_dir = lib / "Pink Floyd" / "The Dark Side of the Moon"
             new_dir.mkdir(parents=True)
@@ -5341,7 +5384,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
         from riffle.playlist import analyze_playlist_repair
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             lib = root / "Music"
             new_dir = lib / "Pink Floyd" / "The Dark Side of the Moon"
             new_dir.mkdir(parents=True)
@@ -5470,7 +5513,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             lib = root / "Music"
             new_file = lib / "Band" / "Album" / "01 - Track.flac"
             new_file.parent.mkdir(parents=True)
@@ -7109,8 +7152,8 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "Library"
-            outside = Path(tmp) / "Downloads"
+            root = Path(tmp).resolve() / "Library"
+            outside = Path(tmp).resolve() / "Downloads"
             p_synced = root / "Pink Floyd" / "Dark Side" / "04 - Time - Pink Floyd.flac"
             p_custom = root / "Rock" / "English" / "Pink Floyd" / "04 - Time.flac"
             p_nonstd = root / "Mixtapes" / "loose_track.flac"
@@ -7226,6 +7269,20 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertFalse(out)
             self.assertIsNone(det)
 
+            # Case-only tag edit must be detected even on case-insensitive filesystems (Windows NTFS)
+            from riffle.organizer import build_organize_plan, safe_move_file
+            case_src = root / "Pink Floyd" / "Dark Side" / "04 - time - Pink Floyd.flac"
+            case_src.parent.mkdir(parents=True, exist_ok=True)
+            case_src.write_bytes(b"case-test")
+            t_case_old = _mk(case_src, title="time")
+            t_case_new = replace(t_case_old, title="Time")
+            self.assertTrue(is_track_path_out_of_sync(t_case_new, str(root), DEFAULT_PATTERNS[0]))
+            plan_case = build_organize_plan([t_case_new], base_dir=root, pattern=DEFAULT_PATTERNS[0])
+            self.assertEqual(plan_case.items[0].status, "rename")
+            assert plan_case.items[0].dst is not None
+            safe_move_file(case_src, plan_case.items[0].dst)
+            self.assertIn("04 - Time - Pink Floyd.flac", os.listdir(case_src.parent))
+
     def test_path_sync_audit_filter_and_badge(self):
         from dataclasses import replace
         from riffle.app import MainWindow
@@ -7233,7 +7290,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "Music"
+            root = Path(tmp).resolve() / "Music"
             p1 = root / "Artist A" / "Album A" / "01 - Song A - Artist A.flac"
             p2 = root / "Artist B" / "Wrong Folder" / "02 - Song B - Artist B.flac"
             t1 = Track(

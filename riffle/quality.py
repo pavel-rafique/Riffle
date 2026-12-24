@@ -81,12 +81,31 @@ COLORMAPS = [
 ]
 
 
+def _find_quality_binary(name: str) -> Optional[str]:
+    """Find ffmpeg/ffprobe/flac in bundled bin/ (portable/PyInstaller) or system PATH."""
+    exe_name = f"{name}.exe" if sys.platform == "win32" else name
+    search_roots: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            search_roots.append(Path(meipass))
+        search_roots.append(Path(sys.executable).resolve().parent)
+    else:
+        search_roots.append(Path(__file__).resolve().parent.parent)
+
+    for root in search_roots:
+        for candidate in (root / "bin" / exe_name, root / exe_name):
+            if candidate.is_file():
+                return str(candidate)
+    return shutil.which(name)
+
+
 def detect_quality_engines() -> dict[str, bool]:
     """Return availability of external CLI tools used by the quality engine."""
     return {
-        "ffmpeg": bool(shutil.which("ffmpeg")),
-        "ffprobe": bool(shutil.which("ffprobe")),
-        "flac": bool(shutil.which("flac")),
+        "ffmpeg": bool(_find_quality_binary("ffmpeg")),
+        "ffprobe": bool(_find_quality_binary("ffprobe")),
+        "flac": bool(_find_quality_binary("flac")),
     }
 
 
@@ -238,8 +257,9 @@ def _extract_pcm_window(
     sample_rate: int,
 ) -> list[float]:
     """Decode a mono float32 PCM window at native (or capped) sample rate."""
+    ffmpeg_bin = _find_quality_binary("ffmpeg") or "ffmpeg"
     cmd = [
-        "ffmpeg",
+        ffmpeg_bin,
         "-nostdin",
         "-v",
         "error",
@@ -482,8 +502,9 @@ def analyze_effective_bit_depth(
 
     # Sample up to 6 seconds from the middle of the track as raw s32le
     start_sec = max(0.0, (duration * 0.35) if duration > 10 else 0.0)
+    ffmpeg_bin = _find_quality_binary("ffmpeg") or "ffmpeg"
     cmd = [
-        "ffmpeg",
+        ffmpeg_bin,
         "-nostdin",
         "-v",
         "error",
@@ -712,11 +733,12 @@ def _compute_dr_and_phase_from_pcm(raw_pcm: bytes, sr: int = 11025) -> dict[str,
 
 def _check_flac_native_integrity(file_path: str) -> tuple[str, str]:
     """Run ``flac -t --silent`` for bit-perfect frame + MD5 verification."""
-    if not shutil.which("flac"):
+    flac_bin = _find_quality_binary("flac")
+    if not flac_bin:
         return "", ""
     try:
         proc = subprocess.run(
-            ["flac", "-t", "--silent", file_path],
+            [flac_bin, "-t", "--silent", file_path],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -789,7 +811,7 @@ def analyze_mastering_and_integrity(
         pass
 
     # Optional native FLAC MD5 check
-    if fmt.upper() == "FLAC" and shutil.which("flac"):
+    if fmt.upper() == "FLAC" and _find_quality_binary("flac"):
         f_status, f_err = _check_flac_native_integrity(file_path)
         if f_status:
             out["integrity_status"] = f_status
@@ -798,8 +820,9 @@ def analyze_mastering_and_integrity(
     # Single-pass ffmpeg:
     # - Branch [a1]: ebur128=peak=true,astats=metadata=0:reset=0 -> null sink (prints to stderr)
     # - Branch [a2]: aresample=11025,aformat=channel_layouts=stereo -> s16le stdout (for TT-DR + phase)
+    ffmpeg_bin = _find_quality_binary("ffmpeg") or "ffmpeg"
     cmd = [
-        "ffmpeg",
+        ffmpeg_bin,
         "-nostdin",
         "-hide_banner",
         "-v",
@@ -1269,7 +1292,7 @@ def analyze_track_quality(
         res.details = [f"File does not exist: {track.abs_path}"]
         return res
 
-    if not shutil.which("ffmpeg"):
+    if not _find_quality_binary("ffmpeg"):
         res.verdict = "Error"
         res.severity = 5
         res.quality_score = 0
@@ -1380,7 +1403,8 @@ def render_spectrogram_png(
 
     Returns ``(png_bytes, nyquist_hz)``.
     """
-    if not shutil.which("ffmpeg") or not os.path.exists(file_path):
+    ffmpeg_bin = _find_quality_binary("ffmpeg")
+    if not ffmpeg_bin or not os.path.exists(file_path):
         return b"", 22050.0
 
     # Cap DSD/DXD resample so frequency axis is readable & fast
@@ -1411,7 +1435,7 @@ def render_spectrogram_png(
     )
 
     cmd = [
-        "ffmpeg",
+        ffmpeg_bin,
         "-nostdin",
         "-v",
         "error",
@@ -1747,7 +1771,8 @@ def analyze_lossy_frame_pattern(
     (16.5 kHz+ sfb21 band when cutoff >= 17.5 kHz, else 12 kHz+).
     Returns ``(codec_label, pattern_strength)``.
     """
-    if not shutil.which("ffmpeg") or not os.path.exists(file_path):
+    ffmpeg_bin = _find_quality_binary("ffmpeg")
+    if not ffmpeg_bin or not os.path.exists(file_path):
         return "", 0.0
 
     sr = sample_rate if 32000 <= sample_rate <= 96000 else 44100
@@ -1758,7 +1783,7 @@ def analyze_lossy_frame_pattern(
         hp_freq = min(12000, int(sr * 0.27))
 
     cmd = [
-        "ffmpeg",
+        ffmpeg_bin,
         "-nostdin",
         "-v",
         "error",
@@ -1875,8 +1900,9 @@ class NullTestResult:
 
 
 def _decode_stereo_f32(file_path: str, sr: int = 44100, dur_sec: float = 90.0) -> array.array:
+    ffmpeg_bin = _find_quality_binary("ffmpeg") or "ffmpeg"
     cmd = [
-        "ffmpeg",
+        ffmpeg_bin,
         "-nostdin",
         "-v",
         "error",
@@ -1912,7 +1938,8 @@ def _decode_stereo_f32(file_path: str, sr: int = 44100, dur_sec: float = 90.0) -
 
 def run_null_test(path_a: str, path_b: str, sr: int = 44100) -> NullTestResult:
     """Align two audio files to exact sample lag and compute A - B null test."""
-    if not shutil.which("ffmpeg"):
+    ffmpeg_bin = _find_quality_binary("ffmpeg")
+    if not ffmpeg_bin:
         return NullTestResult(path_a, path_b, "Error", error="ffmpeg not found on PATH.")
     if not os.path.exists(path_a) or not os.path.exists(path_b):
         return NullTestResult(path_a, path_b, "Error", error="One or both files do not exist.")
@@ -2058,7 +2085,7 @@ def run_null_test(path_a: str, path_b: str, sr: int = 44100) -> NullTestResult:
                 diff_buf.byteswap()
             p_spec = subprocess.run(
                 [
-                    "ffmpeg",
+                    ffmpeg_bin,
                     "-nostdin",
                     "-v",
                     "error",

@@ -187,10 +187,211 @@ def audit_artwork_warnings(payload: ArtworkPayload) -> list[str]:
     return warnings
 
 
+_SYMBOLIC_ICON_CACHE: dict[tuple[str, str], QIcon] = {}
+
+
+def _poly_path(points: list[tuple[float, float]], closed: bool = False) -> QPainterPath:
+    path = QPainterPath()
+    if not points:
+        return path
+    path.moveTo(points[0][0], points[0][1])
+    for x, y in points[1:]:
+        path.lineTo(x, y)
+    if closed:
+        path.closeSubpath()
+    return path
+
+
+def _make_symbolic_icon(theme_name: str) -> Optional[QIcon]:
+    """Crisp Breeze-style monochrome line-art fallback icons for Windows/macOS."""
+    app_inst = QApplication.instance()
+    fg = (
+        app_inst.palette().color(QPalette.ColorRole.ButtonText)
+        if app_inst is not None
+        else QColor("#232629")
+    )
+    cache_key = (theme_name, fg.name())
+    cached = _SYMBOLIC_ICON_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    supported = {
+        "folder-music",
+        "folder-open",
+        "document-open",
+        "folder-favorites",
+        "view-refresh",
+        "edit-undo",
+        "edit-redo",
+        "window-close",
+        "process-stop",
+        "help-about",
+        "edit-find",
+        "document-edit",
+        "application-menu",
+        "edit-copy",
+        "edit-paste",
+        "document-save",
+        "audio-volume-high",
+        "media-playback-start",
+        "media-playback-stop",
+        "list-add",
+        "list-remove",
+        "insert-image",
+        "edit-delete",
+        "user-trash",
+        "internet-web-browser",
+        "view-filter",
+        "view-statistics",
+    }
+    if theme_name not in supported:
+        return None
+
+    pix = QPixmap(24, 24)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(fg, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    if theme_name == "folder-music":
+        p.drawPath(_poly_path([(3, 6), (9, 6), (11, 8), (21, 8), (21, 19), (3, 19)], closed=True))
+        p.drawLine(QPointF(13.5, 15.8), QPointF(13.5, 11.0))
+        p.drawLine(QPointF(13.5, 11.0), QPointF(16.5, 10.4))
+        p.drawEllipse(QRectF(10.8, 14.5, 2.7, 2.2))
+
+    elif theme_name in {"folder-open", "document-open"}:
+        p.drawPath(_poly_path([(3, 6), (9, 6), (11, 8), (19.5, 8), (19.5, 11.5)]))
+        p.drawPath(_poly_path([(3, 6), (3, 19), (19.5, 19), (21.5, 11.5), (5.5, 11.5), (3, 19)]))
+
+    elif theme_name == "folder-favorites":
+        p.drawPath(_poly_path([(3, 6), (9, 6), (11, 8), (21, 8), (21, 19), (3, 19)], closed=True))
+        thin = QPen(fg, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(thin)
+        p.drawPath(
+            _poly_path(
+                [
+                    (12.0, 10.7), (12.9, 12.6), (15.0, 12.9), (13.5, 14.3), (13.9, 16.4),
+                    (12.0, 15.4), (10.1, 16.4), (10.5, 14.3), (9.0, 12.9), (11.1, 12.6),
+                ],
+                closed=True,
+            )
+        )
+
+    elif theme_name == "view-refresh":
+        p.drawArc(QRectF(5.0, 5.0, 14.0, 14.0), 35 * 16, 290 * 16)
+        p.drawPath(_poly_path([(17.8, 4.6), (17.8, 8.4), (14.0, 8.4)]))
+
+    elif theme_name == "edit-undo":
+        p.drawPath(_poly_path([(9.0, 6.0), (5.5, 9.5), (9.0, 13.0)]))
+        p.drawLine(QPointF(5.5, 9.5), QPointF(14.0, 9.5))
+        p.drawArc(QRectF(9.75, 9.5, 8.5, 8.5), 90 * 16, -180 * 16)
+        p.drawLine(QPointF(14.0, 18.0), QPointF(9.5, 18.0))
+
+    elif theme_name == "edit-redo":
+        p.drawPath(_poly_path([(15.0, 6.0), (18.5, 9.5), (15.0, 13.0)]))
+        p.drawLine(QPointF(18.5, 9.5), QPointF(10.0, 9.5))
+        p.drawArc(QRectF(5.75, 9.5, 8.5, 8.5), 90 * 16, 180 * 16)
+        p.drawLine(QPointF(10.0, 18.0), QPointF(14.5, 18.0))
+
+    elif theme_name == "window-close":
+        p.drawLine(QPointF(6.5, 6.5), QPointF(17.5, 17.5))
+        p.drawLine(QPointF(17.5, 6.5), QPointF(6.5, 17.5))
+
+    elif theme_name == "process-stop":
+        p.drawEllipse(QRectF(4.0, 4.0, 16.0, 16.0))
+        p.drawLine(QPointF(9.0, 9.0), QPointF(15.0, 15.0))
+        p.drawLine(QPointF(15.0, 9.0), QPointF(9.0, 15.0))
+
+    elif theme_name == "help-about":
+        p.drawEllipse(QRectF(4.0, 4.0, 16.0, 16.0))
+        p.drawLine(QPointF(12.0, 8.0), QPointF(12.0, 8.3))
+        p.drawLine(QPointF(12.0, 11.2), QPointF(12.0, 16.2))
+
+    elif theme_name == "edit-find":
+        p.drawEllipse(QRectF(4.5, 4.5, 11.0, 11.0))
+        p.drawLine(QPointF(14.0, 14.0), QPointF(19.5, 19.5))
+
+    elif theme_name == "document-edit":
+        p.drawPath(_poly_path([(16.2, 4.3), (19.2, 7.3), (9.2, 17.3), (5.5, 18.2), (6.4, 14.5)], closed=True))
+        p.drawLine(QPointF(5.0, 20.0), QPointF(19.0, 20.0))
+
+    elif theme_name == "application-menu":
+        p.drawLine(QPointF(4.5, 7.0), QPointF(19.5, 7.0))
+        p.drawLine(QPointF(4.5, 12.0), QPointF(19.5, 12.0))
+        p.drawLine(QPointF(4.5, 17.0), QPointF(19.5, 17.0))
+
+    elif theme_name == "edit-copy":
+        p.drawPath(_poly_path([(9.0, 15.5), (5.0, 15.5), (5.0, 4.5), (14.5, 4.5), (14.5, 8.5)]))
+        p.drawRoundedRect(QRectF(9.0, 8.5, 10.0, 11.0), 1.2, 1.2)
+
+    elif theme_name == "edit-paste":
+        p.drawRoundedRect(QRectF(5.0, 6.0, 14.0, 14.0), 1.5, 1.5)
+        p.drawRoundedRect(QRectF(8.5, 3.8, 7.0, 3.4), 1.0, 1.0)
+
+    elif theme_name == "document-save":
+        p.drawPath(_poly_path([(4.5, 4.5), (16.5, 4.5), (19.5, 7.5), (19.5, 19.5), (4.5, 19.5)], closed=True))
+        p.drawRect(QRectF(8.0, 4.5, 7.0, 5.0))
+        p.drawRect(QRectF(7.5, 13.5, 9.0, 6.0))
+
+    elif theme_name == "audio-volume-high":
+        p.drawPath(_poly_path([(4.0, 9.5), (7.8, 9.5), (12.2, 5.8), (12.2, 18.2), (7.8, 14.5), (4.0, 14.5)], closed=True))
+        p.drawArc(QRectF(11.5, 8.5, 5.0, 7.0), -55 * 16, 110 * 16)
+        p.drawArc(QRectF(13.0, 6.0, 7.0, 12.0), -55 * 16, 110 * 16)
+
+    elif theme_name == "media-playback-start":
+        p.drawPath(_poly_path([(7.5, 5.5), (18.5, 12.0), (7.5, 18.5)], closed=True))
+
+    elif theme_name == "media-playback-stop":
+        p.drawRoundedRect(QRectF(6.5, 6.5, 11.0, 11.0), 1.2, 1.2)
+
+    elif theme_name == "list-add":
+        p.drawLine(QPointF(12.0, 5.5), QPointF(12.0, 18.5))
+        p.drawLine(QPointF(5.5, 12.0), QPointF(18.5, 12.0))
+
+    elif theme_name == "list-remove":
+        p.drawLine(QPointF(5.5, 12.0), QPointF(18.5, 12.0))
+
+    elif theme_name == "insert-image":
+        p.drawRoundedRect(QRectF(4.0, 5.0, 16.0, 14.0), 1.5, 1.5)
+        p.drawPath(_poly_path([(4.5, 16.5), (9.2, 11.8), (13.0, 15.5), (15.5, 13.0), (19.5, 17.0)]))
+        p.drawEllipse(QRectF(7.6, 7.8, 2.2, 2.2))
+
+    elif theme_name in {"edit-delete", "user-trash"}:
+        p.drawLine(QPointF(5.0, 7.0), QPointF(19.0, 7.0))
+        p.drawLine(QPointF(9.5, 4.5), QPointF(14.5, 4.5))
+        p.drawPath(_poly_path([(6.5, 7.0), (7.5, 19.5), (16.5, 19.5), (17.5, 7.0)]))
+        p.drawLine(QPointF(10.3, 10.2), QPointF(10.6, 16.5))
+        p.drawLine(QPointF(13.7, 10.2), QPointF(13.4, 16.5))
+
+    elif theme_name == "internet-web-browser":
+        p.drawEllipse(QRectF(4.0, 4.0, 16.0, 16.0))
+        p.drawEllipse(QRectF(8.5, 4.0, 7.0, 16.0))
+        p.drawLine(QPointF(4.5, 12.0), QPointF(19.5, 12.0))
+
+    elif theme_name == "view-filter":
+        p.drawPath(_poly_path([(4.5, 5.5), (19.5, 5.5), (14.0, 12.0), (14.0, 18.5), (10.0, 16.5), (10.0, 12.0)], closed=True))
+
+    elif theme_name == "view-statistics":
+        p.drawLine(QPointF(4.5, 19.0), QPointF(19.5, 19.0))
+        p.drawRect(QRectF(6.0, 12.0, 3.0, 7.0))
+        p.drawRect(QRectF(10.5, 8.0, 3.0, 11.0))
+        p.drawRect(QRectF(15.0, 5.0, 3.0, 14.0))
+
+    p.end()
+    icon = QIcon(pix)
+    _SYMBOLIC_ICON_CACHE[cache_key] = icon
+    return icon
+
+
 def ui_icon(theme_name: str, fallback: Optional[QStyle.StandardPixmap] = None) -> QIcon:
     icon = QIcon.fromTheme(theme_name)
     if not icon.isNull():
         return icon
+    symbolic = _make_symbolic_icon(theme_name)
+    if symbolic is not None:
+        return symbolic
     if fallback is not None:
         style = QApplication.style()
         if style is not None:

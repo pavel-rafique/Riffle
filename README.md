@@ -44,7 +44,10 @@
 
 ## Quick Start
 
-### Run from Source (Linux, Windows, macOS)
+### Option 1: Windows Installer & Portable Build
+Download **`Riffle-1.9.0-Setup.exe`** (Windows Installer) or **`Riffle-Windows-Portable.zip`** (portable, no install needed) directly from the **[GitHub Releases](https://github.com/pavel-rafique/Riffle/releases)** page.
+
+### Option 2: Run from Source (Linux, Windows, macOS)
 
 **Requirements:** Python `3.10+`, `PyQt6 >= 6.4.0`, and `mutagen >= 1.46.0`.  
 *(Optional: install `ffmpeg` (and `flac` for native MD5 verification) for **Audio Quality Check & Spectrogram Analyzer**, and [`rsgain`](https://github.com/complexlogic/rsgain) or `ffmpeg` for **ReplayGain** scanning.)*

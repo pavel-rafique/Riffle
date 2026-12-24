@@ -2,6 +2,7 @@ import math
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -35,11 +36,30 @@ def track_has_replaygain(track: Track) -> bool:
     )
 
 
+def _find_bundled_rg_binary(name: str) -> Optional[str]:
+    """Look for a bundled rsgain/ffmpeg binary inside Riffle's folder or PyInstaller bundle."""
+    exe_name = f"{name}.exe" if sys.platform == "win32" else name
+    search_roots: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            search_roots.append(Path(meipass))
+        search_roots.append(Path(sys.executable).resolve().parent)
+    else:
+        search_roots.append(Path(__file__).resolve().parent.parent)
+
+    for root in search_roots:
+        for candidate in (root / "bin" / exe_name, root / exe_name):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
 def detect_rg_engine() -> str:
     """Return the preferred available ReplayGain scan engine ('rsgain', 'ffmpeg', or '')."""
-    if shutil.which("rsgain"):
+    if _find_bundled_rg_binary("rsgain") or shutil.which("rsgain"):
         return "rsgain"
-    if shutil.which("ffmpeg"):
+    if _find_bundled_rg_binary("ffmpeg") or shutil.which("ffmpeg"):
         return "ffmpeg"
     return ""
 
@@ -208,12 +228,16 @@ def _run_subprocess_cancellable(
     cancel_check: Callable[[], bool],
     register_proc: Optional[Callable[[Optional[subprocess.Popen]], None]] = None,
 ) -> tuple[int, str, str]:
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=creationflags,
     )
     if register_proc is not None:
         register_proc(proc)
@@ -251,7 +275,8 @@ def scan_group_rsgain(
     register_proc: Optional[Callable[[Optional[subprocess.Popen]], None]] = None,
 ) -> list[ReplayGainResult]:
     lufs_int = int(round(target_lufs))
-    cmd = ["rsgain", "custom", "-s", "s", "-O", f"--loudness={lufs_int}"]
+    rsgain_bin = _find_bundled_rg_binary("rsgain") or "rsgain"
+    cmd = [rsgain_bin, "custom", "-s", "s", "-O", f"--loudness={lufs_int}"]
     if album_mode:
         cmd.append("-a")
     if true_peak:
@@ -293,8 +318,9 @@ def scan_group_ffmpeg(
     for trk in tracks:
         if cancel_check():
             return []
+        ffmpeg_bin = _find_bundled_rg_binary("ffmpeg") or "ffmpeg"
         cmd = [
-            "ffmpeg",
+            ffmpeg_bin,
             "-nostdin",
             "-hide_banner",
             "-i",

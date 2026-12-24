@@ -734,9 +734,51 @@ def reveal_file_in_file_manager(file_path: str | Path) -> bool:
         return False
 
     if sys.platform == "win32":
+        norm_path = os.path.normpath(str(resolved))
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            ole32 = ctypes.WinDLL("ole32")
+            shell32 = ctypes.WinDLL("shell32")
+
+            ole32.CoInitialize.argtypes = [ctypes.c_void_p]
+            ole32.CoInitialize.restype = ctypes.c_long
+            ole32.CoUninitialize.argtypes = []
+            ole32.CoUninitialize.restype = None
+
+            shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+            shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+            shell32.ILFree.argtypes = [ctypes.c_void_p]
+            shell32.ILFree.restype = None
+            shell32.SHOpenFolderAndSelectItems.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+            ]
+            shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+
+            co_hr = ole32.CoInitialize(None)
+            need_uninit = co_hr in (0, 1)  # S_OK or S_FALSE
+            pidl = None
+            try:
+                pidl = shell32.ILCreateFromPathW(norm_path)
+                if pidl:
+                    hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+                    if hr == 0:
+                        return True
+            finally:
+                if pidl:
+                    shell32.ILFree(pidl)
+                if need_uninit:
+                    ole32.CoUninitialize()
+        except Exception:
+            pass
+
         try:
             subprocess.Popen(
-                ["explorer", f"/select,{os.path.normpath(str(resolved))}"],
+                f'explorer.exe /select,"{norm_path}"',
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

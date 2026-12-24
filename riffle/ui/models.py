@@ -341,7 +341,7 @@ class TrackTableModel(QAbstractTableModel):
             if new_dst is None:
                 updated.append(t)
                 continue
-            resolved_dst = new_dst.resolve() if new_dst.exists() else new_dst
+            resolved_dst = new_dst.resolve(strict=False)
             new_abs = str(resolved_dst)
             if new_abs != t.abs_path:
                 orig_path = self._moved_orig_paths.pop(t.abs_path, t.abs_path)

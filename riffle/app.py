@@ -6222,8 +6222,45 @@ def load_app_icon() -> QIcon:
     return QIcon.fromTheme("riffle")
 
 
+def _apply_breeze_light_theme(app: QApplication) -> None:
+    """Apply KDE Plasma's Breeze Light palette on non-Linux platforms."""
+    pal = QPalette()
+    pal.setColor(QPalette.ColorRole.Window, QColor("#eff0f1"))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor("#232629"))
+    pal.setColor(QPalette.ColorRole.Base, QColor("#ffffff"))
+    pal.setColor(QPalette.ColorRole.AlternateBase, QColor("#f7f7f7"))
+    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor("#fcfcfc"))
+    pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#232629"))
+    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor("#7f8c8d"))
+    pal.setColor(QPalette.ColorRole.Text, QColor("#232629"))
+    pal.setColor(QPalette.ColorRole.Button, QColor("#fcfcfc"))
+    pal.setColor(QPalette.ColorRole.ButtonText, QColor("#232629"))
+    pal.setColor(QPalette.ColorRole.BrightText, QColor("#ffffff"))
+    pal.setColor(QPalette.ColorRole.Link, QColor("#2980b9"))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor("#3daee9"))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#fcfcfc"))
+    pal.setColor(QPalette.ColorRole.Light, QColor("#ffffff"))
+    pal.setColor(QPalette.ColorRole.Midlight, QColor("#dfe2e5"))
+    pal.setColor(QPalette.ColorRole.Mid, QColor("#bdc3c7"))
+    pal.setColor(QPalette.ColorRole.Dark, QColor("#95a5a6"))
+    pal.setColor(QPalette.ColorRole.Shadow, QColor("#7f8c8d"))
+
+    disabled_text = QColor("#9da4ab")
+    disabled_bg = QColor("#e3e5e7")
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, disabled_text)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, disabled_text)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, disabled_text)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, disabled_bg)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, disabled_bg)
+
+    app.setPalette(pal)
+
+
 def main():
     app = QApplication(sys.argv)
+    if sys.platform != "linux":
+        app.setStyle("Fusion")
+        _apply_breeze_light_theme(app)
     app.setDesktopFileName("Riffle")
 
     icon = load_app_icon()

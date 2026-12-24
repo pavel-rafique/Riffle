@@ -810,7 +810,7 @@ def _atomic_mutate_track(
         mutator(audio)
         audio.save()
 
-        with open(tmp_path, "rb") as fh:
+        with open(tmp_path, "rb+") as fh:
             os.fsync(fh.fileno())
         os.chmod(tmp_path, orig_stat.st_mode)
 

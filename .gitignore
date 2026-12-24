@@ -13,6 +13,14 @@ Riffle.desktop
 agy ses.txt
 GEMINI.md
 HANDOFF.md
+windows_build_packaging_guide.md
+
+# Local packaging & build artifacts
+bin/
+build/
+dist/
+Riffle.spec
+riffle_installer.iss
 
 # Editor & OS metadata
 .idea/

@@ -602,9 +602,19 @@ class UndoMetadataWorker(QThread):
     def run(self):
         updated: list[tuple[str, Track]] = []
         errors: list[str] = []
+
+        def _resolve_trk(p: str) -> Optional[Track]:
+            t = self.tracks_by_path.get(p)
+            if t is None:
+                try:
+                    t = self.tracks_by_path.get(str(Path(p).resolve()))
+                except OSError:
+                    pass
+            return t
+
         if self.raw_ops:
             abs_p, set_tags, del_keys = self.raw_ops
-            trk = self.tracks_by_path.get(abs_p)
+            trk = _resolve_trk(abs_p)
             if trk is not None:
                 try:
                     new_trk = atomic_apply_raw_tag_changes(
@@ -620,7 +630,7 @@ class UndoMetadataWorker(QThread):
                 )
             )
             for abs_p in all_paths:
-                trk = self.tracks_by_path.get(abs_p)
+                trk = _resolve_trk(abs_p)
                 if trk is None:
                     continue
                 changes = self.tag_map.get(abs_p) if self.tag_map else None

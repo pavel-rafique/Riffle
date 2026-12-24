@@ -496,14 +496,20 @@ def _resolve_base_dir(base_dir: str) -> str:
 
 
 def _is_path_inside_base(track_path: str, base_dir: str) -> bool:
-    """Pure in-memory check whether track_path is inside base_dir (no filesystem syscalls)."""
+    """Pure in-memory check whether track_path is inside base_dir (no filesystem syscalls on POSIX)."""
     if not track_path or not base_dir or not base_dir.strip():
         return False
     try:
-        t_norm = os.path.normcase(os.path.normpath(os.path.abspath(track_path)))
-        b_norm = os.path.normcase(
-            os.path.normpath(os.path.abspath(os.path.expanduser(base_dir.strip())))
-        )
+        if os.name == "nt":
+            t_norm = os.path.normcase(os.path.normpath(os.path.realpath(track_path)))
+            b_norm = os.path.normcase(
+                os.path.normpath(os.path.realpath(os.path.expanduser(base_dir.strip())))
+            )
+        else:
+            t_norm = os.path.normcase(os.path.normpath(os.path.abspath(track_path)))
+            b_norm = os.path.normcase(
+                os.path.normpath(os.path.abspath(os.path.expanduser(base_dir.strip())))
+            )
         return os.path.commonpath([t_norm, b_norm]) == b_norm
     except ValueError:
         return False
@@ -535,7 +541,12 @@ def format_display_path(path: Path | str, base_dir: str = "") -> str:
     if not resolved_base or not _is_path_inside_base(p_str, resolved_base):
         return p_str
     try:
-        rel = os.path.relpath(os.path.normpath(os.path.abspath(p_str)), resolved_base)
+        p_abs = (
+            os.path.normpath(os.path.realpath(p_str))
+            if os.name == "nt"
+            else os.path.normpath(os.path.abspath(p_str))
+        )
+        rel = os.path.relpath(p_abs, resolved_base)
         if rel and not rel.startswith(".."):
             return rel
     except ValueError:
