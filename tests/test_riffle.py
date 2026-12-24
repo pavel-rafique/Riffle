@@ -7461,7 +7461,7 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
         t2 = dataclasses.replace(t1, abs_path="/music/b.flac", rel_path="b.flac", title="Old B")
 
         # Hidden when only 1 song is open; no button steals Enter as autoDefault
-        from PyQt6.QtWidgets import QPushButton
+        from PyQt6.QtWidgets import QDialog, QPushButton
         dlg_single = TagLookupDialog([t1], auto_start=False)
         self.assertTrue(dlg_single.apply_current_btn.isHidden())
         for btn in dlg_single.findChildren(QPushButton):
@@ -7547,13 +7547,15 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
         self.assertEqual(dlg._track_enabled, [False, True])
         dlg._bulk_set_tracks_checked("invert")
         self.assertEqual(dlg._track_enabled, [True, False])
-        dlg._bulk_set_tracks_checked("matched")
-        self.assertEqual(dlg._track_enabled, [True, True])
+        dlg._bulk_set_tracks_checked("unapplied")
+        self.assertEqual(dlg._track_enabled, [False, True])
         dlg._bulk_set_tracks_checked("unscanned")
         self.assertEqual(dlg._track_enabled, [False, False])
         dlg._results[1] = TrackLookupResult(track=t2, query="")
         dlg._bulk_set_tracks_checked("unscanned")
         self.assertEqual(dlg._track_enabled, [False, True])
+        dlg._bulk_set_tracks_checked("unapplied")
+        self.assertEqual(dlg._track_enabled, [False, False])
         dlg._results[1] = TrackLookupResult(track=t2, query="b", candidates=[c2])
 
         # Click-to-zoom cover preview reuses ArtworkZoomDialog for both current & online artwork
@@ -7590,6 +7592,38 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
         self.assertIn("(Current)", zoomed[0])
         self.assertIn("(Online)", zoomed[1])
         dlg.close()
+
+        # Smart Apply Checked: stays open when unchecked songs remain, auto-closes when all are applied
+        batch_calls: list[list[str]] = []
+
+        def _fake_batch(tracks, tag_map, art_map):
+            batch_calls.append([t.abs_path for t in tracks])
+            out = {}
+            for t in tracks:
+                ch = tag_map.get(t.abs_path, {})
+                out[t.abs_path] = dataclasses.replace(t, title=ch.get("title", t.title))
+            return out, []
+
+        dlg_smart = TagLookupDialog([t1, t2], auto_start=False, apply_batch_cb=_fake_batch)
+        dlg_smart.apply_lookup_results([
+            TrackLookupResult(track=t1, query="a", candidates=[c1]),
+            TrackLookupResult(track=t2, query="b", candidates=[c2]),
+        ])
+        # Uncheck row 1, apply only row 0 -> stays open (not Accepted)
+        dlg_smart._set_track_enabled_ui(1, False)
+        dlg_smart._update_summary()
+        dlg_smart._on_apply()
+        self.assertEqual(batch_calls, [["/music/a.flac"]])
+        self.assertEqual(dlg_smart.result(), 0)  # still open (not Accepted)
+        self.assertFalse(dlg_smart._track_enabled[0])
+        self.assertEqual(dlg_smart.tracks_table.item(0, 3).text(), "✓ Applied")
+        # Now check row 1 and apply -> no remaining unapplied songs, so auto-closes (Accepted)
+        dlg_smart._set_track_enabled_ui(1, True)
+        dlg_smart._update_summary()
+        dlg_smart._on_apply()
+        self.assertEqual(dlg_smart.result(), int(QDialog.DialogCode.Accepted))
+        self.assertEqual(dlg_smart.per_file_tag_changes().get("/music/b.flac", {}).get("title"), "New B")
+        dlg_smart.close()
 
     def test_tag_lookup_deep_search_source_mode(self):
         from unittest.mock import patch

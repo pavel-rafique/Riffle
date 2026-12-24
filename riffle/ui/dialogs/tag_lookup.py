@@ -730,6 +730,12 @@ class TagLookupDialog(QDialog):
                 tuple[Optional[Track], Optional[str]],
             ]
         ] = None,
+        apply_batch_cb: Optional[
+            Callable[
+                [list[Track], dict[str, dict[str, str]], dict[str, ArtworkPayload]],
+                tuple[dict[str, Track], list[str]],
+            ]
+        ] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -740,6 +746,7 @@ class TagLookupDialog(QDialog):
         self._play_track_cb = play_track_cb
         self._player_bar = player_bar
         self._apply_single_cb = apply_single_cb
+        self._apply_batch_cb = apply_batch_cb
         self._applied_rows: set[int] = set()
         self._lookup_active: bool = False
         self._worker: Optional[TagLookupWorker] = None
@@ -1234,8 +1241,10 @@ class TagLookupDialog(QDialog):
             prop_it.setText(cur_it.text())
 
     def _bulk_set_tracks_checked(self, mode: str):
-        """Bulk-updates upper track-list checkboxes: 'all', 'none', 'pending', 'matched', 'unscanned', or 'invert'."""
+        """Bulk-updates upper track-list checkboxes: 'all', 'none', 'pending', 'unapplied', 'unscanned', or 'invert'."""
         for row in range(len(self._tracks)):
+            res = self._results[row]
+            is_scanned = bool(res.query or res.candidates or res.error)
             if mode == "all":
                 val = True
             elif mode == "none":
@@ -1243,16 +1252,10 @@ class TagLookupDialog(QDialog):
             elif mode == "pending":
                 row_diff, row_cover = self._compute_row_pending_changes(row)
                 val = bool(row_diff or row_cover)
-            elif mode == "matched":
-                val = self._results[row].active_candidate() is not None
+            elif mode == "unapplied":
+                val = row not in self._applied_rows and is_scanned
             elif mode == "unscanned":
-                res = self._results[row]
-                val = (
-                    row not in self._applied_rows
-                    and not res.query
-                    and not res.candidates
-                    and not res.error
-                )
+                val = row not in self._applied_rows and not is_scanned
             elif mode == "invert":
                 val = not self._track_enabled[row]
             else:
@@ -1268,7 +1271,7 @@ class TagLookupDialog(QDialog):
         menu.addAction("Uncheck All", lambda: self._bulk_set_tracks_checked("none"))
         menu.addSeparator()
         menu.addAction("Check Pending", lambda: self._bulk_set_tracks_checked("pending"))
-        menu.addAction("Check Matched", lambda: self._bulk_set_tracks_checked("matched"))
+        menu.addAction("Check Unapplied", lambda: self._bulk_set_tracks_checked("unapplied"))
         menu.addAction("Check Unscanned", lambda: self._bulk_set_tracks_checked("unscanned"))
         menu.addSeparator()
         menu.addAction("Invert Checks", lambda: self._bulk_set_tracks_checked("invert"))
@@ -2086,6 +2089,32 @@ class TagLookupDialog(QDialog):
                 and bool(cur_diff or cur_cover)
             )
 
+    def _mark_row_applied(
+        self,
+        row: int,
+        updated_trk: Track,
+        applied_fields: dict[str, str],
+        applied_cover: bool,
+    ):
+        self._tracks[row] = updated_trk
+        self._results[row].track = updated_trk
+        self._current_cover_cache.pop(updated_trk.abs_path, None)
+        checks = self._field_checked.setdefault(row, {})
+        norm = self._proposed_values.get(row, {})
+        for field_key, _label in TAG_LOOKUP_FIELDS:
+            if field_key in applied_fields or (
+                checks.get(field_key, False)
+                and norm.get(field_key, "") == TrackTableModel._field_value_for_track(updated_trk, field_key)
+            ):
+                checks[field_key] = False
+        if applied_cover:
+            self._cover_checked[row] = False
+        self._applied_rows.add(row)
+        rem_diff, rem_cover = self._compute_row_pending_changes(row)
+        if not rem_diff and not rem_cover:
+            self._set_track_enabled_ui(row, False)
+        self._update_top_row_ui(row)
+
     def _on_apply_current(self):
         if self._lookup_active:
             return
@@ -2135,28 +2164,13 @@ class TagLookupDialog(QDialog):
             self._update_summary()
             return
 
-        self._tracks[row] = updated_trk
-        self._results[row].track = updated_trk
-        self._current_cover_cache.pop(updated_trk.abs_path, None)
-        checks = self._field_checked.setdefault(row, {})
-        norm = self._proposed_values.get(row, {})
-        for field_key, _label in TAG_LOOKUP_FIELDS:
-            if field_key in row_diff or (
-                checks.get(field_key, False)
-                and norm.get(field_key, "") == TrackTableModel._field_value_for_track(updated_trk, field_key)
-            ):
-                checks[field_key] = False
-        if payload is not None:
-            self._cover_checked[row] = False
-        self._applied_rows.add(row)
-        rem_diff, rem_cover = self._compute_row_pending_changes(row)
-        if not rem_diff and not rem_cover:
-            self._set_track_enabled_ui(row, False)
-        self._update_top_row_ui(row)
+        self._mark_row_applied(row, updated_trk, row_diff, payload is not None)
         self._render_diff_for_active()
         self._update_summary()
 
     def _on_apply(self):
+        if self._lookup_active:
+            return
         tag_changes, cover_rows = self._compute_pending_changes()
         if not tag_changes and not cover_rows:
             return
@@ -2190,6 +2204,42 @@ class TagLookupDialog(QDialog):
             )
 
         if not tag_changes and not art_map:
+            self._update_summary()
+            return
+
+        applied_paths = set(tag_changes.keys()) | set(art_map.keys())
+        applied_rows = {
+            r for r, trk in enumerate(self._tracks) if trk.abs_path in applied_paths
+        }
+        has_remaining_songs = len(self._tracks) > 1 and any(
+            r not in applied_rows and r not in self._applied_rows
+            for r in range(len(self._tracks))
+        )
+
+        # If unchecked/unapplied songs still remain, write the checked batch in-place and keep window open
+        if has_remaining_songs and self._apply_batch_cb is not None:
+            self.apply_btn.setEnabled(False)
+            self.apply_current_btn.setEnabled(False)
+            target_tracks = [self._tracks[r] for r in sorted(applied_rows)]
+            try:
+                updated_map, errors = self._apply_batch_cb(target_tracks, tag_changes, art_map)
+            except Exception as exc:
+                updated_map, errors = {}, [str(exc)]
+
+            for r in sorted(applied_rows):
+                p = self._tracks[r].abs_path
+                if p in updated_map:
+                    self._mark_row_applied(
+                        r, updated_map[p], tag_changes.get(p, {}), p in art_map
+                    )
+            if errors:
+                QMessageBox.warning(
+                    self,
+                    "Tag Save Warnings",
+                    f"Updated: {len(updated_map)}  |  Failed: {len(errors)}\n\n"
+                    + "\n".join(errors[:10]),
+                )
+            self._render_diff_for_active()
             self._update_summary()
             return
 

@@ -3995,6 +3995,7 @@ class MainWindow(QMainWindow):
             play_track_cb=self._play_track_in_preview,
             player_bar=self.player_bar,
             apply_single_cb=self._apply_single_track_from_lookup,
+            apply_batch_cb=self._apply_tracks_from_lookup,
             parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -4023,6 +4024,111 @@ class MainWindow(QMainWindow):
             per_file_artwork=art_changes or None,
         )
 
+    def _apply_tracks_from_lookup(
+        self,
+        tracks: list[Track],
+        per_file_tag_changes: dict[str, dict[str, str]],
+        per_file_artwork: dict[str, ArtworkPayload],
+    ) -> tuple[dict[str, Track], list[str]]:
+        """Atomically writes one or more Auto-Tagger tracks immediately while keeping the dialog open."""
+        if self.meta_worker and self.meta_worker.isRunning():
+            return {}, ["Please wait for the current tag save to finish."]
+        if not tracks or (not per_file_tag_changes and not per_file_artwork):
+            return {}, []
+
+        self._release_player_if_affected(tracks)
+        lib_path = Path(self.library_root) if self.library_root else None
+
+        old_tracks_by_path: dict[str, Track] = {}
+        before_tags: dict[str, dict[str, str]] = {}
+        after_tags: dict[str, dict[str, str]] = {}
+        before_art: dict[str, Optional[ArtworkPayload]] = {}
+        after_art: dict[str, Optional[ArtworkPayload]] = {}
+        updated_pairs: list[tuple[str, Track]] = []
+        updated_map: dict[str, Track] = {}
+        errors: list[str] = []
+
+        for trk in tracks:
+            r = self.model.row_for_path(trk.abs_path)
+            old_trk = self.model.track_at(r) if r is not None else trk
+            if old_trk is None:
+                old_trk = trk
+
+            f_tags = per_file_tag_changes.get(old_trk.abs_path) or {}
+            f_art = per_file_artwork.get(old_trk.abs_path)
+            if not f_tags and f_art is None:
+                continue
+
+            if f_tags:
+                before_tags[old_trk.abs_path] = {
+                    fn: TrackTableModel._field_value_for_track(old_trk, fn) for fn in f_tags
+                }
+                after_tags[old_trk.abs_path] = dict(f_tags)
+            if f_art is not None:
+                try:
+                    before_art[old_trk.abs_path] = extract_track_artwork(old_trk.abs_path)
+                except Exception:
+                    before_art[old_trk.abs_path] = None
+                after_art[old_trk.abs_path] = f_art
+
+            try:
+                if f_tags and f_art is not None:
+                    cur_track = atomic_update_track_tags_and_artwork(
+                        old_trk, f_tags, f_art, lib_path
+                    )
+                elif f_tags:
+                    cur_track = atomic_update_track_tags(old_trk, f_tags, lib_path)
+                else:
+                    cur_track = atomic_set_track_artwork(old_trk, f_art, lib_path)
+                old_tracks_by_path[old_trk.abs_path] = old_trk
+                updated_pairs.append((old_trk.abs_path, cur_track))
+                updated_map[old_trk.abs_path] = cur_track
+            except Exception as exc:
+                errors.append(f"{Path(old_trk.abs_path).name}: {exc}")
+
+        if updated_pairs:
+            succeeded = set(updated_map.keys())
+            b_tags = {k: v for k, v in before_tags.items() if k in succeeded}
+            a_tags = {k: v for k, v in after_tags.items() if k in succeeded}
+            b_art = {k: v for k, v in before_art.items() if k in succeeded}
+            a_art = {k: v for k, v in after_art.items() if k in succeeded}
+            n_ok = len(succeeded)
+            label = f"Online Auto-Tagger ({n_ok} song{'s' if n_ok != 1 else ''})"
+            if a_tags and a_art:
+                self.model.record_session_tag_edits(b_tags, updated_pairs)
+                self._record_undo(
+                    CompoundTagArtworkAction(
+                        label=label,
+                        before_tags=b_tags,
+                        after_tags=a_tags,
+                        before_art=b_art,
+                        after_art=a_art,
+                    )
+                )
+            elif a_tags:
+                self.model.record_session_tag_edits(b_tags, updated_pairs)
+                self._record_undo(
+                    TagEditAction(label=label, before_tags=b_tags, after_tags=a_tags)
+                )
+            elif a_art:
+                self._record_undo(
+                    ArtworkEditAction(label=label, before_art=b_art, after_art=a_art)
+                )
+
+            self._pin_edited_tracks_if_filtered(updated_pairs)
+            self.model.apply_updated_tracks(updated_pairs)
+            self.crate_panel.apply_updated_tracks(updated_pairs)
+            if a_tags:
+                self._update_path_sync_after_tag_edits(old_tracks_by_path, updated_pairs)
+            self._refresh_filter_combos_from_model()
+            self.proxy.invalidate()
+            self.update_stats()
+            self._refresh_artwork_panel()
+            self.statusBar().showMessage(
+                f"Online Auto-Tagger: saved {n_ok} song{'s' if n_ok != 1 else ''}.", 3500
+            )
+        return updated_map, errors
+
     def _apply_single_track_from_lookup(
         self,
         track: Track,
@@ -4030,92 +4136,14 @@ class MainWindow(QMainWindow):
         artwork_payload: Optional[ArtworkPayload],
     ) -> tuple[Optional[Track], Optional[str]]:
         """Atomically writes one song's Auto-Tagger edits immediately while keeping the dialog open."""
-        if self.meta_worker and self.meta_worker.isRunning():
-            return None, "Please wait for the current tag save to finish."
         if not tag_changes and artwork_payload is None:
             return track, None
-
-        self._release_player_if_affected([track])
-        lib_path = Path(self.library_root) if self.library_root else None
-
-        r = self.model.row_for_path(track.abs_path)
-        old_trk = self.model.track_at(r) if r is not None else track
-        if old_trk is None:
-            old_trk = track
-
-        before_tags: dict[str, dict[str, str]] = {}
-        after_tags: dict[str, dict[str, str]] = {}
-        if tag_changes:
-            before_tags[old_trk.abs_path] = {
-                fn: TrackTableModel._field_value_for_track(old_trk, fn) for fn in tag_changes
-            }
-            after_tags[old_trk.abs_path] = dict(tag_changes)
-
-        before_art: dict[str, Optional[ArtworkPayload]] = {}
-        after_art: dict[str, Optional[ArtworkPayload]] = {}
-        if artwork_payload is not None:
-            try:
-                before_art[old_trk.abs_path] = extract_track_artwork(old_trk.abs_path)
-            except Exception:
-                before_art[old_trk.abs_path] = None
-            after_art[old_trk.abs_path] = artwork_payload
-
-        cur_track = old_trk
-        try:
-            if tag_changes and artwork_payload is not None:
-                cur_track = atomic_update_track_tags_and_artwork(
-                    cur_track, tag_changes, artwork_payload, lib_path
-                )
-            elif tag_changes:
-                cur_track = atomic_update_track_tags(cur_track, tag_changes, lib_path)
-            elif artwork_payload is not None:
-                cur_track = atomic_set_track_artwork(cur_track, artwork_payload, lib_path)
-        except Exception as exc:
-            return None, f"{Path(old_trk.abs_path).name}: {exc}"
-
-        updated_pairs = [(old_trk.abs_path, cur_track)]
-        if after_tags and after_art:
-            self.model.record_session_tag_edits(before_tags, updated_pairs)
-            self._record_undo(
-                CompoundTagArtworkAction(
-                    label="Online Auto-Tagger (1 song)",
-                    before_tags=before_tags,
-                    after_tags=after_tags,
-                    before_art=before_art,
-                    after_art=after_art,
-                )
-            )
-        elif after_tags:
-            self.model.record_session_tag_edits(before_tags, updated_pairs)
-            self._record_undo(
-                TagEditAction(
-                    label="Online Auto-Tagger (1 song)",
-                    before_tags=before_tags,
-                    after_tags=after_tags,
-                )
-            )
-        elif after_art:
-            self._record_undo(
-                ArtworkEditAction(
-                    label="Online Auto-Tagger (1 song)",
-                    before_art=before_art,
-                    after_art=after_art,
-                )
-            )
-
-        self._pin_edited_tracks_if_filtered(updated_pairs)
-        self.model.apply_updated_tracks(updated_pairs)
-        self.crate_panel.apply_updated_tracks(updated_pairs)
-        if after_tags:
-            self._update_path_sync_after_tag_edits({old_trk.abs_path: old_trk}, updated_pairs)
-        self._refresh_filter_combos_from_model()
-        self.proxy.invalidate()
-        self.update_stats()
-        self._refresh_artwork_panel()
-        self.statusBar().showMessage(
-            f"Online Auto-Tagger: saved {Path(cur_track.abs_path).name}.", 3500
-        )
-        return cur_track, None
+        tag_map = {track.abs_path: tag_changes} if tag_changes else {}
+        art_map = {track.abs_path: artwork_payload} if artwork_payload is not None else {}
+        updated_map, errors = self._apply_tracks_from_lookup([track], tag_map, art_map)
+        if errors:
+            return None, errors[0]
+        return updated_map.get(track.abs_path), None
 
     def _make_progress_dialog(
         self,

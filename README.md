@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.8.5 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.8.6 Main Window" width="960" />
 </p>
 
 ---
