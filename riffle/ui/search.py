@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+import time
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Optional
 
 from riffle.scanner import Track
@@ -65,6 +67,11 @@ _SMART_FIELD_ALIASES: dict[str, str] = {
     "year": "year",
     "date": "year",
     "y": "year",
+    "added": "date_added",
+    "created": "date_added",
+    "modified": "date_modified",
+    "mod": "date_modified",
+    "mtime": "date_modified",
 }
 
 _SMART_TOKEN_RE = re.compile(
@@ -75,7 +82,88 @@ _SMART_TOKEN_RE = re.compile(
 )
 _YEAR_RANGE_RE = re.compile(r"^(\d{4})-(\d{4})$")
 _YEAR_CMP_RE = re.compile(r"^(>=|<=|>|<)(\d{4})$")
+_REL_AGE_RE = re.compile(r"^(\d+)(h|d|w|m|y)$", re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_ISO_DATE_CMP_RE = re.compile(r"^(>=|<=|>|<)(\d{4}-\d{2}-\d{2})$")
+_ISO_DATE_RANGE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})$")
 _PUNCT_FOLD_RE = re.compile(r"[/_\-.,()\[\]:;!?&]+")
+
+
+def _parse_iso_day_bounds(date_str: str) -> Optional[tuple[float, float]]:
+    m = _ISO_DATE_RE.match(date_str)
+    if not m:
+        return None
+    try:
+        dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+    start_ts = dt.timestamp()
+    end_ts = (dt + timedelta(days=1)).timestamp() - 1e-6
+    return start_ts, end_ts
+
+
+def _parse_timestamp_filter(
+    raw_val: str, now_ts: Optional[float] = None
+) -> tuple[Optional[float], Optional[float]]:
+    """Parse relative ('7d', '24h', 'today', 'yesterday') or ISO date filters into (min_ts, max_ts)."""
+    val = raw_val.strip().lower()
+    if not val:
+        return None, None
+    now = time.time() if now_ts is None else now_ts
+
+    if val == "today":
+        dt = datetime.fromtimestamp(now)
+        start = datetime(dt.year, dt.month, dt.day).timestamp()
+        return start, None
+    if val == "yesterday":
+        dt = datetime.fromtimestamp(now)
+        today_start = datetime(dt.year, dt.month, dt.day)
+        yest_start = (today_start - timedelta(days=1)).timestamp()
+        yest_end = today_start.timestamp() - 1e-6
+        return yest_start, yest_end
+
+    rm = _REL_AGE_RE.match(val)
+    if rm:
+        amount = int(rm.group(1))
+        unit = rm.group(2).lower()
+        mult = {
+            "h": 3600.0,
+            "d": 86400.0,
+            "w": 7 * 86400.0,
+            "m": 30 * 86400.0,
+            "y": 365 * 86400.0,
+        }[unit]
+        return max(0.0, now - amount * mult), None
+
+    rng = _ISO_DATE_RANGE_RE.match(val)
+    if rng:
+        b1 = _parse_iso_day_bounds(rng.group(1))
+        b2 = _parse_iso_day_bounds(rng.group(2))
+        if b1 and b2:
+            return min(b1[0], b2[0]), max(b1[1], b2[1])
+        return None, None
+
+    cmp_m = _ISO_DATE_CMP_RE.match(val)
+    if cmp_m:
+        op, dstr = cmp_m.group(1), cmp_m.group(2)
+        bounds = _parse_iso_day_bounds(dstr)
+        if not bounds:
+            return None, None
+        day_start, day_end = bounds
+        if op == ">=":
+            return day_start, None
+        if op == ">":
+            return day_end + 1e-6, None
+        if op == "<=":
+            return None, day_end
+        if op == "<":
+            return None, day_start - 1e-6
+
+    exact = _parse_iso_day_bounds(val)
+    if exact:
+        return exact
+
+    return None, None
 
 
 def normalize_search_str(text: str) -> str:
@@ -116,6 +204,8 @@ class SearchTerm:
     year_min: Optional[int] = None
     year_max: Optional[int] = None
     spec_num: Optional[float] = None
+    ts_min: Optional[float] = None
+    ts_max: Optional[float] = None
 
 
 def parse_smart_search(query: str) -> list[list[SearchTerm]]:
@@ -221,6 +311,11 @@ def parse_smart_search(query: str) -> list[list[SearchTerm]]:
                 elif op == "<":
                     y_max = yr - 1
 
+        ts_min: Optional[float] = None
+        ts_max: Optional[float] = None
+        if field_key in ("date_added", "date_modified"):
+            ts_min, ts_max = _parse_timestamp_filter(norm_val)
+
         term = SearchTerm(
             field=field_key,
             norm=norm_val,
@@ -228,6 +323,8 @@ def parse_smart_search(query: str) -> list[list[SearchTerm]]:
             negated=neg,
             year_min=y_min,
             year_max=y_max,
+            ts_min=ts_min,
+            ts_max=ts_max,
         )
         if pending_or and groups:
             groups[-1].append(term)
@@ -306,6 +403,26 @@ def _track_matches_term(track: Track, term: SearchTerm, norm_all: str, folded_al
         else:
             yr_text = normalize_search_str(f"{track.raw_date} {track.year or ''}")
             matched = _match_text_pair(term, yr_text, fold_search_punct(yr_text))
+    elif term.field in ("date_added", "date_modified"):
+        ts = float(getattr(track, term.field, 0.0) or 0.0)
+        if term.ts_min is not None or term.ts_max is not None:
+            if ts <= 0:
+                matched = False
+            else:
+                matched = True
+                if term.ts_min is not None and ts < term.ts_min:
+                    matched = False
+                if term.ts_max is not None and ts > term.ts_max:
+                    matched = False
+        elif ts <= 0:
+            matched = False
+        else:
+            try:
+                ts_text = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+            except (OSError, OverflowError, ValueError):
+                ts_text = ""
+            nv = normalize_search_str(ts_text)
+            matched = _match_text_pair(term, nv, fold_search_punct(nv))
     else:
         if term.field == "artist":
             raw_val = f"{track.artist} {track.album_artist}"

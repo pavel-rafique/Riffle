@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Optional
 from urllib.parse import urlencode
 
@@ -562,6 +563,16 @@ def format_sample_spec(track: Track) -> str:
     elif track.bit_depth > 0:
         parts.append(f"{track.bit_depth}-bit")
     return " / ".join(parts)
+
+
+def format_timestamp(ts: float, include_seconds: bool = False) -> str:
+    if not ts or ts <= 0:
+        return ""
+    try:
+        fmt = "%Y-%m-%d %H:%M:%S" if include_seconds else "%Y-%m-%d %H:%M"
+        return datetime.fromtimestamp(ts).strftime(fmt)
+    except (OSError, OverflowError, ValueError):
+        return ""
 
 
 def parse_duration_input(text: str) -> Optional[int]:

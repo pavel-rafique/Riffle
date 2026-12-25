@@ -635,6 +635,7 @@ class MainWindow(QMainWindow):
             "• OR matching: jazz | blues   or   flac OR dsf\n"
             "• Field prefixes: artist:, album:, title:, genre:, lang:, composer:, comment:, fmt:, path:\n"
             "• Year ranges: year:1970-1979, year:>=2020, year:<1980\n"
+            "• File dates: added:7d, added:24h, added:today, modified:>=2026-12-01\n"
             "• Quality specs: lossless, hires, dsd, 24bit, 96khz, lossy"
         )
         self.search_edit.installEventFilter(self)
@@ -1030,6 +1031,8 @@ class MainWindow(QMainWindow):
             20: 88,  # Album Gain
             21: 84,  # Album Peak
             22: 76,  # Bit Depth
+            23: 132, # Date Added
+            24: 132, # Date Modified
         }
         self._table_col_widths: dict[int, int] = dict(self._default_table_widths)
         for col_idx, width in self._default_table_widths.items():
@@ -1721,10 +1724,14 @@ class MainWindow(QMainWindow):
             if not self.settings.value("rg_cols_default_hidden_v1", False, type=bool):
                 hidden_set.update({18, 19, 20, 21})
                 self.settings.setValue("rg_cols_default_hidden_v1", True)
+            if not self.settings.value("date_cols_default_hidden_v1", False, type=bool):
+                hidden_set.update({23, 24})
+                self.settings.setValue("date_cols_default_hidden_v1", True)
             for c in range(len(TrackTableModel.COLUMNS)):
                 self.table.setColumnHidden(c, c in hidden_set)
         else:
             self.settings.setValue("rg_cols_default_hidden_v1", True)
+            self.settings.setValue("date_cols_default_hidden_v1", True)
 
         for c in range(len(TrackTableModel.COLUMNS)):
             if not self.table.isColumnHidden(c) and c in self._table_col_widths:

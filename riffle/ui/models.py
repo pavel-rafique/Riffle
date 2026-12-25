@@ -22,6 +22,7 @@ from riffle.ui.common import (
     format_duration,
     format_sample_spec,
     format_size,
+    format_timestamp,
 )
 from riffle.ui.search import (
     SearchTerm,
@@ -130,9 +131,11 @@ class TrackTableModel(QAbstractTableModel):
         "Album Gain",
         "Album Peak",
         "Bit Depth",
+        "Date Added",
+        "Date Modified",
     ]
-    DEFAULT_HIDDEN_COLS = {11, 12, 13, 14, 15, 16, 18, 19, 20, 21}
-    RIGHT_ALIGNED_COLS = {0, 6, 7, 8, 9, 10, 12, 15, 18, 19, 20, 21, 22}
+    DEFAULT_HIDDEN_COLS = {11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 23, 24}
+    RIGHT_ALIGNED_COLS = {0, 6, 7, 8, 9, 10, 12, 15, 18, 19, 20, 21, 22, 23, 24}
     CENTER_ALIGNED_COLS = {16}
     COLUMN_TO_TAG_FIELD = {
         0: "track_num",
@@ -522,6 +525,10 @@ class TrackTableModel(QAbstractTableModel):
                 return track.rg_album_peak
             if col == 22:
                 return format_bit_depth(track)
+            if col == 23:
+                return format_timestamp(track.date_added)
+            if col == 24:
+                return format_timestamp(track.date_modified)
 
         is_del = track.abs_path in self._trashed_paths
         session_field = self.COLUMN_TO_TAG_FIELD.get(col) or self.RG_COLUMN_TO_FIELD.get(col)
@@ -587,6 +594,12 @@ class TrackTableModel(QAbstractTableModel):
                     return f"{diff_txt}\n{body}" if body else diff_txt
                 text = (prefix + body).strip()
                 return text if text else None
+            if col == 23:
+                full = format_timestamp(track.date_added, include_seconds=True)
+                return f"{prefix}Date Added (OS): {full}".strip() if full else (prefix.strip() or None)
+            if col == 24:
+                full = format_timestamp(track.date_modified, include_seconds=True)
+                return f"{prefix}Date Modified (OS): {full}".strip() if full else (prefix.strip() or None)
             if is_del:
                 return prefix.strip()
 
@@ -989,6 +1002,10 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
         if col == 22:
             bd = 1 if track.fmt in {"DSF", "DFF"} else track.bit_depth
             return (bd, track.sample_rate, track.bitrate, art, alb, rel)
+        if col == 23:
+            return (track.date_added, art, alb, disc, trk, rel)
+        if col == 24:
+            return (track.date_modified, art, alb, disc, trk, rel)
         return (track.abs_path.lower(),)
 
     def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:

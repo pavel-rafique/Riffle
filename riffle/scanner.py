@@ -82,6 +82,8 @@ class Track:
     rg_album_peak: str = ""
     track_total: Optional[int] = None
     disc_total: Optional[int] = None
+    date_added: float = 0.0  # OS creation/birthtime (fallback: ctime) epoch seconds
+    date_modified: float = 0.0  # OS mtime epoch seconds
 
 
 def _item_to_str(item: Any) -> str:
@@ -448,9 +450,17 @@ def read_track_metadata(filepath: Path, library_root: Path) -> Track:
     rel_path = filepath.relative_to(library_root).as_posix()
     ext = filepath.suffix.lower()
     try:
-        size = filepath.stat().st_size
+        st = filepath.stat()
+        size = st.st_size
+        date_modified = float(st.st_mtime or 0.0)
+        birth = getattr(st, "st_birthtime", None)
+        date_added = float(
+            birth if (birth is not None and birth > 0) else (st.st_ctime or 0.0)
+        )
     except OSError:
         size = 0
+        date_added = 0.0
+        date_modified = 0.0
 
     title = ""
     artist = ""
@@ -642,6 +652,8 @@ def read_track_metadata(filepath: Path, library_root: Path) -> Track:
         rg_album_peak=rg_album_peak,
         track_total=track_total,
         disc_total=disc_total,
+        date_added=date_added,
+        date_modified=date_modified,
     )
 
 

@@ -8550,6 +8550,94 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertFalse(win._active_filters_sep.isVisible())
             win.close()
 
+    def test_os_timestamps_columns_sorting_and_smart_search(self):
+        """OS timestamps (Date Added / Date Modified) populate on scan, format, sort, and filter cleanly."""
+        import time
+        from datetime import datetime
+        from riffle.ui.models import FilterCriteria, TrackFilterProxyModel, TrackTableModel
+        from riffle.ui.common import format_timestamp
+        from riffle.app import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f1 = root / "older.wav"
+            f2 = root / "newer.wav"
+            _write_silent_wav(f1, seconds=1)
+            _write_silent_wav(f2, seconds=1)
+
+            now = time.time()
+            old_mtime = now - 20 * 86400  # 20 days ago
+            new_mtime = now - 3600        # 1 hour ago
+            os.utime(f1, (old_mtime, old_mtime))
+            os.utime(f2, (new_mtime, new_mtime))
+
+            t_old = read_track_metadata(f1, root)
+            t_new = read_track_metadata(f2, root)
+            self.assertGreater(t_old.date_added, 0.0)
+            self.assertGreater(t_new.date_added, 0.0)
+            self.assertAlmostEqual(t_old.date_modified, old_mtime, delta=2.0)
+            self.assertAlmostEqual(t_new.date_modified, new_mtime, delta=2.0)
+
+            # Build deterministic tracks for sorting & smart search checks
+            import dataclasses
+            t_a = dataclasses.replace(t_old, title="Old Song", date_added=now - 15 * 86400, date_modified=now - 15 * 86400)
+            t_b = dataclasses.replace(t_new, title="New Song", date_added=now - 1800, date_modified=now - 1800)
+
+            model = TrackTableModel()
+            model.set_tracks([t_a, t_b])
+            self.assertEqual(model.COLUMNS[23], "Date Added")
+            self.assertEqual(model.COLUMNS[24], "Date Modified")
+            self.assertIn(23, model.DEFAULT_HIDDEN_COLS)
+            self.assertIn(24, model.DEFAULT_HIDDEN_COLS)
+            self.assertEqual(
+                model.data(model.index(0, 23), Qt.ItemDataRole.DisplayRole),
+                format_timestamp(t_a.date_added),
+            )
+            self.assertIn(
+                format_timestamp(t_b.date_modified, include_seconds=True),
+                model.data(model.index(1, 24), Qt.ItemDataRole.ToolTipRole),
+            )
+
+            proxy = TrackFilterProxyModel()
+            proxy.setSourceModel(model)
+
+            # Descending sort on Date Added puts New Song first
+            proxy.sort(23, Qt.SortOrder.DescendingOrder)
+            self.assertEqual(proxy.data(proxy.index(0, 1)), "New Song")
+            self.assertEqual(proxy.data(proxy.index(1, 1)), "Old Song")
+
+            # Ascending sort on Date Modified puts Old Song first
+            proxy.sort(24, Qt.SortOrder.AscendingOrder)
+            self.assertEqual(proxy.data(proxy.index(0, 1)), "Old Song")
+            self.assertEqual(proxy.data(proxy.index(1, 1)), "New Song")
+
+            # Smart Search: relative age & negation
+            proxy.set_criteria(FilterCriteria(general="added:7d"))
+            self.assertEqual(proxy.rowCount(), 1)
+            self.assertEqual(proxy.data(proxy.index(0, 1)), "New Song")
+
+            proxy.set_criteria(FilterCriteria(general="-added:7d"))
+            self.assertEqual(proxy.rowCount(), 1)
+            self.assertEqual(proxy.data(proxy.index(0, 1)), "Old Song")
+
+            proxy.set_criteria(FilterCriteria(general="modified:24h"))
+            self.assertEqual(proxy.rowCount(), 1)
+            self.assertEqual(proxy.data(proxy.index(0, 1)), "New Song")
+
+            # Smart Search: exact ISO date
+            today_str = datetime.fromtimestamp(t_b.date_added).strftime("%Y-%m-%d")
+            proxy.set_criteria(FilterCriteria(general=f"added:{today_str}"))
+            self.assertEqual(proxy.rowCount(), 1)
+            self.assertEqual(proxy.data(proxy.index(0, 1)), "New Song")
+
+            # MainWindow hides Date Added / Date Modified by default on fresh & upgraded settings
+            settings = QSettings(str(root / "dates.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            self.assertTrue(win.table.isColumnHidden(23))
+            self.assertTrue(win.table.isColumnHidden(24))
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

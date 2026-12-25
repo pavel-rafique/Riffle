@@ -79,7 +79,7 @@ python3 -B main.py
 
 ### 1. Fast Library Browsing, Search & Built-in Preview
 * **Recursive Scan & Drag-and-Drop:** Scan whole music libraries recursively, or drag and drop individual audio files, folders, or `.m3u` / `.m3u8` playlists directly into the main table. **Clear** resets the main table while keeping **The Crate** intact.
-* **Power Search & 15+ Filters (`Ctrl+F`):** Accent- and punctuation-tolerant search across all core fields, folder paths, and audio specs (`24bit`, `96khz`, `hires`, `lossless`, `dsd`). Supports `"exact phrases"`, `-exclude`, `OR` / `|`, field prefixes (`artist:`, `album:`, `genre:`, `lang:`, `fmt:`, `path:`), and year ranges (`year:1970-1979`, `year:>=2020`).
+* **Power Search & 15+ Filters (`Ctrl+F`):** Accent- and punctuation-tolerant search across all core fields, folder paths, and audio specs (`24bit`, `96khz`, `hires`, `lossless`, `dsd`). Supports `"exact phrases"`, `-exclude`, `OR` / `|`, field prefixes (`artist:`, `album:`, `genre:`, `lang:`, `fmt:`, `path:`), year ranges (`year:1970-1979`, `year:>=2020`), and OS file-date filters (`added:7d`, `added:24h`, `added:today`, `modified:>=2026-12-01`).
 * **Smart Audit & Quality Filters:** Dedicated dropdowns for **Language**, **Genre**, and **Format** (including `<Untagged>`), toggleable **Decade** chips (`≤50s`–`2020s`), and a collapsible **More Filters** panel for **Quality** (`Lossless`, `Hi-Res / DSD`, `Lossy`, `32-bit`, `24-bit`, `16-bit`, `DXD` down to `44.1 kHz`), **Bitrate**, **Length**, and **Audit** checks (`Edited This Session` with amber highlights & `Was / Now` tooltips, `Path Out of Sync (Tag → File)`, `Multiple Artists (Suspected)`, `Missing Year/Language/Genre/Album Artist/Cover Art/ReplayGain`, `Missing Any Core Tag`).
 * **Column-Aware Isolate (`Ctrl+I` / `Ctrl+Shift+I`):** Press `Ctrl+I` (or right-click any cell) to instantly isolate songs matching that exact column & value (including `Album Artist`, `Artist`, `Album`, `Folder`, or `<Empty>` cells) without touching your active search/filters; press `Ctrl+Shift+I` to return right back, or `Ctrl+Q` to clear all filters.
 * **Sticky Edited Rows (`Ctrl+R`):** Editing a track under an active filter keeps it visible in place until you finish editing other columns; press `Ctrl+R` (or click **↻**) to unpin and re-apply filters.
@@ -175,7 +175,7 @@ python3 -B main.py
 | `Ctrl+Del` | Move selected tracks to OS System Trash |
 | `Del` | Remove selected tracks from the main list (files untouched) or from **The Crate** |
 | `F1` | Open searchable **Keyboard Shortcuts** cheatsheet |
-| `Right-Click Header` | Show or hide optional columns (`Composer`, `Sample Rate`, ReplayGain, `Path`, etc.) |
+| `Right-Click Header` | Show or hide optional columns (`Composer`, `Sample Rate`, `Bit Depth`, ReplayGain, `Date Added`, `Date Modified`, `Path`, etc.) |
 
 </details>
 
