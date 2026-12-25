@@ -340,6 +340,54 @@ class _ElidedProgressDialog(QProgressDialog):
         return self._elided_label.full_text()
 
 
+class _FitElidedLabel(ElidedLabel):
+    """ElidedLabel that hugs its exact text width so sibling status-bar widgets shift dynamically."""
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+
+    def sizeHint(self) -> QSize:
+        w = self.fontMetrics().horizontalAdvance(self._full_text) + 6 if self._full_text else 0
+        return QSize(w, super().sizeHint().height())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, super().minimumSizeHint().height())
+
+    def set_full_text(self, text: str):
+        super().set_full_text(text)
+        self.updateGeometry()
+
+
+class _ActiveFiltersLabel(ElidedLabel):
+    """Orange elided active-filters label with theme-text-colored separator dots."""
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setMinimumWidth(0)
+
+    def _update_elided(self):
+        if not self._full_text:
+            QLabel.setText(self, "")
+            return
+        avail = max(40, self.width() - 4)
+        elided = self.fontMetrics().elidedText(
+            self._full_text, Qt.TextElideMode.ElideRight, avail
+        )
+        text_color = QApplication.palette().color(QPalette.ColorRole.WindowText).name()
+        rich = html.escape(elided)
+        for pref in ("Active filters:", "Active filter:"):
+            if rich.startswith(pref):
+                rich = f"<span style='color:{text_color};'>{pref}</span>" + rich[len(pref):]
+                break
+        rich = rich.replace(
+            " &lt;&gt; ", f" <span style='color:{text_color};'>&lt;&gt;</span> "
+        )
+        QLabel.setText(self, rich)
+
+
 class MainWindow(QMainWindow):
     DECADES = [
         ("≤50s", 1000, 1959),
@@ -495,7 +543,7 @@ class MainWindow(QMainWindow):
         self.toggle_crate_btn.setIcon(
             ui_icon("folder-favorites", QStyle.StandardPixmap.SP_FileDialogListView)
         )
-        self.toggle_crate_btn.setToolTip("Show or hide The Crate staging panel")
+        self.toggle_crate_btn.setToolTip("Show or hide The Crate staging panel (Alt+C)")
         self.toggle_crate_btn.toggled.connect(self._on_toggle_crate)
 
         self.shortcuts_btn = QToolButton()
@@ -1294,13 +1342,34 @@ class MainWindow(QMainWindow):
 
         main_layout.addWidget(self.splitter, 1)
 
-        # Bottom status strip: stats on the left, now-playing track info on the right
+        # Bottom status strip: stats + active filters on the left, now-playing track info on the right
         sb = self.statusBar()
         sb.setSizeGripEnabled(True)
         sb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         sb.setMinimumWidth(80)
-        self.stats_label = ElidedLabel("No folder scanned yet.")
-        sb.addWidget(self.stats_label, 1)
+
+        left_status = QWidget()
+        left_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        left_status_lay = QHBoxLayout(left_status)
+        left_status_lay.setContentsMargins(0, 0, 0, 0)
+        left_status_lay.setSpacing(6)
+
+        self.stats_label = _FitElidedLabel("No folder scanned yet.")
+        left_status_lay.addWidget(self.stats_label, 0)
+
+        self._active_filters_sep = QLabel("|")
+        self._active_filters_sep.setStyleSheet("color: #9ca3af;")
+        self._active_filters_sep.setVisible(False)
+        left_status_lay.addWidget(self._active_filters_sep, 0)
+
+        self.active_filters_label = _ActiveFiltersLabel("")
+        self.active_filters_label.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.active_filters_label.setStyleSheet("color: #d97706; font-weight: 600;")
+        left_status_lay.addWidget(self.active_filters_label, 1)
+
+        sb.addWidget(left_status, 1)
         sb.addPermanentWidget(self.player_bar.track_label, 1)
 
         # --- Keyboard Shortcuts ---
@@ -1356,9 +1425,17 @@ class MainWindow(QMainWindow):
         scroll_sel_prev_shortcut.activated.connect(lambda: self.scroll_to_selected_track(-1))
         self._scroll_sel_prev_shortcut = scroll_sel_prev_shortcut
 
-        focus_cycle_shortcut = QShortcut(QKeySequence("Alt+F"), self)
-        focus_cycle_shortcut.activated.connect(self.toggle_main_crate_focus)
-        self._focus_cycle_shortcut = focus_cycle_shortcut
+        focus_main_shortcut = QShortcut(QKeySequence("Alt+1"), self)
+        focus_main_shortcut.activated.connect(self.focus_main_list)
+        self._focus_main_shortcut = focus_main_shortcut
+
+        focus_crate_shortcut = QShortcut(QKeySequence("Alt+2"), self)
+        focus_crate_shortcut.activated.connect(self.focus_crate)
+        self._focus_crate_shortcut = focus_crate_shortcut
+
+        toggle_crate_shortcut = QShortcut(QKeySequence("Alt+C"), self)
+        toggle_crate_shortcut.activated.connect(self.toggle_crate_btn.toggle)
+        self._toggle_crate_shortcut = toggle_crate_shortcut
 
         ttf_preview_shortcut = QShortcut(QKeySequence("Ctrl+Shift+T"), self)
         ttf_preview_shortcut.activated.connect(lambda: self.open_tag_to_file_dialog())
@@ -1915,13 +1992,16 @@ class MainWindow(QMainWindow):
             self, "Select Music Folder", start_dir
         )
         if folder:
-            if folder != self.library_root:
-                self.model.set_tracks([])
-                self._reset_dynamic_combos()
             self.library_root = folder
             self.folder_edit.setText(folder)
             self.settings.setValue("last_folder", folder)
-            self.stats_label.setText("Folder ready. Click 'Scan' to load songs.")
+            self.apply_filters()
+            if self.model.rowCount() > 0:
+                self.statusBar().showMessage(
+                    "Library folder updated. Click 'Scan' to load songs from it.", 3500
+                )
+            else:
+                self.stats_label.setText("Folder ready. Click 'Scan' to load songs.")
 
     def _reset_dynamic_combos(self):
         for combo in (self.language_combo, self.genre_combo, self.format_combo):
@@ -2412,7 +2492,67 @@ class MainWindow(QMainWindow):
                 )
         self._update_refresh_filters_button()
         self._update_more_filters_button_label()
+        self._update_active_filters_label(criteria)
         self.update_stats()
+
+    def _update_active_filters_label(self, criteria: FilterCriteria):
+        parts: list[str] = []
+        if criteria.general:
+            parts.append(f'Search: "{criteria.general}"')
+        if criteria.artist:
+            parts.append(f"Artist: {criteria.artist}")
+        if criteria.album:
+            parts.append(f"Album: {criteria.album}")
+        if criteria.genre and criteria.genre.upper() != "ALL":
+            parts.append(f"Genre: {criteria.genre}")
+        if criteria.language and criteria.language.upper() != "ALL":
+            parts.append(f"Language: {criteria.language}")
+        if criteria.fmt and criteria.fmt.upper() != "ALL":
+            parts.append(f"Format: {criteria.fmt}")
+        if criteria.year_from is not None and criteria.year_to is not None:
+            parts.append(f"Year: {criteria.year_from}–{criteria.year_to}")
+        elif criteria.year_from is not None:
+            parts.append(f"Year: ≥{criteria.year_from}")
+        elif criteria.year_to is not None:
+            parts.append(f"Year: ≤{criteria.year_to}")
+        if criteria.title:
+            parts.append(f"Title: {criteria.title}")
+        if criteria.path_sub:
+            parts.append(f"Folder: {criteria.path_sub}")
+        if criteria.composer:
+            parts.append(f"Composer: {criteria.composer}")
+        if criteria.comment:
+            parts.append(f"Comment: {criteria.comment}")
+        if criteria.audio_spec and criteria.audio_spec.upper() != "ALL":
+            parts.append(f"Quality: {criteria.audio_spec}")
+        if criteria.bitrate_min is not None and criteria.bitrate_max is not None:
+            parts.append(f"Bitrate: {criteria.bitrate_min}–{criteria.bitrate_max}k")
+        elif criteria.bitrate_min is not None:
+            parts.append(f"Bitrate: ≥{criteria.bitrate_min}k")
+        elif criteria.bitrate_max is not None:
+            parts.append(f"Bitrate: ≤{criteria.bitrate_max}k")
+        if criteria.dur_min is not None or criteria.dur_max is not None:
+            d_min = self.dur_min_edit.text().strip()
+            d_max = self.dur_max_edit.text().strip()
+            if d_min and d_max:
+                parts.append(f"Length: {d_min}–{d_max}")
+            elif d_min:
+                parts.append(f"Length: ≥{d_min}")
+            elif d_max:
+                parts.append(f"Length: ≤{d_max}")
+        if criteria.audit and criteria.audit.upper() != "ALL":
+            parts.append(f"Audit: {criteria.audit}")
+        if criteria.isolate_field:
+            iso = self._isolate_display or criteria.isolate_value or criteria.isolate_field
+            parts.append(f"Isolated: {iso}")
+
+        if parts:
+            prefix = "Active filter: " if len(parts) == 1 else "Active filters: "
+            summary = prefix + " <> ".join(parts)
+        else:
+            summary = ""
+        self.active_filters_label.set_full_text(summary)
+        self._active_filters_sep.setVisible(bool(summary))
 
     @staticmethod
     def _isolate_spec_for_column(col: int, track: Track) -> Optional[tuple[str, str, str, str]]:
@@ -2723,20 +2863,19 @@ class MainWindow(QMainWindow):
         fw = QApplication.focusWidget()
         return fw is not None and (fw is self.crate_panel or self.crate_panel.isAncestorOf(fw))
 
-    def toggle_main_crate_focus(self):
-        """Cycles keyboard focus between the Main List and The Crate (Alt+F)."""
-        if self._is_crate_focused():
-            self.table.setFocus()
-            self._mark_active_list("table")
-            self._refresh_artwork_panel()
+    def focus_main_list(self):
+        """Focuses the Main List (Alt+1)."""
+        self.table.setFocus()
+        self._mark_active_list("table")
+        self._refresh_artwork_panel()
+
+    def focus_crate(self):
+        """Focuses The Crate if it is open (Alt+2)."""
+        if not self.crate_panel.isVisible():
             return
-        if self.crate_panel.isVisible():
-            self.crate_panel.tree.setFocus()
-            self._mark_active_list("crate")
-            self._refresh_artwork_panel()
-        else:
-            self.table.setFocus()
-            self._mark_active_list("table")
+        self.crate_panel.tree.setFocus()
+        self._mark_active_list("crate")
+        self._refresh_artwork_panel()
 
     def _scroll_to_selected_crate_track(self, step: int = 1) -> bool:
         """Scrolls to / cycles through selected songs in The Crate without altering selection."""
@@ -5696,7 +5835,7 @@ class MainWindow(QMainWindow):
         self._refresh_tag_to_file_sync_badge()
         self.statusBar().showMessage("Dismissed Tag → File path-sync reminder.", 3000)
 
-    def open_tag_to_file_for_out_of_sync(self):
+    def open_tag_to_file_for_out_of_sync(self, _checked: bool = False, *, warning_banner: str = ""):
         if self._is_undo_worker_busy():
             QMessageBox.information(
                 self, "Busy", "Wait for the current tag or file operation to finish."
@@ -5717,7 +5856,9 @@ class MainWindow(QMainWindow):
             self.library_root,
         )
         init_pat = self._inferred_sync_pattern if not org_pattern else None
-        if init_pat:
+        if warning_banner:
+            banner = warning_banner
+        elif init_pat:
             banner = (
                 f"Showing {len(pending)} edited track(s). Detected naming pattern from "
                 "existing paths — review before applying."
@@ -5761,12 +5902,64 @@ class MainWindow(QMainWindow):
         )
         dlg.exec()
 
+    def _prompt_tag_to_file_scope(self, n_pending: int, n_selected: int) -> str:
+        """Asks whether to organize out-of-sync edited songs or currently selected songs.
+
+        Returns 'pending', 'selected', or '' if dismissed via Esc / window close.
+        """
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Tag → File")
+        dlg.setModal(True)
+        choice = [""]
+
+        root = QVBoxLayout(dlg)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        icon_lbl = QLabel(dlg)
+        icon_lbl.setPixmap(
+            self.style()
+            .standardIcon(QStyle.StandardPixmap.SP_MessageBoxQuestion)
+            .pixmap(32, 32)
+        )
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignTop)
+        body.addWidget(icon_lbl)
+
+        msg_lbl = QLabel(
+            f"You have {n_pending} out-of-sync edited song{'s' if n_pending != 1 else ''}, "
+            f"and {n_selected} song{'s' if n_selected != 1 else ''} selected.\n\n"
+            "Which songs would you like to organize?",
+            dlg,
+        )
+        msg_lbl.setWordWrap(True)
+        body.addWidget(msg_lbl, 1)
+        root.addLayout(body)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        pending_btn = QPushButton(f"Out-of-Sync Edited ({n_pending})", dlg)
+        pending_btn.setDefault(True)
+        selected_btn = QPushButton(f"Selected Songs ({n_selected})", dlg)
+
+        def _pick(val: str):
+            choice[0] = val
+            dlg.accept()
+
+        pending_btn.clicked.connect(lambda: _pick("pending"))
+        selected_btn.clicked.connect(lambda: _pick("selected"))
+        btn_row.addWidget(pending_btn)
+        btn_row.addWidget(selected_btn)
+        root.addLayout(btn_row)
+
+        dlg.exec()
+        return choice[0]
+
     def run_quick_tag_to_file(self, _checked: bool = False, *, confirm: bool = True):
         tracks = self.selected_tracks()
-        if not tracks:
-            if self._live_pending_path_sync_tracks():
-                self.open_tag_to_file_for_out_of_sync()
-                return
+        pending = self._live_pending_path_sync_tracks()
+        if not tracks and not pending:
             QMessageBox.information(self, "No Selection", "Select one or more songs first.")
             return
         if self._is_undo_worker_busy():
@@ -5775,13 +5968,26 @@ class MainWindow(QMainWindow):
             )
             return
 
-        if self.settings.value("organize_always_preview", False, type=bool):
-            self.open_tag_to_file_dialog()
-            return
-
         pattern = self.settings.value("organize_pattern", "", type=str).strip()
-        base_dir = self.settings.value("organize_base_dir", "", type=str).strip() or self.library_root
-        if not pattern or (not is_absolute_pattern(pattern) and not base_dir):
+        org_base = self.settings.value("organize_base_dir", "", type=str).strip()
+        selected_base_dir = org_base or self.library_root
+        pending_base_dir = resolve_effective_organize_base(org_base, self.library_root)
+        always_preview = self.settings.value("organize_always_preview", False, type=bool)
+
+        if not pattern or (
+            not is_absolute_pattern(pattern) and not (selected_base_dir or pending_base_dir)
+        ):
+            if pending:
+                if not tracks or {t.abs_path for t in tracks} == {t.abs_path for t in pending}:
+                    self.open_tag_to_file_for_out_of_sync()
+                    return
+                if confirm:
+                    choice = self._prompt_tag_to_file_scope(len(pending), len(tracks))
+                    if choice == "pending":
+                        self.open_tag_to_file_for_out_of_sync()
+                        return
+                    if choice != "selected":
+                        return
             self.open_tag_to_file_dialog(
                 warning_banner="Set your Library Folder and Naming Pattern first, then click Apply."
             )
@@ -5791,14 +5997,62 @@ class MainWindow(QMainWindow):
         move_comp = self.settings.value("organize_move_companions", True, type=bool)
         prune_empty = self.settings.value("organize_prune_empty", True, type=bool)
 
-        plan = build_organize_plan(
-            tracks=tracks,
-            base_dir=base_dir,
-            pattern=pattern,
-            mode="move",
-            collision_policy=collision,
-            move_companions=move_comp,
-        )
+        using_pending = False
+        base_dir = selected_base_dir
+        plan = None
+
+        if not tracks:
+            using_pending = True
+            tracks = pending
+            base_dir = pending_base_dir
+        else:
+            plan = build_organize_plan(
+                tracks=tracks,
+                base_dir=selected_base_dir,
+                pattern=pattern,
+                mode="move",
+                collision_policy=collision,
+                move_companions=move_comp,
+            )
+            if pending:
+                sel_paths = {t.abs_path for t in tracks}
+                pend_paths = {t.abs_path for t in pending}
+                if sel_paths == pend_paths:
+                    using_pending = True
+                    base_dir = pending_base_dir
+                    if base_dir != selected_base_dir:
+                        plan = None
+                elif plan.actionable_count == 0 and not plan.has_warnings:
+                    using_pending = True
+                    tracks = pending
+                    base_dir = pending_base_dir
+                    plan = None
+                elif confirm:
+                    choice = self._prompt_tag_to_file_scope(len(pending), len(tracks))
+                    if choice == "pending":
+                        using_pending = True
+                        tracks = pending
+                        base_dir = pending_base_dir
+                        plan = None
+                    elif choice != "selected":
+                        return
+
+        if always_preview:
+            if using_pending:
+                self.open_tag_to_file_for_out_of_sync()
+            else:
+                self.open_tag_to_file_dialog()
+            return
+
+        if plan is None:
+            plan = build_organize_plan(
+                tracks=tracks,
+                base_dir=base_dir,
+                pattern=pattern,
+                mode="move",
+                collision_policy=collision,
+                move_companions=move_comp,
+            )
 
         if plan.has_warnings:
             n_missing = sum(1 for it in plan.items if it.status == "missing_tag")
@@ -5811,11 +6065,15 @@ class MainWindow(QMainWindow):
                 reasons.append(f"{n_conflict} filename conflict(s)")
             if n_err:
                 reasons.append(f"{n_err} error(s)")
-            self.open_tag_to_file_dialog(
-                warning_banner="Quick Tag → File paused for review: "
+            warn_msg = (
+                "Quick Tag → File paused for review: "
                 + ", ".join(reasons)
                 + ". Fix tags or review unchecked rows before applying."
             )
+            if using_pending:
+                self.open_tag_to_file_for_out_of_sync(warning_banner=warn_msg)
+            else:
+                self.open_tag_to_file_dialog(warning_banner=warn_msg)
             return
 
         if plan.actionable_count == 0:
@@ -5898,7 +6156,10 @@ class MainWindow(QMainWindow):
 
             clicked = confirm_box.clickedButton()
             if clicked == preview_btn:
-                self.open_tag_to_file_dialog()
+                if using_pending:
+                    self.open_tag_to_file_for_out_of_sync()
+                else:
+                    self.open_tag_to_file_dialog()
                 return
             if clicked != proceed_btn:
                 return

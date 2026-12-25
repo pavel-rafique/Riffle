@@ -390,7 +390,7 @@ def build_manual_html() -> str:
   <li><b>Sweep-Select Drag:</b> Click and drag across <i>unselected</i> rows to highlight a contiguous range of songs effortlessly.</li>
   <li><b>Ordered Drag to Crate:</b> Hold <span class="kbd">Ctrl</span> and click songs in any custom sequence, then drag any selected row into <b>The Crate</b> (or press <span class="kbd">Ctrl+D</span>) — Riffle preserves your exact click order!</li>
   <li><b>Scroll to Selection (<span class="kbd">Alt+S</span> / <span class="kbd">Alt+Shift+S</span>):</b> Jumps straight to your selected song(s) in visual order without losing selection — super handy after sorting or scrolling away.</li>
-  <li><b>Switch Focus (<span class="kbd">Alt+F</span>):</b> Cycles keyboard focus between the Main List and The Crate.</li>
+  <li><b>Switch Focus (<span class="kbd">Alt+1</span> / <span class="kbd">Alt+2</span>) &amp; Toggle Crate (<span class="kbd">Alt+C</span>):</b> Jump directly to the Main List (<span class="kbd">Alt+1</span>) or The Crate (<span class="kbd">Alt+2</span>, when open), and show or hide The Crate anytime with <span class="kbd">Alt+C</span>.</li>
   <li><b>Locate from Crate (<span class="kbd">Ctrl+M</span>):</b> With one or more Crate songs selected, press <span class="kbd">Ctrl+M</span> to highlight them in the main table (automatically clearing filters if hidden).</li>
 </ul>
 

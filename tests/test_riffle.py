@@ -5978,34 +5978,92 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             )
             win.close()
 
-    def test_alt_f_toggles_focus_between_main_list_and_crate(self):
-        """Alt+F cycles focus & active list between Main Table and Crate (without opening a closed Crate)."""
-        from unittest.mock import patch
-
+    def test_alt_1_and_alt_2_focus_main_list_and_crate(self):
+        """Alt+1 focuses Main Table; Alt+2 focuses Crate only when it is open."""
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:
-            settings = QSettings(str(Path(tmp) / "alt_f.ini"), QSettings.Format.IniFormat)
+            settings = QSettings(str(Path(tmp) / "alt_1_2.ini"), QSettings.Format.IniFormat)
             win = MainWindow(settings=settings)
             win.crate_panel.setVisible(True)
             win.show()
             app.processEvents()
 
-            # Main focused -> Alt+F moves to Crate
-            with patch.object(win, "_is_crate_focused", return_value=False):
-                win.toggle_main_crate_focus()
-                self.assertEqual(win._last_active_list, "crate")
+            # Alt+2 moves focus & active list to Crate when open
+            win.focus_crate()
+            self.assertEqual(win._last_active_list, "crate")
 
-            # Crate focused -> Alt+F moves back to Main Table
-            with patch.object(win, "_is_crate_focused", return_value=True):
-                win.toggle_main_crate_focus()
-                self.assertEqual(win._last_active_list, "table")
+            # Alt+1 moves focus & active list back to Main Table
+            win.focus_main_list()
+            self.assertEqual(win._last_active_list, "table")
 
-            # Crate hidden -> Alt+F stays on Main Table and keeps Crate hidden
+            # Crate hidden -> Alt+2 leaves active list on Main Table and keeps Crate hidden
             win.crate_panel.setVisible(False)
-            with patch.object(win, "_is_crate_focused", return_value=False):
-                win.toggle_main_crate_focus()
-                self.assertEqual(win._last_active_list, "table")
-                self.assertFalse(win.crate_panel.isVisible())
+            win.focus_crate()
+            self.assertEqual(win._last_active_list, "table")
+            self.assertFalse(win.crate_panel.isVisible())
+
+            # Alt+C toggles the Crate button & panel visibility
+            from PyQt6.QtGui import QKeySequence
+
+            self.assertEqual(
+                win._toggle_crate_shortcut.key().toString(),
+                QKeySequence("Alt+C").toString(),
+            )
+            was_checked = win.toggle_crate_btn.isChecked()
+            win._toggle_crate_shortcut.activated.emit()
+            self.assertEqual(win.toggle_crate_btn.isChecked(), not was_checked)
+            self.assertEqual(win.crate_panel.isVisible(), not was_checked)
+            win._toggle_crate_shortcut.activated.emit()
+            self.assertEqual(win.toggle_crate_btn.isChecked(), was_checked)
+            win.close()
+
+    def test_main_table_horizontal_scroll_step_clamped(self):
+        """Main table keeps ScrollPerPixel and clamps horizontal singleStep across resizes."""
+        from PyQt6.QtWidgets import QAbstractItemView
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "hscroll.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.resize(1400, 800)
+            win.show()
+            app.processEvents()
+            self.assertEqual(
+                win.table.horizontalScrollMode(),
+                QAbstractItemView.ScrollMode.ScrollPerPixel,
+            )
+            self.assertEqual(win.table.horizontalScrollBar().singleStep(), 20)
+            win.resize(1800, 900)
+            app.processEvents()
+            self.assertEqual(win.table.horizontalScrollBar().singleStep(), 20)
+            win.close()
+
+    def test_choose_folder_preserves_loaded_main_list(self):
+        """Choosing a new folder updates library_root & organize context without clearing loaded tracks."""
+        from unittest.mock import patch
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f1 = root / "01 - Track.wav"
+            _write_silent_wav(f1, seconds=1)
+            other_dir = root / "OtherLib"
+            other_dir.mkdir()
+
+            settings = QSettings(str(root / "choose_folder.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            trk = read_track_metadata(f1, root)
+            win.library_root = str(root)
+            win.model.set_tracks([trk])
+            app.processEvents()
+
+            with patch("riffle.app.QFileDialog.getExistingDirectory", return_value=str(other_dir)):
+                win.choose_folder()
+            app.processEvents()
+
+            self.assertEqual(win.library_root, str(other_dir))
+            self.assertEqual(win.folder_edit.text(), str(other_dir))
+            self.assertEqual(win.model.rowCount(), 1)
             win.close()
 
     def test_drop_playlist_file_into_crate(self):
@@ -8112,6 +8170,385 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             res_sil = analyze_track_quality(read_track_metadata(sil_p, root), scan_mode="full")
             self.assertGreaterEqual(res_sil.trailing_silence_sec, 10.0)
             self.assertIn("excessive_silence", res_sil.flags)
+
+    def test_audio_quality_dialog_focuses_start_audit_for_enter(self):
+        """AudioQualityDialog focuses Start Audit on open and Enter activates it only when focused."""
+        from unittest.mock import patch
+        from PyQt6.QtCore import QEvent
+        from PyQt6.QtGui import QKeyEvent
+        from riffle.ui.dialogs.quality import AudioQualityDialog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "q_focus.ini"), QSettings.Format.IniFormat)
+            dlg = AudioQualityDialog(
+                selected_tracks=[],
+                filtered_tracks=[],
+                all_tracks=[],
+                settings=settings,
+                auto_start=False,
+            )
+            dlg.show()
+            app.processEvents()
+            app.processEvents()
+
+            from PyQt6.QtWidgets import QStyle, QStyleOptionButton
+            opt = QStyleOptionButton()
+            dlg.start_btn.initStyleOption(opt)
+            self.assertIs(dlg.focusWidget(), dlg.start_btn)
+            self.assertTrue(bool(opt.state & QStyle.StateFlag.State_HasFocus))
+            self.assertTrue(bool(opt.state & QStyle.StateFlag.State_KeyboardFocusChange))
+            self.assertFalse(dlg.start_btn.autoDefault())
+            self.assertFalse(dlg.start_btn.isDefault())
+
+            clicks: list[int] = []
+            dlg.start_btn.clicked.disconnect()
+            dlg.start_btn.clicked.connect(lambda: clicks.append(1))
+
+            with patch.object(dlg.start_btn, "hasFocus", return_value=True):
+                ev = QKeyEvent(
+                    QEvent.Type.KeyPress,
+                    Qt.Key.Key_Return,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                dlg.keyPressEvent(ev)
+            self.assertEqual(len(clicks), 1)
+
+            # When focus is elsewhere (e.g. search box), Enter must NOT trigger Start Audit
+            with patch.object(dlg.start_btn, "hasFocus", return_value=False):
+                ev2 = QKeyEvent(
+                    QEvent.Type.KeyPress,
+                    Qt.Key.Key_Return,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                dlg.keyPressEvent(ev2)
+            self.assertEqual(len(clicks), 1)
+
+            dlg.close()
+
+    def test_tag_lookup_rerun_resets_upper_list_and_previous_scan(self):
+        """Re-Run Lookup clears previous scan results, upper list rows/combos, diffs, and cover state."""
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QComboBox
+        from riffle.tag_lookup import LookupCandidate, TrackLookupResult
+        from riffle.ui.dialogs.tag_lookup import TagLookupDialog
+
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            t1 = Track(
+                abs_path=str(Path(tmp) / "a.flac"),
+                rel_path="a.flac",
+                title="Old One",
+                artist="Artist A",
+                album_artist="Artist A",
+                album="Album A",
+                composer="",
+                genre="",
+                language="",
+                comment="",
+                year=None,
+                raw_date="",
+                track_num=1,
+                disc_num=1,
+                fmt="FLAC",
+                is_lossless=True,
+                is_hires=False,
+                sample_rate=44100,
+                bit_depth=16,
+                bitrate=900,
+                duration=180.0,
+                size=1000,
+            )
+            t2 = dataclasses.replace(
+                t1,
+                abs_path=str(Path(tmp) / "b.flac"),
+                rel_path="b.flac",
+                title="Old Two",
+                artist="Artist B",
+                album_artist="Artist B",
+                album="Album B",
+            )
+            cand1 = LookupCandidate(
+                source="MusicBrainz",
+                title="New One",
+                artists=["Artist A"],
+                album="Album A",
+                original_date="2020-01-01",
+                cover_url="https://example.invalid/1.jpg",
+                score=92.0,
+            )
+            cand2 = LookupCandidate(
+                source="Deezer",
+                title="New Two",
+                artists=["Artist B"],
+                album="Album B",
+                original_date="2021-02-02",
+                score=88.0,
+            )
+
+            # 1. Multi-track dialog
+            dlg = TagLookupDialog([t1, t2], auto_start=False)
+            dlg.apply_lookup_results([
+                TrackLookupResult(track=t1, query="q1", candidates=[cand1], selected_idx=0),
+                TrackLookupResult(track=t2, query="q2", candidates=[cand2], selected_idx=0),
+            ])
+            self.assertTrue(dlg.apply_btn.isEnabled())
+            self.assertIn("New One", dlg.tracks_table.item(0, 2).text())
+            combo0 = dlg.tracks_table.cellWidget(0, 4)
+            self.assertIsInstance(combo0, QComboBox)
+            self.assertEqual(combo0.count(), 1)
+            self.assertEqual(dlg.diff_table.item(0, 3).text(), "New One")
+
+            with patch("riffle.ui.dialogs.tag_lookup.TagLookupWorker.start", return_value=None):
+                dlg._start_lookup(force_deep=False)
+
+            self.assertEqual(dlg.tracks_table.item(0, 2).text(), "Pending...")
+            self.assertEqual(dlg.tracks_table.item(0, 3).text(), "—")
+            self.assertEqual(dlg.tracks_table.item(1, 2).text(), "Pending...")
+            self.assertEqual(combo0.count(), 0)
+            self.assertEqual(dlg.diff_table.item(0, 3).text(), "")
+            self.assertFalse(dlg.apply_btn.isEnabled())
+            self.assertFalse(dlg._proposed_values)
+            self.assertFalse(dlg._field_checked)
+            self.assertFalse(dlg._cover_checked)
+
+            # 1b. Checked-only lookup: uncheck row 0, re-run scans only row 1 and preserves row 0
+            dlg._finish_worker_ui()
+            dlg.apply_lookup_results([
+                TrackLookupResult(track=t1, query="q1", candidates=[cand1], selected_idx=0),
+                TrackLookupResult(track=t2, query="q2", candidates=[cand2], selected_idx=0),
+            ])
+            dlg._set_track_enabled_ui(0, False)
+            with patch("riffle.ui.dialogs.tag_lookup.TagLookupWorker.start", return_value=None):
+                dlg._start_lookup(force_deep=False)
+            self.assertEqual([t.abs_path for t in dlg._worker.tracks], [t2.abs_path])
+            self.assertIn("New One", dlg.tracks_table.item(0, 2).text())
+            self.assertEqual(combo0.count(), 1)
+            self.assertEqual(dlg.tracks_table.item(1, 2).text(), "Pending...")
+            combo1 = dlg.tracks_table.cellWidget(1, 4)
+            self.assertEqual(combo1.count(), 0)
+
+            # Simulate worker finishing index 0 (which must map back to row 1)
+            cand2_new = LookupCandidate(
+                source="iTunes",
+                title="Refreshed Two",
+                artists=["Artist B"],
+                album="Album B",
+                original_date="2022-03-03",
+                score=95.0,
+            )
+            dlg._on_worker_track_done(
+                0,
+                TrackLookupResult(track=t2, query="q2_new", candidates=[cand2_new], selected_idx=0),
+            )
+            self.assertIn("New One", dlg.tracks_table.item(0, 2).text())
+            self.assertIn("Refreshed Two", dlg.tracks_table.item(1, 2).text())
+
+            # 1c. 0 songs checked: no worker started
+            dlg._finish_worker_ui()
+            dlg._worker = None
+            dlg._set_track_enabled_ui(1, False)
+            with patch("riffle.ui.dialogs.tag_lookup.TagLookupWorker.start", return_value=None):
+                dlg._start_lookup(force_deep=False)
+            self.assertIsNone(dlg._worker)
+            self.assertIn("No songs checked", dlg.summary_lbl.text())
+            dlg.close()
+
+            # 2. Single-track dialog
+            dlg_single = TagLookupDialog([t1], auto_start=False)
+            dlg_single.apply_lookup_results([
+                TrackLookupResult(track=t1, query="q1", candidates=[cand1], selected_idx=0),
+            ])
+            self.assertEqual(dlg_single.candidates_table.rowCount(), 1)
+            self.assertEqual(dlg_single.diff_table.item(0, 3).text(), "New One")
+
+            with patch("riffle.ui.dialogs.tag_lookup.TagLookupWorker.start", return_value=None):
+                dlg_single._start_lookup(force_deep=False)
+
+            self.assertEqual(dlg_single.candidates_table.rowCount(), 0)
+            self.assertEqual(dlg_single.diff_table.item(0, 3).text(), "")
+            self.assertFalse(dlg_single.apply_btn.isEnabled())
+            dlg_single.close()
+
+    def test_quick_tag_to_file_handles_out_of_sync_and_selection_scope(self):
+        """Quick Tag -> File opens out-of-sync edited tracks when selection is synced, and prompts when both are actionable."""
+        from unittest.mock import patch
+        from riffle.app import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_synced = root / "Artist S - Song S.flac"
+            p_ed1 = root / "Old1.flac"
+            p_ed2 = root / "Old2.flac"
+            p_other = root / "OtherUnsynced.flac"
+            for p in (p_synced, p_ed1, p_ed2, p_other):
+                p.write_bytes(b"fLaC")
+
+            def _mk(p: Path, artist: str, title: str) -> Track:
+                return Track(
+                    abs_path=str(p),
+                    rel_path=p.name,
+                    title=title,
+                    artist=artist,
+                    album_artist=artist,
+                    album="Alb",
+                    composer="",
+                    genre="",
+                    language="",
+                    comment="",
+                    year=None,
+                    raw_date="",
+                    track_num=1,
+                    disc_num=1,
+                    fmt="FLAC",
+                    is_lossless=True,
+                    is_hires=False,
+                    sample_rate=44100,
+                    bit_depth=16,
+                    bitrate=900,
+                    duration=180.0,
+                    size=4,
+                )
+
+            tracks = [
+                _mk(p_synced, "Artist S", "Song S"),
+                _mk(p_ed1, "Artist 1", "New1"),
+                _mk(p_ed2, "Artist 2", "New2"),
+                _mk(p_other, "Artist O", "Other"),
+            ]
+            win = MainWindow()
+            win.settings = QSettings(str(root / "test_org.ini"), QSettings.Format.IniFormat)
+            win.library_root = str(root)
+            win.settings.setValue("organize_pattern", "%artist% - %title%")
+            win.settings.setValue("organize_base_dir", str(root))
+            win.settings.setValue("organize_always_preview", False)
+            win.settings.setValue("organize_remind_on_exit", False)
+            win.model.set_tracks(tracks)
+            win._pending_path_sync = {str(p_ed1), str(p_ed2)}
+            win._refresh_tag_to_file_sync_badge()
+            app.processEvents()
+
+            # 1. Selection is already in sync + preview OFF -> runs Quick confirmation on the 2 out-of-sync tracks (not full preview)
+            seen_quick_texts: list[str] = []
+
+            def _fake_qmsg_exec(box_self):
+                seen_quick_texts.append(box_self.text())
+                return 0  # cancel
+
+            with (
+                patch.object(win, "selected_tracks", return_value=[tracks[0]]),
+                patch.object(win, "_prompt_tag_to_file_scope") as mock_prompt,
+                patch.object(win, "open_tag_to_file_for_out_of_sync") as mock_open_oos,
+                patch("riffle.app.QMessageBox.exec", _fake_qmsg_exec),
+            ):
+                win.run_quick_tag_to_file()
+                mock_prompt.assert_not_called()
+                mock_open_oos.assert_not_called()
+                self.assertEqual(len(seen_quick_texts), 1)
+                self.assertIn("2", seen_quick_texts[0])
+                self.assertIn("New1", seen_quick_texts[0])
+                self.assertIn("New2", seen_quick_texts[0])
+
+            # 1b. Selection is already in sync + preview ON -> opens full preview dialog for out-of-sync tracks
+            win.settings.setValue("organize_always_preview", True)
+            with (
+                patch.object(win, "selected_tracks", return_value=[tracks[0]]),
+                patch.object(win, "_prompt_tag_to_file_scope") as mock_prompt,
+                patch.object(win, "open_tag_to_file_for_out_of_sync") as mock_open_oos,
+            ):
+                win.run_quick_tag_to_file()
+                mock_prompt.assert_not_called()
+                mock_open_oos.assert_called_once()
+            win.settings.setValue("organize_always_preview", False)
+
+            # 2. Selection is 1 of 2 out-of-sync tracks -> prompts for scope; choosing "pending" with preview OFF runs Quick confirmation for all 2
+            seen_quick_texts.clear()
+            with (
+                patch.object(win, "selected_tracks", return_value=[tracks[1]]),
+                patch.object(win, "_prompt_tag_to_file_scope", return_value="pending") as mock_prompt,
+                patch.object(win, "open_tag_to_file_for_out_of_sync") as mock_open_oos,
+                patch("riffle.app.QMessageBox.exec", _fake_qmsg_exec),
+            ):
+                win.run_quick_tag_to_file()
+                mock_prompt.assert_called_once_with(2, 1)
+                mock_open_oos.assert_not_called()
+                self.assertEqual(len(seen_quick_texts), 1)
+                self.assertIn("New1", seen_quick_texts[0])
+                self.assertIn("New2", seen_quick_texts[0])
+
+            # 3. Selection is a different actionable track -> prompts; dismissing (Esc / "") aborts cleanly
+            with (
+                patch.object(win, "selected_tracks", return_value=[tracks[3]]),
+                patch.object(win, "_prompt_tag_to_file_scope", return_value="") as mock_prompt,
+                patch.object(win, "open_tag_to_file_for_out_of_sync") as mock_open_oos,
+                patch.object(win, "open_tag_to_file_dialog") as mock_open_dlg,
+            ):
+                win.run_quick_tag_to_file()
+                mock_prompt.assert_called_once_with(2, 1)
+                mock_open_oos.assert_not_called()
+                mock_open_dlg.assert_not_called()
+
+            # 4. Selection is the exact same set as pending + preview ON -> no scope prompt, opens out-of-sync preview
+            win.settings.setValue("organize_always_preview", True)
+            with (
+                patch.object(win, "selected_tracks", return_value=[tracks[1], tracks[2]]),
+                patch.object(win, "_prompt_tag_to_file_scope") as mock_prompt,
+                patch.object(win, "open_tag_to_file_for_out_of_sync") as mock_open_oos,
+            ):
+                win.run_quick_tag_to_file()
+                mock_prompt.assert_not_called()
+                mock_open_oos.assert_called_once()
+
+            win.close()
+
+    def test_active_filters_orange_label_updates_and_clears(self):
+        """Bottom status bar shows orange active filters beside stats with separator and hides when cleared."""
+        from riffle.app import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "af_lbl.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.show()
+            app.processEvents()
+            self.assertEqual(win.active_filters_label.full_text(), "")
+            self.assertEqual(win.stats_label.x(), 0)
+            self.assertFalse(win._active_filters_sep.isVisible())
+            self.assertIn("#d97706", win.active_filters_label.styleSheet())
+
+            win.search_edit.setText("rock")
+            win.apply_filters()
+            app.processEvents()
+            self.assertEqual(win.active_filters_label.full_text(), 'Active filter: Search: "rock"')
+
+            win.year_from_edit.setText("1990")
+            win.year_to_edit.setText("1999")
+            win.audit_combo.setCurrentText("Edited This Session")
+            win.apply_filters()
+            app.processEvents()
+
+            txt = win.active_filters_label.full_text()
+            self.assertTrue(txt.startswith("Active filters: "))
+            self.assertIn('Search: "rock"', txt)
+            self.assertIn("Year: 1990–1999", txt)
+            self.assertIn("Audit: Edited This Session", txt)
+            self.assertIn(">Active filters:</span>", win.active_filters_label.text())
+            self.assertIn(">&lt;&gt;</span>", win.active_filters_label.text())
+            self.assertEqual(win.stats_label.x(), 0)
+            self.assertTrue(win._active_filters_sep.isVisible())
+
+            # Stats label dynamically grows its width as text gets longer
+            short_w = win.stats_label.sizeHint().width()
+            win.stats_label.setText("Showing 1,234 of 5,678 songs · 99h 59m · 123.4 GB · 42 selected")
+            self.assertGreater(win.stats_label.sizeHint().width(), short_w)
+
+            win.clear_filters()
+            app.processEvents()
+            self.assertEqual(win.active_filters_label.full_text(), "")
+            self.assertEqual(win.stats_label.x(), 0)
+            self.assertFalse(win._active_filters_sep.isVisible())
+            win.close()
 
 
 if __name__ == "__main__":

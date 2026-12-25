@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.9.0 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle v1.9.1 Main Window" width="960" />
 </p>
 
 ---
@@ -45,7 +45,7 @@
 ## Quick Start
 
 ### Option 1: Windows Installer & Portable Build
-Download **`Riffle-1.9.0-Setup.exe`** (Windows Installer) or **`Riffle-Windows-Portable.zip`** (portable, no install needed) directly from the **[GitHub Releases](https://github.com/pavel-rafique/Riffle/releases)** page.
+Download **`Riffle-1.9.1-Setup.exe`** (Windows Installer) or **`Riffle-Windows-Portable.zip`** (portable, no install needed) directly from the **[GitHub Releases](https://github.com/pavel-rafique/Riffle/releases)** page.
 
 ### Option 2: Run from Source (Linux, Windows, macOS)
 
@@ -99,7 +99,7 @@ python3 -B main.py
 * **Safety-First Junk & Empty Folder Cleaner (`Ctrl+Shift+K`):** Finds **Empty Folders**, OS junk files (`.DS_Store`, `Thumbs.db`, `ehthumbs.db`, `._*`, `.tmp`, `.part`, `.crdownload` — never touching `.directory`, `desktop.ini`, `.desktop`, cover art, or lyrics), and optional **Orphan / Audio-less Folders**. Everything goes to **OS System Trash** with protected-root/symlink guards and full Undo/Redo.
 
 ### 4. The Crate, Cross-Device Playlists & Spotify Matching
-* **The Crate Workbench:** Stage tracks across searches via `Ctrl+D` or drag-and-drop (preserving your exact `Ctrl+Click` selection sequence), toggle **Allow Duplicates in Crate**, reorder freely, jump from one or multiple selected Crate songs straight to the main list (`Ctrl+M`), switch focus with `Alt+F`, view live total duration and file size, and open or drop any `.m3u` / `.m3u8` file standalone (including automatic zero-scan local resolution for foreign phone/DAP playlists).
+* **The Crate Workbench:** Stage tracks across searches via `Ctrl+D` or drag-and-drop (preserving your exact `Ctrl+Click` selection sequence), toggle **Allow Duplicates in Crate**, reorder freely, jump from one or multiple selected Crate songs straight to the main list (`Ctrl+M`), toggle The Crate (`Alt+C`), jump focus to Main List (`Alt+1`) or Crate (`Alt+2`), view live total duration and file size, and open or drop any `.m3u` / `.m3u8` file standalone (including automatic zero-scan local resolution for foreign phone/DAP playlists).
 * **Cross-Device `.m3u` / `.m3u8` Builder & Sync Updater:** Export or update playlists with up to 100 saved device path prefixes (e.g. `/storage/9C33-6BBD/Music`, `F:\Music`, or relative paths), `/` vs `\` separators, `#EXTINF` headers, CRLF/LF line endings, and live preview. **Update Playlist** supports both **Sync Full List** (preserves existing paths 1-to-1) and **Append New Songs Only**.
 * **Refresh / Repair Playlist Paths:** 4-tier non-blocking repair tool (`Actions ▾ → Refresh / Repair Playlist Paths...`) that relinks broken `.m3u` / `.m3u8` entries after re-tagging, format upgrades, or folder restructures—preserving original path styles, comments, and line endings, with `#EXTINF` refresh, **Refresh #EXTINF Only**, candidate swapper, and full `Ctrl+Z` Undo.
 * **Standalone Playlist Path Editor:** Bulk-rewrite old prefixes to new prefixes across existing `.m3u` / `.m3u8` files (including Android SD-card volume-ID prefixes like `EAFB-167A/...`) with separator and line-ending conversion, remembered browse folders, live preview, and atomic save.
@@ -165,7 +165,8 @@ python3 -B main.py
 | `Ctrl+D` / `Drag selected row → Crate` | Add selected tracks to **The Crate** (in `Ctrl+Click` selection order) |
 | `Ctrl+M` | Show selected **Crate** song(s) in the main list (when Crate is focused) |
 | `Alt+S` / `Alt+Shift+S` | Scroll to / cycle through selected song(s) in the focused list (Main list or Crate, keeps selection) |
-| `Alt+F` | Switch focus between Main list and **The Crate** |
+| `Alt+1` / `Alt+2` | Focus Main list (`Alt+1`) or **The Crate** (`Alt+2`, if open) |
+| `Alt+C` | Show or hide **The Crate** staging panel |
 | `Ctrl+Shift+A` / `Alt+Click Select All` | Deselect all tracks |
 | `Ctrl+F` | Focus main Search box (`Esc` clears filter or returns to list) |
 | `Ctrl+G` / `Ctrl+Shift+G` | Search Google with active template / customize search templates |

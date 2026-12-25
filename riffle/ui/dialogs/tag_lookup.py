@@ -1385,6 +1385,46 @@ class TagLookupDialog(QDialog):
 
     # ---- Lookup Execution ----
 
+    def _reset_lookup_state(self, target_rows: Sequence[int]):
+        """Clears previous scan results, proposed diffs, cover previews, and upper-list UI for target rows."""
+        self._clear_notes()
+        row_set = set(target_rows)
+        for row in target_rows:
+            if not (0 <= row < len(self._tracks)):
+                continue
+            self._results[row] = TrackLookupResult(track=self._tracks[row], query="")
+            self._proposed_values.pop(row, None)
+            self._field_checked.pop(row, None)
+            self._user_edited_fields.pop(row, None)
+            self._cover_checked.pop(row, None)
+            self._cover_payloads.pop(row, None)
+            self._applied_rows.discard(row)
+
+        if self._active_row in row_set:
+            self.query_edit.setPlaceholderText("Custom search query for active song (e.g. Artist - Title)...")
+
+        if self.tracks_table is not None:
+            self.tracks_table.setUpdatesEnabled(False)
+            try:
+                for row in target_rows:
+                    if not (0 <= row < len(self._tracks)):
+                        continue
+                    self.tracks_table.setItem(row, 2, QTableWidgetItem("Pending..."))
+                    self.tracks_table.setItem(row, 3, QTableWidgetItem("—"))
+                    combo = self.tracks_table.cellWidget(row, 4)
+                    if isinstance(combo, QComboBox):
+                        combo.blockSignals(True)
+                        combo.clear()
+                        combo.blockSignals(False)
+            finally:
+                self.tracks_table.setUpdatesEnabled(True)
+        elif self.candidates_table is not None and 0 in row_set:
+            self.candidates_table.blockSignals(True)
+            self.candidates_table.setRowCount(0)
+            self.candidates_table.blockSignals(False)
+
+        self._render_diff_for_active()
+
     def _start_lookup(self, force_deep: bool = False):
         if self._worker and self._worker.isRunning():
             return
@@ -1405,23 +1445,34 @@ class TagLookupDialog(QDialog):
                 self._open_rules_dialog(initial_tab=1)
             return
 
-        self._clear_notes()
-        for res in self._results:
-            res.error = ""
+        if self.tracks_table is not None:
+            target_rows = [r for r, enabled in enumerate(self._track_enabled) if enabled]
+        else:
+            target_rows = [0] if self._tracks else []
+
+        if not target_rows:
+            self.summary_lbl.setText("No songs checked — check at least one song to look up.")
+            return
+
+        self._lookup_target_rows = list(target_rows)
+        target_tracks = [self._tracks[r] for r in target_rows]
+
+        self._reset_lookup_state(target_rows)
         self.run_btn.setText("Re-Run Lookup")
         self._lookup_active = True
         self.run_btn.setEnabled(False)
         self.re_search_btn.setEnabled(False)
         self.deep_btn.setEnabled(False)
         self.apply_current_btn.setEnabled(False)
+        self.apply_btn.setEnabled(False)
         self.cancel_lookup_btn.setVisible(True)
         self.progress_bar.setVisible(True)
-        self.progress_bar.setRange(0, max(1, len(self._tracks)))
+        self.progress_bar.setRange(0, max(1, len(target_tracks)))
         self.progress_bar.setValue(0)
         self.summary_lbl.setText("Looking up metadata online...")
 
         self._worker = TagLookupWorker(
-            self._tracks,
+            target_tracks,
             source=source,
             rules=self._rules,
             mode=mode,
@@ -1460,6 +1511,7 @@ class TagLookupDialog(QDialog):
         self.re_search_btn.setEnabled(False)
         self.deep_btn.setEnabled(False)
         self.apply_current_btn.setEnabled(False)
+        self.apply_btn.setEnabled(False)
         self.cancel_lookup_btn.setVisible(True)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 1)
@@ -1510,17 +1562,24 @@ class TagLookupDialog(QDialog):
         self.summary_lbl.setText(f"Lookup {done}/{total}: {status_text}")
 
     def _on_worker_track_done(self, idx: int, res: TrackLookupResult):
-        if 0 <= idx < len(self._results):
-            was_applied = idx in self._applied_rows
-            self._results[idx] = res
-            self._user_edited_fields.pop(idx, None)
-            self._cover_payloads.pop(idx, None)
-            self._applied_rows.discard(idx)
+        target_rows = getattr(self, "_lookup_target_rows", None)
+        if target_rows is not None:
+            if not (0 <= idx < len(target_rows)):
+                return
+            row = target_rows[idx]
+        else:
+            row = idx
+        if 0 <= row < len(self._results):
+            was_applied = row in self._applied_rows
+            self._results[row] = res
+            self._user_edited_fields.pop(row, None)
+            self._cover_payloads.pop(row, None)
+            self._applied_rows.discard(row)
             if was_applied:
-                self._set_track_enabled_ui(idx, True)
-            self._recompute_row_from_candidate(idx)
-            self._update_top_row_ui(idx)
-            if idx == self._active_row:
+                self._set_track_enabled_ui(row, True)
+            self._recompute_row_from_candidate(row)
+            self._update_top_row_ui(row)
+            if row == self._active_row:
                 self._render_diff_for_active()
             self._update_summary()
 
@@ -1528,6 +1587,11 @@ class TagLookupDialog(QDialog):
         self._finish_worker_ui()
         if fatal_err:
             QMessageBox.warning(self, "Lookup Error", fatal_err)
+        for row in getattr(self, "_lookup_target_rows", []):
+            if 0 <= row < len(self._results):
+                res = self._results[row]
+                if not res.query and not res.candidates and not res.error:
+                    self._update_top_row_ui(row)
         self._render_diff_for_active()
         self._update_summary()
 
@@ -1641,6 +1705,9 @@ class TagLookupDialog(QDialog):
             elif res.error:
                 summary = f"Error: {res.error[:60]}"
                 status = "✗ Error"
+            elif not res.query and not res.candidates:
+                summary = "Ready"
+                status = "—"
             else:
                 summary = "No match found"
                 status = "✗ No match"
@@ -2079,7 +2146,7 @@ class TagLookupDialog(QDialog):
             self.summary_lbl.setText(
                 f"Will update {' and '.join(parts)} across {len(affected)} song{'s' if len(affected) != 1 else ''}."
             )
-            self.apply_btn.setEnabled(True)
+            self.apply_btn.setEnabled(not self._lookup_active)
 
         if len(self._tracks) > 1:
             cur_diff, cur_cover = self._compute_row_pending_changes(self._active_row)

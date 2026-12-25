@@ -484,3 +484,10 @@ class TrackTableView(QTableView):
             return
         event.ignore()
 
+    _HORIZONTAL_SCROLL_SINGLE_STEP = 20
+
+    def updateGeometries(self):
+        super().updateGeometries()
+        if self.horizontalScrollMode() == QAbstractItemView.ScrollMode.ScrollPerPixel:
+            self.horizontalScrollBar().setSingleStep(self._HORIZONTAL_SCROLL_SINGLE_STEP)
+

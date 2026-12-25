@@ -8,13 +8,14 @@ import os
 from pathlib import Path
 from typing import Callable, Optional
 
-from PyQt6.QtCore import QPointF, QRect, QRectF, QSettings, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPointF, QRect, QRectF, QSettings, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QBrush,
     QCloseEvent,
     QColor,
     QFont,
+    QKeyEvent,
     QKeySequence,
     QLinearGradient,
     QMouseEvent,
@@ -855,12 +856,14 @@ class AudioQualityDialog(QDialog):
         self._active_channel: str = "combined"
         self._current_result: Optional[AudioQualityResult] = None
         self._populating_table: bool = False
+        self._initial_focus_applied: bool = False
 
         self._engines = detect_quality_engines()
 
         self._build_ui()
         self._restore_geometry()
         self._populate_scope_tracks()
+        self.start_btn.setFocus(Qt.FocusReason.TabFocusReason)
 
         should_auto = (
             bool(auto_start)
@@ -1337,6 +1340,29 @@ class AudioQualityDialog(QDialog):
         lsplit = self._settings.value("quality/left_splitter_v2")
         if lsplit is not None:
             self.left_splitter.restoreState(lsplit)
+
+    def _focus_start_button(self) -> None:
+        self.start_btn.setFocus(Qt.FocusReason.TabFocusReason)
+        self.setAttribute(Qt.WidgetAttribute.WA_KeyboardFocusChange, True)
+        self.start_btn.update()
+
+    def event(self, event: QEvent) -> bool:
+        res = super().event(event)
+        if event.type() == QEvent.Type.WindowActivate and not self._initial_focus_applied:
+            self._initial_focus_applied = True
+            self._focus_start_button()
+        return res
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if (
+            event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and self.start_btn.hasFocus()
+            and self.start_btn.isEnabled()
+        ):
+            self.start_btn.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._play_sync_timer.stop()
