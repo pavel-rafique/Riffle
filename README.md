@@ -44,8 +44,16 @@
 
 ## Quick Start
 
-### Option 1: Windows Installer & Portable Build
-Download **`Riffle-1.9.1-Setup.exe`** (Windows Installer) or **`Riffle-Windows-Portable.zip`** (portable, no install needed) directly from the **[GitHub Releases](https://github.com/pavel-rafique/Riffle/releases)** page.
+### Option 1: Pre-Built Downloads (Windows & Linux — Recommended)
+Download directly from the **[GitHub Releases](https://github.com/pavel-rafique/Riffle/releases)** page — everything is bundled (no Python, `ffmpeg`, `flac`, or `rsgain` install needed):
+
+* **Windows:** **`Riffle-1.9.1-Setup.exe`** (Windows Installer) or **`Riffle-Windows-Portable.zip`** (portable, extract and run `Riffle.exe`).
+* **Linux (`x86_64`):** **`Riffle-1.9.1-x86_64.AppImage`** — mark executable and run:
+  ```bash
+  chmod +x Riffle-1.9.1-x86_64.AppImage
+  ./Riffle-1.9.1-x86_64.AppImage
+  ```
+  *(Or right-click the file → **Properties** → **Allow executing**, then double-click.)*
 
 ### Option 2: Run from Source (Linux, Windows, macOS)
 
