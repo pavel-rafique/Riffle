@@ -38,6 +38,7 @@ I built **Riffle** so I could do all of that in one clean, fast desktop window w
 
 **Transparency Note:** I want to be honest up front that I built Riffle with coding help from Gemini. I know many people don't like AI-built software, and I understand why. I originally made this just for myself to make organizing my music library easier, and I could not have done it without the help of AI. It isn't thrown-together code. I have thoroughly reviewed, refactored, tested, and secured the code for reliability and maintainability. My only intention in sharing it is so other people can benefit from it too if they need something like this.
 
+
 | Everyday job | How Riffle handles it |
 | :--- | :--- |
 | **Browsing & digging** | Instant accent-tolerant search, 15+ audio/tag audit filters, one-key cell **Isolate (`Ctrl+I`)**, and a built-in preview player with a live ReplayGain toggle. |
