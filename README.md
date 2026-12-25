@@ -1,54 +1,59 @@
 <p align="center">
-  <img src="assets/Riffle_Icon.png" alt="Riffle Logo" width="130" />
+  <img src="assets/Riffle_Icon.png" alt="Riffle Logo" width="124" />
 </p>
 
 <h1 align="center">Riffle</h1>
 
 <p align="center">
-  <b>Fast desktop music library browser, atomic tag &amp; cover-art editor, Audio Quality Check &amp; Spectrogram Analyzer, Tag → File organizer, Crate workbench, and cross-device playlist builder.</b>
+  <b>A desktop music library browser, tag &amp; cover-art editor, fake-lossless checker, folder organizer, and DAP playlist builder.</b>
 </p>
 
 <p align="center">
   <a href="https://github.com/pavel-rafique/Riffle/releases"><img src="https://img.shields.io/github/v/release/pavel-rafique/Riffle?label=Release&color=2b7de9" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-2ea44f.svg" alt="License: GPL v3" /></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB.svg" alt="Python 3.10+" />
-  <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-6e7681.svg" alt="Platforms" />
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-6e7681.svg" alt="Platforms" />
 </p>
 
 <p align="center">
   <a href="#why-riffle">Why Riffle?</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#features">Features</a> ·
   <a href="#screenshots">Screenshots</a> ·
+  <a href="#features">Features</a> ·
   <a href="#keyboard-shortcuts">Shortcuts</a> ·
   <a href="docs/Riffle_User_Manual.pdf">User Manual (PDF)</a>
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Riffle v1.9.1 Main Window" width="960" />
+  <img src="assets/screenshot.png" alt="Riffle Main Window" width="960" />
 </p>
 
 ---
 
 ## Why Riffle?
 
-**Riffle** is a free, open-source desktop app built with Python, PyQt6, and Mutagen for people who manage large local music libraries (`FLAC`, `DSD`, `ALAC`, `WAV`, `MP3`, `Opus`, and more) and sync playlists to phones, DAPs, or self-hosted servers.
+If you keep a local collection of FLACs, DSDs, CD rips, and MP3s — especially if you carry a dedicated DAP (FiiO, HiBy, Walkman, Shanling) or sync music to a phone SD card — you usually end up juggling five different tools. One app for fixing tags, another for renaming folders, Spek or Lossless Audio Checker to spot fake FLACs, a CLI tool for ReplayGain, and a text editor to fix broken `.m3u8` file paths every time you reorganize an album.
 
-* **Data-safety first:** Every tag and cover-art edit uses atomic writes (`temp copy → write → fsync → duration check → os.replace`). Cross-drive moves are SHA-256 verified, deletions go to **OS System Trash**, and up to **50 steps of Undo/Redo** cover tags, artwork, moves, trash, and playlist updates.
-* **Built for crate-digging:** Accent-tolerant instant search, 15+ filters (hi-res, DSD, bit depth, sample rate, missing tags/album artist/art/ReplayGain, suspected multi-artist), 1-keystroke column **Isolate (`Ctrl+I`)**, sticky edited rows, pixel-smooth horizontal scrolling, and a built-in inline audio preview player with a live ReplayGain toggle.
-* **Puddletag-compatible `Tag → File` organizer:** Rename and restructure folders from tags using familiar `%tag%` syntax, live Before → After previews with smart 2-level diff highlighting, automatic out-of-sync path reminders & exit guard, companion file moves (`cover.jpg`, `.lrc`, `.cue`), and empty-folder cleanup.
-* **Cross-device DAP playlists & Spotify matching:** Stage tracks in **The Crate**, save up to 100 custom device path prefixes (Android SD cards, FiiO/HiBy/Walkman DAPs, Windows drives), **repair broken `.m3u/.m3u8` paths** after re-tagging/moving, rewrite prefixes, or match a public Spotify playlist directly to your local lossless files.
-* **All-in-one audiophile quality & library hygiene:** Includes a 5-pillar **Audio Quality Check & Spectrogram Analyzer** (fake lossless/transcode & MP3/AAC/Opus MDCT frame-pattern forensics, fake Hi-Res & fake 24-bit detection, DR/LUFS/True Peak/per-channel clipping, FLAC MD5 integrity, interactive click-to-seek Spectrogram, and sample-aligned **Null Test**), a foobar2000-accurate **ReplayGain Scanner** (`rsgain` / `ffmpeg`), a 4-mode **Duplicate Finder** (metadata + exact SHA-256 with quality ranking), and a safety-first **Junk & Empty Folder Cleaner**.
+I built **Riffle** so I could do all of that in one clean, fast desktop window without worrying about corrupting my files.
+
+| Everyday job | How Riffle handles it |
+| :--- | :--- |
+| **Browsing & digging** | Instant accent-tolerant search, 15+ audio/tag audit filters, one-key cell **Isolate (`Ctrl+I`)**, and a built-in preview player with a live ReplayGain toggle. |
+| **Fixing tags & cover art** | Inline & batch editing, raw **All Tags** inspector, cover-art warnings, and an **Online Auto-Tagger** (MusicBrainz, iTunes, Deezer + optional Gemini) driven by your own formatting rules. |
+| **Spotting fake lossless files** | Built-in **Audio Quality Check & Spectrogram Analyzer** — catches lossy-to-FLAC transcodes (spectral cutoff + MP3/AAC/Opus MDCT frame patterns), zero-padded fake 24-bit files, clipping, DR/LUFS, FLAC MD5 errors, plus a sample-aligned **Null Test**. |
+| **Organizing folders** | Puddletag-style **`Tag → File`** formulas (`%albumartist%/%year% - %album%/...`) with word-level Before → After diffs and an automatic reminder when edited tags don't match paths on disk. |
+| **DAP & SD-card playlists** | Stage tracks in **The Crate**, export `.m3u` / `.m3u8` with saved device path prefixes (`/storage/XXXX-XXXX/Music`, `F:\Music`, or relative), bulk-rewrite prefixes, auto-repair broken playlists after moving files, or match a Spotify playlist to your local files. |
+| **Keeping files safe** | Every tag/artwork write goes to a temp copy first, flushes to disk (`fsync`), verifies the audio duration is intact, and swaps atomically. Cross-drive moves verify SHA-256 checksums, deletes use **OS System Trash**, and **50-step Undo/Redo** covers everything. |
 
 ---
 
 ## Quick Start
 
 ### Option 1: Pre-Built Downloads (Windows & Linux — Recommended)
-Download directly from the **[GitHub Releases](https://github.com/pavel-rafique/Riffle/releases)** page — everything is bundled (no Python, `ffmpeg`, `flac`, or `rsgain` install needed):
+Grab the latest build from **[GitHub Releases](https://github.com/pavel-rafique/Riffle/releases)**. Everything (`ffmpeg`, `flac`, `rsgain`, Python, and Qt) is already bundled inside — you don't need to install anything else.
 
-* **Windows:** **`Riffle-1.9.1-Setup.exe`** (Windows Installer) or **`Riffle-Windows-Portable.zip`** (portable, extract and run `Riffle.exe`).
-* **Linux (`x86_64`):** **`Riffle-1.9.1-x86_64.AppImage`** — mark executable and run:
+* **Windows:** **`Riffle-1.9.1-Setup.exe`** (Installer) or **`Riffle-Windows-Portable.zip`** (unzip anywhere and run `Riffle.exe`).
+* **Linux (`x86_64`):** **`Riffle-1.9.1-x86_64.AppImage`** — mark it executable and run:
   ```bash
   chmod +x Riffle-1.9.1-x86_64.AppImage
   ./Riffle-1.9.1-x86_64.AppImage
@@ -58,7 +63,7 @@ Download directly from the **[GitHub Releases](https://github.com/pavel-rafique/
 ### Option 2: Run from Source (Linux, Windows, macOS)
 
 **Requirements:** Python `3.10+`, `PyQt6 >= 6.4.0`, and `mutagen >= 1.46.0`.  
-*(Optional: install `ffmpeg` (and `flac` for native MD5 verification) for **Audio Quality Check & Spectrogram Analyzer**, and [`rsgain`](https://github.com/complexlogic/rsgain) or `ffmpeg` for **ReplayGain** scanning.)*
+*(Optional CLI tools if running from source: `ffmpeg` and `flac` for Audio Quality Check & Spectrograms, and [`rsgain`](https://github.com/complexlogic/rsgain) or `ffmpeg` for ReplayGain scanning.)*
 
 ```bash
 # 1. Clone the repository
@@ -74,58 +79,104 @@ pip install -r requirements.txt
 python3 -B main.py
 ```
 
-*(On Fedora Linux, you can also use system packages directly: `sudo dnf install python3-pyqt6 python3-mutagen`)*
+*(On Fedora Linux, system packages work great too: `sudo dnf install python3-pyqt6 python3-mutagen`)*
 
-**Optional — Add Riffle to your Linux application menu:**
+**Optional — Add Riffle to your Linux app launcher:**
 ```bash
 ./scripts/install_desktop.sh
 ```
 
 ---
 
-## Features
+## Screenshots
 
-### 1. Fast Library Browsing, Search & Built-in Preview
-* **Recursive Scan & Drag-and-Drop:** Scan whole music libraries recursively, or drag and drop individual audio files, folders, or `.m3u` / `.m3u8` playlists directly into the main table. **Clear** resets the main table while keeping **The Crate** intact.
-* **Power Search & 15+ Filters (`Ctrl+F`):** Accent- and punctuation-tolerant search across all core fields, folder paths, and audio specs (`24bit`, `96khz`, `hires`, `lossless`, `dsd`). Supports `"exact phrases"`, `-exclude`, `OR` / `|`, field prefixes (`artist:`, `album:`, `genre:`, `lang:`, `fmt:`, `path:`), year ranges (`year:1970-1979`, `year:>=2020`), and OS file-date filters (`added:7d`, `added:24h`, `added:today`, `modified:>=2026-12-01`).
-* **Smart Audit & Quality Filters:** Dedicated dropdowns for **Language**, **Genre**, and **Format** (including `<Untagged>`), toggleable **Decade** chips (`≤50s`–`2020s`), and a collapsible **More Filters** panel for **Quality** (`Lossless`, `Hi-Res / DSD`, `Lossy`, `32-bit`, `24-bit`, `16-bit`, `DXD` down to `44.1 kHz`), **Bitrate**, **Length**, and **Audit** checks (`Edited This Session` with amber highlights & `Was / Now` tooltips, `Path Out of Sync (Tag → File)`, `Multiple Artists (Suspected)`, `Missing Year/Language/Genre/Album Artist/Cover Art/ReplayGain`, `Missing Any Core Tag`).
-* **Column-Aware Isolate (`Ctrl+I` / `Ctrl+Shift+I`):** Press `Ctrl+I` (or right-click any cell) to instantly isolate songs matching that exact column & value (including `Album Artist`, `Artist`, `Album`, `Folder`, or `<Empty>` cells) without touching your active search/filters; press `Ctrl+Shift+I` to return right back, or `Ctrl+Q` to clear all filters.
-* **Sticky Edited Rows (`Ctrl+R`):** Editing a track under an active filter keeps it visible in place until you finish editing other columns; press `Ctrl+R` (or click **↻**) to unpin and re-apply filters.
-* **Always-Visible Audio Preview Bar:** Compact `QtMultimedia` player right in the top bar with Play/Pause (`Space`), Prev/Next (`Alt+Left` / `Alt+Right`), seek slider (`Ctrl+Left/Right` ±2s, `Ctrl+Shift+Left/Right` ±5s), live **`RG`** toggle (real-time Track/Album ReplayGain with clipping prevention), **Auto-Next**, and remembered volume. Works with whichever list you last touched (Main Table or Crate).
+### Audio Quality Check & Spectrogram Analyzer (`Ctrl+Shift+H`)
+Spot fake lossless transcodes, upsampled Hi-Res tracks, and 16-bit files padded to 24-bit — while separating real lossy brickwall shelves from natural vintage roll-off — alongside DR, LUFS, True Peak, FLAC MD5 checks, an interactive Spectrogram, and a Frequency Curve (PSD) view.
 
-### 2. Atomic Tagging, Online Auto-Tagger, Cover Art & ReplayGain
-* **Rules-Driven Online Auto-Tagger (`Ctrl+Shift+L`):** Fetch clean tags and optional cover art for 1 song, multiple songs, an entire album (**Match as Album**), or any single right-clicked field (`Auto-Tag Online ▸`) using free databases (**MusicBrainz** with work-level composer/language enrichment, **iTunes**, **Deezer**, **Cover Art Archive**) plus optional **Gemini (Google Search Grounding)** with automatic quota/grounding fallback, live model fetching, and album batching. Configure **Tagging Rules** once (built-in & custom saved rule presets, Album-first Original vs Remaster Date, `YYYY-MM-DD` vs `YYYY`, Featured Artist Style 1/2, Composer-in-Artist, Single/Multi-Composer OST & Joint Album Artist rules, Track/Disc `N/Total` preservation, and custom Gemini instructions) with instant in-memory Before → After re-preview, single-pass atomic tag+cover writes, and compound `Ctrl+Z` Undo/Redo.
-* **Inline & Batch Tag Editing (`F2` / Double-Click / `Ctrl+V`):** Edit `Title`, `Artist`, `Album`, `Year`, `Genre`, `Language` (120+ language autocomplete), `Composer`, `Comment`, `Track #`, and `Disc #` (supports `num/total` like `4/10`) inline—with multi-select batch apply and direct paste.
-* **Unified Properties & All Tags (`Alt+Enter` / `Ctrl+E`):** Two-tab inspector showing cover preview/dimensions, file info, technical audio specs (channels, FLAC MD5, ReplayGain), plus a format-aware **All Tags** editor with tag filtering, validated **Add Tag...**, `Alt+Left/Right` track stepping, and read-only protection for binary/artwork frames.
-* **Cover Artwork Panel:** Drag-and-drop image replacement, clipboard paste (`Ctrl+V`), set/remove/export actions, a clickable filter-bar thumbnail, and visual warnings for missing, low-res, or non-square art.
-* **foobar2000-Accurate ReplayGain Scanner (`Ctrl+Shift+R`):** Uses `rsgain` (`libebur128`, strictly read-only) with automatic `ffmpeg ebur128` fallback. Supports **Albums (by tags)**, **Albums (by folders)**, **Single album**, and **Track gain only** at `-18 LUFS` (configurable), Sample Peak or 4× oversampled **True Peak**, **Skip already tagged**, in-place tag removal, optional sortable table columns, and full Undo/Redo.
-* **Audiophile Audio Quality Check & Spectrogram Analyzer (`Ctrl+Shift+H`):** Works on every audio format Riffle supports (lossless PCM, DSD, and lossy) with zero extra Python dependencies (`ffmpeg` + optional `flac -t`). Combines 5 forensic pillars: **Fake Lossless & Upsampling Detection** (spectral brickwall cutoff vs natural vintage analog roll-off, plus **Fake Hi-Res** ultrasonic checks), **Forensic MDCT Frame-Pattern Detection** (detects stealth MP3 576-sample, AAC 1024-sample, and Opus 960-sample transcodes even without a spectral cutoff), **True Bit-Depth Inspection** (catches 16-bit zero-padded fake 24-bit files), **Mastering & Signal Diagnostics** (TT-DR score, Crest Factor, RMS, LUFS/LRA, 4× True Peak, per-channel Peak/RMS/DR/Clipping, Phase/Dual-Mono, abrupt truncation & excessive silence), and **Bit-Perfect Integrity** (FLAC MD5 hex + full-stream decode). Features a live-updating pre-populated results table, an interactive **Spectrogram** (`Both (L+R) | Ch 1 | Ch 2`, 6 palettes, `-120 dBFS → 0 dBFS` colorbar, live kHz crosshair, `Ctrl+Click` click-to-seek, Zoom & Save PNG), instant **Frequency Curve (PSD)**, sample-aligned **Null Test (`A − B`)**, batch `Avg DR · Avg LUFS`, `Isolate Checked`, `Add to Crate`, undoable `Move to Trash`, and HTML/CSV report export.
+<p align="center">
+  <img src="docs/riffle_quality_spectrogram.png" alt="Audio Quality Check — Spectrogram View" width="940" />
+</p>
+<p align="center">
+  <img src="docs/riffle_quality_psd.png" alt="Audio Quality Check — Frequency Curve (PSD) View" width="940" />
+</p>
 
-### 3. Organizing, Duplicate Finding & Safe Cleanup
-* **Puddletag-Compatible `Tag → File` Organizer (`Ctrl+T` / `Ctrl+Shift+T`):** Rename files and folder trees from tags using formulas like `%albumartist%/%album%/$num(%track%,2) - %title% - $join(%artist%)` (supports `$if2()`, `$lower()`, `$replace()`, `'...'` literals, and optional `[...]` blocks). Includes separate **Library Folder** and **Naming Pattern** presets, clickable tag chips, live previews with relative/full path toggle, smart 2-level word-aware inline diff highlighting, a wrapped selected-row diff strip, smooth horizontal scrolling, live **`Tag → File (N)`** out-of-sync path badge & exit reminder guard, **Quick Tag → File** with inline diff confirmation (auto-pauses on missing tags or conflicts), companion file moves (`cover.jpg`, `.lrc`, `.cue`, `.log`), and empty-folder trash cleanup.
-* **4-Mode Duplicate Finder (`Ctrl+Shift+F`):** Detect duplicates by **Same Artist + Title (±3s)**, **Same Artist + Album + Title**, **Same Title (±3s)**, or 3-stage **Exact Identical Files (SHA-256)**. Features automatic **`★ Best`** quality badges, **Auto-Select Lower Quality**, built-in mini preview player, **Keep Only This Copy**, red `[Moved to Trash]` indicators, and live Undo/Redo inside the dialog.
-* **Safety-First Junk & Empty Folder Cleaner (`Ctrl+Shift+K`):** Finds **Empty Folders**, OS junk files (`.DS_Store`, `Thumbs.db`, `ehthumbs.db`, `._*`, `.tmp`, `.part`, `.crdownload` — never touching `.directory`, `desktop.ini`, `.desktop`, cover art, or lyrics), and optional **Orphan / Audio-less Folders**. Everything goes to **OS System Trash** with protected-root/symlink guards and full Undo/Redo.
+### Tagging, Organizing & Cleaning Up
 
-### 4. The Crate, Cross-Device Playlists & Spotify Matching
-* **The Crate Workbench:** Stage tracks across searches via `Ctrl+D` or drag-and-drop (preserving your exact `Ctrl+Click` selection sequence), toggle **Allow Duplicates in Crate**, reorder freely, jump from one or multiple selected Crate songs straight to the main list (`Ctrl+M`), toggle The Crate (`Alt+C`), jump focus to Main List (`Alt+1`) or Crate (`Alt+2`), view live total duration and file size, and open or drop any `.m3u` / `.m3u8` file standalone (including automatic zero-scan local resolution for foreign phone/DAP playlists).
-* **Cross-Device `.m3u` / `.m3u8` Builder & Sync Updater:** Export or update playlists with up to 100 saved device path prefixes (e.g. `/storage/9C33-6BBD/Music`, `F:\Music`, or relative paths), `/` vs `\` separators, `#EXTINF` headers, CRLF/LF line endings, and live preview. **Update Playlist** supports both **Sync Full List** (preserves existing paths 1-to-1) and **Append New Songs Only**.
-* **Refresh / Repair Playlist Paths:** 4-tier non-blocking repair tool (`Actions ▾ → Refresh / Repair Playlist Paths...`) that relinks broken `.m3u` / `.m3u8` entries after re-tagging, format upgrades, or folder restructures—preserving original path styles, comments, and line endings, with `#EXTINF` refresh, **Refresh #EXTINF Only**, candidate swapper, and full `Ctrl+Z` Undo.
-* **Standalone Playlist Path Editor:** Bulk-rewrite old prefixes to new prefixes across existing `.m3u` / `.m3u8` files (including Android SD-card volume-ID prefixes like `EAFB-167A/...`) with separator and line-ending conversion, remembered browse folders, live preview, and atomic save.
-* **Spotify Playlist → Local `.m3u8` Converter:** Paste any public Spotify playlist URL (no API key required), optionally add API credentials for 100+ track playlists, or load an Exportify `.csv`. Smart exact + fuzzy local matching (with lossless/hi-res tie-breaking) lets you swap candidates, load matches into **The Crate**, export `.m3u8`, or export missing tracks (`.txt` / `.csv`).
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <p align="center"><b>Online Auto-Tagger (<code>Ctrl+Shift+L</code>)</b><br><sub>Preview Before → After tag diffs &amp; cover art using your own date, artist, and OST rules before touching a file.</sub></p>
+      <img src="docs/riffle_auto_tagger.png" alt="Online Auto-Tagger" />
+    </td>
+    <td width="50%" valign="top">
+      <p align="center"><b>Tag → File Organizer (<code>Ctrl+Shift+T</code>)</b><br><sub>Turn messy download folders into clean album trees with inline red/green path diffs and companion file moves.</sub></p>
+      <img src="docs/riffle_tag_to_file.png" alt="Tag to File Organizer" />
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <p align="center"><b>Duplicate Finder (<code>Ctrl+Shift+F</code>)</b><br><sub>Group duplicate songs by tags or exact SHA-256 hash, automatically rank the highest-quality copy (<code>★ Best</code>), and send lower-bitrate extras to OS Trash.</sub></p>
+      <p align="center"><img src="docs/riffle_duplicates.png" alt="Find Duplicate Songs" width="820" /></p>
+    </td>
+  </tr>
+</table>
 
-### 5. Extra Quality-of-Life Details
-* **50-Step Undo / Redo with History Menu (`Ctrl+Z` / `Ctrl+Y`):** Split `Undo ▾` / `Redo ▾` toolbar buttons let you inspect and step safely through up to 50 actions.
-* **Smart Drag & Custom Google Search:** Drag across unselected rows to sweep-select; drag selected rows to drop them into **The Crate**. Press `Ctrl+G` to run customizable `%tag%` Google search templates, and press `F1` anytime for the searchable shortcuts cheatsheet.
-* **Remembered Layout:** Drag columns to reorder, right-click any header to show/hide optional columns, and resize panes freely—everything saves automatically.
+### Cross-Device DAP & SD-Card Playlists
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <p align="center"><b>DAP <code>.m3u8</code> Playlist Builder</b><br><sub>Save device path prefixes (like Android/DAP SD cards) with live preview, slash style, and line-ending control.</sub></p>
+      <img src="docs/riffle_playlist_dialog.png" alt="Create & Update Playlist Dialog" />
+    </td>
+    <td width="50%" valign="top">
+      <p align="center"><b>Standalone Playlist Path Editor</b><br><sub>Rewrite computer paths to SD-card prefixes (or swap old SD card IDs) across existing playlists in seconds.</sub></p>
+      <img src="docs/riffle_playlist_path_editor.png" alt="Edit Playlist Paths Dialog" />
+    </td>
+  </tr>
+</table>
 
 ---
 
-## Screenshots
+## Features
 
-<p align="center">
-  <img src="docs/riffle_playlist_dialog.png" alt="Create & Update Playlist Dialog" width="470" />
-  <img src="docs/riffle_playlist_path_editor.png" alt="Edit Playlist Paths Dialog" width="470" />
-</p>
+### 1. Browsing, Search & Audit Filters
+* **Fast scanning & drag-and-drop:** Point Riffle at your music folder and scan recursively, or drop individual files, folders, or `.m3u` / `.m3u8` playlists straight into the table. Clicking **Clear** empties the view without touching your files or **The Crate**.
+* **Smart Search (`Ctrl+F`):** Accent- and punctuation-tolerant search across tags, paths, and audio specs.
+  * Combine words, `"exact phrases"`, `-exclusions`, and `OR` / `|`
+  * Field prefixes: `artist:`, `album:`, `title:`, `genre:`, `lang:`, `composer:`, `fmt:`, `path:`
+  * Release years: `year:1970-1979`, `year:>=2020`
+  * OS file dates: `added:7d`, `added:24h`, `added:today`, `modified:>=2026-12-01` (plus optional sortable `Date Added` and `Date Modified` columns)
+  * Audio specs: `lossless`, `hires`, `dsd`, `24bit`, `96khz`, `lossy`
+* **Library audit filters:** Filter by **Language**, **Genre**, **Format**, or **Decade** chips (`≤50s`–`2020s`), or open **More Filters** to track down songs with missing Year/Language/Genre/Album Artist/Cover Art/ReplayGain, suspected unsplit multi-artist strings, tracks edited this session (with `Was / Now` hover tooltips), or files whose disk path is out of sync with their tags.
+* **Cell Isolate (`Ctrl+I`) & Sticky Rows (`Ctrl+R`):** Press `Ctrl+I` on any cell to filter down to songs matching that exact value without disturbing your other filters (`Ctrl+Shift+I` steps back out). When you edit a track under an active filter, it stays pinned on screen so you can finish editing neighboring columns until you press `Ctrl+R`.
+* **Inline preview player:** Always available in the top bar with Play/Pause (`Space`), seek shortcuts, **Auto-Next**, and a live **`RG`** button that auditions Track/Album ReplayGain normalization in real time.
+
+### 2. Tagging, Online Auto-Tagger, Cover Art & ReplayGain
+* **Inline & batch tag editing (`F2` / Double-Click / `Ctrl+V`):** Edit core tags right in the table — or select 50 tracks first and apply an edit across all of them in one atomic pass. Includes 120+ language autocomplete, full `YYYY-MM-DD` date support, and `num/total` track/disc numbers (`4/10`).
+* **Properties & All Tags inspector (`Alt+Enter` / `Ctrl+E`):** View technical specs (codec, bit depth, sample rate, FLAC MD5, ReplayGain) and edit or add any extended raw tag (`LABEL`, `ISRC`, `LYRICIST`, custom Vorbis/MP4/ID3 frames) while binary/artwork frames stay protected.
+* **Rules-driven Online Auto-Tagger (`Ctrl+Shift+L`):** Look up single tracks, checked selections, full albums (**Match as Album**), or a single tag column (`Ctrl+L`) from **MusicBrainz**, **iTunes**, **Deezer**, and **Cover Art Archive** — plus optional **Gemini (Google Search grounding)** for obscure or regional releases. Set your **Tagging Rules** once (original release date vs. remaster year, `YYYY-MM-DD` vs. `YYYY`, featured artist placement, single/multi-composer soundtrack rules) and review every change in a Before → After table before writing.
+* **Cover artwork panel:** Drag-and-drop images, paste from clipboard (`Ctrl+V`), export embedded art, and catch missing, low-res, or non-square covers at a glance.
+* **ReplayGain scanner (`Ctrl+Shift+R`):** Uses `rsgain` (`libebur128`, strictly read-only) with `ffmpeg` fallback to calculate foobar2000-matching Track and Album gain (`-18 LUFS` default, configurable) and Sample or 4× True Peak, then writes tags atomically with full Undo/Redo.
+
+### 3. Audio Quality Check & Spectrogram Analyzer (`Ctrl+Shift+H`)
+Built to verify whether lossless downloads and older rips are genuinely what they claim to be — across FLAC, WAV, ALAC, AIFF, WavPack, APE, DSD, and lossy files:
+* **Spectral cutoff & fake Hi-Res detection:** Distinguishes hard lossy brickwall cutoffs (16 kHz / 19 kHz / 20.5 kHz) and empty ultrasonic bands from natural analog roll-off on older recordings.
+* **Forensic MDCT frame-pattern detector:** Catches stealth MP3 (576-sample), AAC (1024-sample), and Opus (960-sample) transcodes even when high-frequency noise was added or no obvious shelf is visible.
+* **True bit-depth inspection:** Flags 16-bit audio zero-padded into 24-bit containers (and truncated 20-bit masters).
+* **Mastering & integrity checks:** Measures Dynamic Range (TT-DR), Integrated LUFS, LRA, 4× True Peak, per-channel clipping, phase/dual-mono issues, abrupt truncation, and full-stream decode + native `flac -t` MD5 verification.
+* **Interactive Spectrogram, PSD curve & Null Test:** Inspect `Both (L+R)`, `Ch 1`, or `Ch 2` across 6 color palettes, hover for live kHz/time readouts, `Ctrl+Click` to seek playback to that exact moment, save PNGs, export HTML/CSV reports, or run a sample-aligned **Null Test (`A − B`)** between two pressings/encodes.
+
+### 4. Folder Organizing, Duplicate Finding & Cleanup
+* **`Tag → File` organizer (`Ctrl+T` / `Ctrl+Shift+T`):** Puddletag-compatible `%tag%` and `$if2()` / `$num()` / `$join()` patterns with saved presets, clickable tag chips, word-level inline diff previews, companion file moves (`cover.jpg`, `.lrc`, `.cue`, `.log`), and empty-folder cleanup. When you edit tags on already-organized files, Riffle shows a subtle `Tag → File (N)` badge so you can rename their paths whenever you're ready.
+* **4-mode Duplicate Finder (`Ctrl+Shift+F`):** Match by **Artist + Title (±3s)**, **Artist + Album + Title**, **Title (±3s)**, or **Exact SHA-256**. Automatically highlights the best copy (`★ Best`), lets you audition copies inside the dialog, and moves extras to OS Trash with `Ctrl+Z` undo.
+* **Junk & Empty Folder Cleaner (`Ctrl+Shift+K`):** Cleans empty directories, OS junk files (`.DS_Store`, `Thumbs.db`, `._*`, leftover `.tmp`/`.part` files — never touching cover art, `.lrc`, `.cue`, or `.desktop` files), and optional audio-less orphan folders via OS Trash.
+
+### 5. The Crate, DAP Playlists & Spotify Matching
+* **The Crate (`Alt+C`):** A persistent staging list on the right where you can collect songs across different searches (`Ctrl+D` or drag-and-drop, preserving your exact `Ctrl+Click` selection order), reorder freely, jump between Main List (`Alt+1`) and Crate (`Alt+2`), locate Crate tracks back in your library (`Ctrl+M`), or open any standalone `.m3u` / `.m3u8` playlist without scanning a library first.
+* **Cross-device `.m3u` / `.m3u8` builder & updater:** Save up to 100 device path prefixes (Android SD cards, DAPs, Windows drives, or relative paths), choose `/` or `\`, `#EXTINF` headers, and CRLF/LF endings, and update existing playlists via **Sync Full List** or **Append New Songs Only**.
+* **Refresh / Repair broken playlists:** Relinks broken `.m3u` / `.m3u8` entries after you re-tag, rename folders, or replace MP3s with FLACs — keeping your original device prefixes, comments, and line endings intact.
+* **Spotify → local `.m3u8` matcher:** Paste a public Spotify playlist link (no API key needed for up to 100 tracks; optional credentials for larger lists) or load an Exportify `.csv` to match tracks against your local library, swap candidates, and export `.m3u8` or a missing-songs list.
 
 ---
 
@@ -133,7 +184,7 @@ python3 -B main.py
 
 `FLAC` · `DSF / DFF (DSD)` · `ALAC (.m4a)` · `WAV` · `AIFF` · `WavPack (.wv)` · `Monkey's Audio (.ape)` · `MP3` · `Opus` · `OGG / OGA` · `AAC (.m4a / .m4b / .aac)` · `Musepack (.mpc)` · `WMA`
 
-*(Note: raw `.aac` and `.dff` files are scanned and playable, and are treated as read-only for tag/artwork editing.)*
+*(Raw `.aac` and `.dff` containers don't support standard writable tag headers, so Riffle scans and plays them normally while protecting them as read-only.)*
 
 ---
 
@@ -152,8 +203,8 @@ python3 -B main.py
 | `Ctrl+Shift+L` | Open **Online Auto-Tagger** (or **Auto-Tagger Rules & Gemini** when no song is selected) |
 | `Ctrl+L` | Open **Online Auto-Tagger** focused on the active column's tag field only |
 | `Ctrl+Shift+F` | Open **Find Duplicates** (metadata & SHA-256 duplicate finder) |
-| `Ctrl+Shift+H` | Open **Audio Quality Check & Spectrogram Analyzer** (fake lossless, MDCT forensics, bit-depth, DR/LUFS, integrity & Null Test) |
-| `Ctrl+Shift+K` | Open **Clean Folders** (safety-first junk & empty folder cleaner) |
+| `Ctrl+Shift+H` | Open **Audio Quality Check & Spectrogram Analyzer** |
+| `Ctrl+Shift+K` | Open **Clean Folders** (junk & empty folder cleaner) |
 | `Ctrl+Shift+R` | Open **ReplayGain Scanner** |
 | `Ctrl+T` | Run **Quick Tag → File** using saved pattern |
 | `Ctrl+Shift+T` | Open **Tag → File** preview & naming pattern editor |
@@ -191,7 +242,7 @@ python3 -B main.py
 
 ## Documentation & Development
 
-* **User Manual:** [docs/Riffle_User_Manual.pdf](docs/Riffle_User_Manual.pdf)
+* **User Manual (PDF):** [docs/Riffle_User_Manual.pdf](docs/Riffle_User_Manual.pdf)
 * **Universal Tagging Guide:** [docs/TAGGING_GUIDE.md](docs/TAGGING_GUIDE.md)
 * **Run Automated Tests:**
   ```bash
@@ -206,21 +257,21 @@ Riffle/
 ├── assets/
 │   ├── Riffle_Icon.png      # Application icon
 │   └── screenshot.png       # Main UI preview screenshot
-├── docs/                    # Additional UI screenshots, PDF User Manual & Tagging Guide
+├── docs/                    # Feature screenshots, PDF User Manual & Tagging Guide
 ├── riffle/
 │   ├── __init__.py          # Package metadata & version
 │   ├── app.py               # Main PyQt6 window & entrypoint
 │   ├── ui/                  # Modular UI subpackage (common, search, models, widgets/, dialogs/)
-│   ├── cleaner.py           # Safety-first junk file, empty & orphan folder scanner
+│   ├── cleaner.py           # Junk file, empty & orphan folder scanner
 │   ├── duplicates.py        # Metadata & 3-stage SHA-256 duplicate finder with quality ranking
-│   ├── file_ops.py          # Chunked copy, SHA-256 verified move, FreeDesktop Trash & restore
+│   ├── file_ops.py          # Chunked copy, SHA-256 verified move, OS Trash & restore
 │   ├── organizer.py         # Puddletag-compatible Tag -> File pattern engine & move/copy worker
 │   ├── player.py            # Built-in QtMultimedia audio preview bar (with live ReplayGain toggle)
 │   ├── playlist.py          # Cross-device .m3u/.m3u8 builder, sync updater, loader & path rewriter
-│   ├── quality.py           # Audiophile Quality Check, Spectrogram, Forensic MDCT & Null Test engine
+│   ├── quality.py           # Audio Quality Check, Spectrogram, Forensic MDCT & Null Test engine
 │   ├── replaygain.py        # Read-only rsgain (libebur128) & ffmpeg EBU R128 ReplayGain scanner
 │   ├── scanner.py           # Multi-format Mutagen metadata & audio spec reader
-│   ├── spotify.py           # Zero-dependency Spotify playlist & Exportify CSV matcher
+│   ├── spotify.py           # Spotify playlist & Exportify CSV matcher
 │   ├── tag_editor.py        # Atomic inline, All-Tags & cover-art writer with rollback verification
 │   ├── tag_lookup.py        # Rules-driven Online Auto-Tagger (MusicBrainz, iTunes, Deezer & Gemini)
 │   └── undo.py              # Multi-step Undo/Redo command stack
@@ -242,7 +293,7 @@ Riffle/
 
 ## Feedback & Contributing
 
-Found a bug, have a feature idea, or want to share how Riffle works with your DAP? Feel free to open an **[Issue](https://github.com/pavel-rafique/Riffle/issues)** or pull request.
+Found a bug, hit a weird edge case with a format, or have a workflow idea for your DAP? Open an **[Issue](https://github.com/pavel-rafique/Riffle/issues)** or send a pull request — feedback is very welcome.
 
 ## License
 
