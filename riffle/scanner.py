@@ -694,21 +694,26 @@ class ScanWorker(QThread):
                     continue
                 ext = os.path.splitext(filename)[1].lower()
                 if ext in SUPPORTED_EXTENSIONS:
-                    audio_files.append(root_path / filename)
+                    cand = root_path / filename
+                    if cand.is_file():
+                        audio_files.append(cand)
         return audio_files
 
     def run(self):
         tracks: list[Track] = []
+        self.was_cancelled = False
         try:
             audio_files = self._collect_audio_files()
             total = len(audio_files)
             if self._cancelled:
+                self.was_cancelled = True
                 self.finished_scan.emit([])
                 return
 
             step = max(1, min(25, total // 100)) if total else 1
             for idx, filepath in enumerate(audio_files, start=1):
                 if self._cancelled:
+                    self.was_cancelled = True
                     break
                 tracks.append(read_track_metadata(filepath, self.library_root))
                 if idx == 1 or idx == total or idx % step == 0:
@@ -790,6 +795,8 @@ def collect_audio_files_from_paths(
                             fp = (root_path / filename).resolve()
                         except OSError:
                             continue
+                        if not fp.is_file():
+                            continue
                         key = str(fp)
                         if key not in seen:
                             seen.add(key)
@@ -816,6 +823,7 @@ class DropScanWorker(QThread):
 
     def run(self):
         tracks: list[Track] = []
+        self.was_cancelled = False
         try:
             items = collect_audio_files_from_paths(
                 self.paths,
@@ -824,12 +832,14 @@ class DropScanWorker(QThread):
             )
             total = len(items)
             if self._cancelled:
+                self.was_cancelled = True
                 self.finished_scan.emit([])
                 return
 
             step = max(1, min(25, total // 100)) if total else 1
             for idx, (filepath, base_root) in enumerate(items, start=1):
                 if self._cancelled:
+                    self.was_cancelled = True
                     break
                 tracks.append(read_track_metadata(filepath, base_root))
                 if idx == 1 or idx == total or idx % step == 0:

@@ -59,7 +59,7 @@ from riffle.tag_lookup import (
     save_custom_rule_preset,
     test_gemini_connection,
 )
-from riffle.ui.common import ui_icon
+from riffle.ui.common import cleanup_qthread, ui_icon
 from riffle.ui.models import TrackTableModel
 from riffle.ui.widgets.artwork import ArtworkZoomDialog
 
@@ -1534,6 +1534,7 @@ class TagLookupDialog(QDialog):
     def _on_single_row_finished(self, results: list[TrackLookupResult], fatal_err: str):
         self._finish_worker_ui()
         if fatal_err:
+            self._update_summary()
             QMessageBox.warning(self, "Lookup Error", fatal_err)
             return
         if results:
@@ -1549,7 +1550,7 @@ class TagLookupDialog(QDialog):
             self._update_top_row_ui(row)
             if row == self._active_row:
                 self._render_diff_for_active()
-            self._update_summary()
+        self._update_summary()
 
     def _cancel_lookup(self):
         if self._worker and self._worker.isRunning():
@@ -2193,6 +2194,12 @@ class TagLookupDialog(QDialog):
         if not row_diff and not has_cover:
             return
 
+        self.apply_current_btn.setEnabled(False)
+        self.apply_btn.setEnabled(False)
+        self.run_btn.setEnabled(False)
+        self.re_search_btn.setEnabled(False)
+        self.deep_btn.setEnabled(False)
+
         payload: Optional[ArtworkPayload] = None
         if has_cover:
             cand = self._results[row].active_candidate()
@@ -2213,14 +2220,20 @@ class TagLookupDialog(QDialog):
                         payload = None
 
         if not row_diff and payload is None:
+            self.run_btn.setEnabled(True)
+            self.re_search_btn.setEnabled(True)
+            self.deep_btn.setEnabled(True)
             self._update_summary()
             return
 
-        self.apply_current_btn.setEnabled(False)
         try:
             updated_trk, err = self._apply_single_cb(trk, row_diff, payload)
         except Exception as exc:
             updated_trk, err = None, str(exc)
+
+        self.run_btn.setEnabled(True)
+        self.re_search_btn.setEnabled(True)
+        self.deep_btn.setEnabled(True)
 
         if err or updated_trk is None:
             QMessageBox.warning(
@@ -2241,6 +2254,12 @@ class TagLookupDialog(QDialog):
         tag_changes, cover_rows = self._compute_pending_changes()
         if not tag_changes and not cover_rows:
             return
+
+        self.apply_btn.setEnabled(False)
+        self.apply_current_btn.setEnabled(False)
+        self.run_btn.setEnabled(False)
+        self.re_search_btn.setEnabled(False)
+        self.deep_btn.setEnabled(False)
 
         # Download any checked online covers that haven't been fetched yet
         art_map: dict[str, ArtworkPayload] = {}
@@ -2271,6 +2290,9 @@ class TagLookupDialog(QDialog):
             )
 
         if not tag_changes and not art_map:
+            self.run_btn.setEnabled(True)
+            self.re_search_btn.setEnabled(True)
+            self.deep_btn.setEnabled(True)
             self._update_summary()
             return
 
@@ -2285,8 +2307,6 @@ class TagLookupDialog(QDialog):
 
         # If unchecked/unapplied songs still remain, write the checked batch in-place and keep window open
         if has_remaining_songs and self._apply_batch_cb is not None:
-            self.apply_btn.setEnabled(False)
-            self.apply_current_btn.setEnabled(False)
             target_tracks = [self._tracks[r] for r in sorted(applied_rows)]
             try:
                 updated_map, errors = self._apply_batch_cb(target_tracks, tag_changes, art_map)
@@ -2299,6 +2319,9 @@ class TagLookupDialog(QDialog):
                     self._mark_row_applied(
                         r, updated_map[p], tag_changes.get(p, {}), p in art_map
                     )
+            self.run_btn.setEnabled(True)
+            self.re_search_btn.setEnabled(True)
+            self.deep_btn.setEnabled(True)
             if errors:
                 QMessageBox.warning(
                     self,
@@ -2320,8 +2343,21 @@ class TagLookupDialog(QDialog):
     def per_file_artwork(self) -> dict[str, ArtworkPayload]:
         return dict(getattr(self, "_final_artwork", {}))
 
+    def _cleanup_worker(self):
+        if self._worker is not None:
+            w = self._worker
+            self._worker = None
+            cleanup_qthread(
+                w,
+                signals=(w.progress, w.track_done, w.finished_all),
+                timeout_ms=1500,
+                cancel_fn=w.cancel,
+            )
+
+    def done(self, result: int):
+        self._cleanup_worker()
+        super().done(result)
+
     def closeEvent(self, event: QCloseEvent):
-        if self._worker and self._worker.isRunning():
-            self._worker.cancel()
-            self._worker.wait(1500)
+        self._cleanup_worker()
         super().closeEvent(event)

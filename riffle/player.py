@@ -1,5 +1,6 @@
 import math
 import re
+import sys
 from typing import Optional
 
 from PyQt6.QtCore import QSize, Qt, QUrl, pyqtSignal
@@ -132,11 +133,12 @@ class ElidedLabel(QLabel):
 def _parse_rg_float(text: str) -> Optional[float]:
     if not text:
         return None
-    m = re.match(r"^\s*([+-]?\d+(?:\.\d+)?)", text)
+    m = re.match(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)", text)
     if not m:
         return None
     try:
-        return float(m.group(1))
+        val = float(m.group(1))
+        return val if math.isfinite(val) else None
     except ValueError:
         return None
 
@@ -297,6 +299,7 @@ class PreviewPlayerBar(QFrame):
         layout.addWidget(self.auto_next_btn)
         layout.addWidget(self.mute_btn)
         layout.addWidget(self.vol_slider)
+        self._update_volume_icon()
         self._update_rg_tooltip()
 
     def _ensure_player(self):
@@ -328,6 +331,9 @@ class PreviewPlayerBar(QFrame):
         self.track_label.setVisible(True)
 
         self.player.stop()
+        self._duration_ms = 0
+        self.seek_slider.setRange(0, 0)
+        self._update_time_label(0)
         self._apply_effective_volume()
         self.player.setSource(QUrl.fromLocalFile(track.abs_path))
         self.player.play()
@@ -352,9 +358,6 @@ class PreviewPlayerBar(QFrame):
 
     def shutdown(self):
         """Stops playback and releases any open file handle cleanly."""
-        if self.player is not None:
-            self.player.stop()
-            self.player.setSource(QUrl())
         self.current_track = None
         self._duration_ms = 0
         self.seek_slider.setRange(0, 0)
@@ -362,6 +365,21 @@ class PreviewPlayerBar(QFrame):
         self.track_label.set_full_text("")
         self.track_label.setVisible(False)
         self._update_rg_tooltip()
+        if self.player is not None:
+            self.player.stop()
+            self.player.setSource(QUrl())
+            if sys.platform == "win32":
+                import time
+                from PyQt6.QtCore import QEventLoop
+                from PyQt6.QtWidgets import QApplication
+
+                deadline = time.monotonic() + 0.2
+                while (
+                    self.player.mediaStatus() != QMediaPlayer.MediaStatus.NoMedia
+                    and time.monotonic() < deadline
+                ):
+                    QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+                    time.sleep(0.01)
 
     def effective_volume(self) -> float:
         base = self.vol_slider.value() / 100.0

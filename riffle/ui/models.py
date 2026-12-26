@@ -291,7 +291,11 @@ class TrackTableModel(QAbstractTableModel):
     def mark_trashed_paths(self, abs_paths: set[str]):
         if not abs_paths:
             return
-        self._trashed_paths.update(abs_paths)
+        loaded = {t.abs_path for t in self._tracks}
+        relevant = abs_paths & loaded
+        if not relevant:
+            return
+        self._trashed_paths.update(relevant)
         if self._tracks:
             top_left = self.index(0, 0)
             bottom_right = self.index(len(self._tracks) - 1, len(self.COLUMNS) - 1)
@@ -426,13 +430,20 @@ class TrackTableModel(QAbstractTableModel):
             return False
 
         row = index.row()
+        expected_path = track.abs_path
         col_label = self.COLUMNS[col]
-        QTimer.singleShot(
-            0,
-            lambda r=row, lbl=col_label, f=field, v=new_val: self.tag_edit_requested.emit(
-                r, lbl, f, v
-            ),
-        )
+
+        def _emit_if_same(r=row, p=expected_path, lbl=col_label, f=field, v=new_val):
+            t_now = self.track_at(r)
+            if t_now is not None and t_now.abs_path == p:
+                self.tag_edit_requested.emit(r, lbl, f, v)
+                return
+            for i, cand in enumerate(self._tracks):
+                if cand.abs_path == p:
+                    self.tag_edit_requested.emit(i, lbl, f, v)
+                    return
+
+        QTimer.singleShot(0, _emit_if_same)
         return True
 
     def data(self, index: QModelIndex, role=Qt.ItemDataRole.DisplayRole):

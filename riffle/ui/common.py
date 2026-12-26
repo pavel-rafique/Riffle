@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Optional
+from typing import Callable, Optional, Sequence
 from urllib.parse import urlencode
 
-from PyQt6.QtCore import QPoint, QPointF, QRectF, QSettings, QSize, Qt, QUrl
+from PyQt6.QtCore import QPoint, QPointF, QRectF, QSettings, QSize, Qt, QThread, QUrl
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygon
 from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QStyle, QWidget
 
@@ -708,4 +708,59 @@ def init_app_settings() -> QSettings:
                 settings.setValue(key, legacy.value(key))
         settings.setValue("migrated_from_mtf", True)
     return settings
+
+
+_ORPHANED_THREADS: set[QThread] = set()
+
+
+def cleanup_qthread(
+    worker: Optional[QThread],
+    signals: Sequence[object] = (),
+    timeout_ms: int = 1500,
+    cancel_fn: Optional[Callable[[], None]] = None,
+) -> None:
+    """Safely cancels, disconnects, and stops/orphans a QThread without PyQt6 GC SIGABRT.
+
+    If the thread does not exit within ``timeout_ms``, a strong Python reference is held in
+    ``_ORPHANED_THREADS`` until ``worker.finished`` fires so Python GC never destroys the
+    C++ QThread wrapper while the thread is still running.
+    """
+    if worker is None:
+        return
+    if cancel_fn is not None:
+        try:
+            cancel_fn()
+        except Exception:
+            pass
+    for sig in signals:
+        try:
+            sig.disconnect()  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    if worker.isRunning():
+        if not worker.wait(timeout_ms):
+            try:
+                worker.setParent(None)
+            except Exception:
+                pass
+            _ORPHANED_THREADS.add(worker)
+
+            def _release(w: QThread = worker) -> None:
+                _ORPHANED_THREADS.discard(w)
+                try:
+                    w.deleteLater()
+                except Exception:
+                    pass
+
+            try:
+                worker.finished.connect(_release)
+            except Exception:
+                pass
+            if not worker.isRunning():
+                _release()
+            return
+    try:
+        worker.deleteLater()
+    except Exception:
+        pass
 

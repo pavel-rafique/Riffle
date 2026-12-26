@@ -140,12 +140,24 @@ def parse_rsgain_tsv(
             track_rows.append(cols)
 
     # Match rows back to tracks by order (and full-path / basename fallback if a file failed)
-    by_full: dict[str, list[list[str]]] = {}
-    by_name: dict[str, list[list[str]]] = {}
-    for cols in track_rows:
+    by_full: dict[str, list[tuple[int, list[str]]]] = {}
+    by_name: dict[str, list[tuple[int, list[str]]]] = {}
+    for r_idx, cols in enumerate(track_rows):
         raw_key = cols[0].strip()
-        by_full.setdefault(raw_key, []).append(cols)
-        by_name.setdefault(Path(raw_key).name, []).append(cols)
+        by_full.setdefault(raw_key, []).append((r_idx, cols))
+        by_name.setdefault(Path(raw_key).name, []).append((r_idx, cols))
+
+    used_rows: set[int] = set()
+
+    def _pop_unused(bucket: Optional[list[tuple[int, list[str]]]]) -> Optional[list[str]]:
+        if not bucket:
+            return None
+        while bucket:
+            r_idx, r_cols = bucket.pop(0)
+            if r_idx not in used_rows:
+                used_rows.add(r_idx)
+                return r_cols
+        return None
 
     results: list[ReplayGainResult] = []
     use_positional = len(track_rows) == len(tracks)
@@ -155,14 +167,10 @@ def parse_rsgain_tsv(
             cols = track_rows[idx]
         else:
             res_p = str(Path(trk.abs_path).resolve())
-            bucket = by_full.get(res_p) or by_full.get(trk.abs_path)
-            if bucket:
-                cols = bucket.pop(0)
-            else:
+            cols = _pop_unused(by_full.get(res_p)) or _pop_unused(by_full.get(trk.abs_path))
+            if cols is None:
                 fname = Path(trk.abs_path).name
-                bucket = by_name.get(fname)
-                if bucket:
-                    cols = bucket.pop(0)
+                cols = _pop_unused(by_name.get(fname))
 
         if cols is None or len(cols) < 4:
             results.append(
@@ -246,10 +254,11 @@ def _run_subprocess_cancellable(
             if cancel_check():
                 try:
                     proc.terminate()
-                    proc.wait(timeout=2)
+                    proc.communicate(timeout=2)
                 except Exception:
                     try:
                         proc.kill()
+                        proc.communicate(timeout=2)
                     except Exception:
                         pass
                 return -1, "", "Cancelled"
@@ -261,6 +270,12 @@ def _run_subprocess_cancellable(
         stdout, stderr = proc.communicate()
         return proc.returncode, stdout, stderr
     finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
         if register_proc is not None:
             register_proc(None)
 
@@ -283,7 +298,37 @@ def scan_group_rsgain(
         cmd.append("-t")
     cmd.extend(str(Path(t.abs_path).resolve()) for t in tracks)
 
-    rc, stdout, stderr = _run_subprocess_cancellable(cmd, cancel_check, register_proc)
+    # Guard against Windows 32,767-char CreateProcessW command-line limit
+    if sys.platform == "win32" and sum(len(a) + 3 for a in cmd) > 28000:
+        if not album_mode and len(tracks) > 1:
+            mid = len(tracks) // 2
+            left = scan_group_rsgain(
+                tracks[:mid], group_label, album_mode, target_lufs, true_peak, cancel_check, register_proc
+            )
+            if cancel_check():
+                return []
+            right = scan_group_rsgain(
+                tracks[mid:], group_label, album_mode, target_lufs, true_peak, cancel_check, register_proc
+            )
+            return left + right
+        if _find_bundled_rg_binary("ffmpeg") or shutil.which("ffmpeg"):
+            return scan_group_ffmpeg(
+                tracks, group_label, album_mode, target_lufs, true_peak, cancel_check, register_proc
+            )
+
+    try:
+        rc, stdout, stderr = _run_subprocess_cancellable(cmd, cancel_check, register_proc)
+    except OSError as exc:
+        return [
+            ReplayGainResult(
+                abs_path=t.abs_path,
+                title=t.title or Path(t.abs_path).name,
+                group_label=group_label,
+                status=f"Error: {exc}",
+                is_album_mode=album_mode,
+            )
+            for t in tracks
+        ]
     if cancel_check():
         return []
     if rc != 0 and not stdout.strip():

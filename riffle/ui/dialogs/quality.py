@@ -68,6 +68,7 @@ from riffle.quality import (
 )
 from riffle.scanner import Track
 from riffle.ui.common import (
+    cleanup_qthread,
     format_duration,
     format_size,
     ui_icon,
@@ -257,12 +258,20 @@ class SpectrogramWidget(QWidget):
         ],
     }
 
-    def __init__(self, allow_zoom_click: bool = True, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        allow_zoom_click: bool = True,
+        allow_seek: bool = True,
+        allow_save: bool = True,
+        parent: Optional[QWidget] = None,
+    ):
         super().__init__(parent)
         self._pixmap: Optional[QPixmap] = None
         self._nyquist_hz: float = 22050.0
         self._sample_rate: int = 44100
         self._cutoff_hz: float = 0.0
+        self._allow_seek: bool = allow_seek
+        self._allow_save: bool = allow_save
         self._duration_sec: float = 0.0
         self._freq_scale: str = "lin"
         self._colormap: str = "magma"
@@ -356,7 +365,8 @@ class SpectrogramWidget(QWidget):
         in_plot = plot.contains(int(pos.x()), int(pos.y()))
         if self._pixmap is not None and in_plot:
             if (
-                event.button() == Qt.MouseButton.LeftButton
+                self._allow_seek
+                and event.button() == Qt.MouseButton.LeftButton
                 and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
             ):
                 self.seek_requested.emit(self._x_to_ms(pos.x(), plot))
@@ -364,17 +374,20 @@ class SpectrogramWidget(QWidget):
             if event.button() == Qt.MouseButton.RightButton:
                 ms = self._x_to_ms(pos.x(), plot)
                 menu = QMenu(self)
-                play_act = QAction(f"Play from Here ({format_duration(ms // 1000)})", self)
-                play_act.triggered.connect(lambda: self.seek_requested.emit(ms))
-                menu.addAction(play_act)
+                if self._allow_seek:
+                    play_act = QAction(f"Play from Here ({format_duration(ms // 1000)})", self)
+                    play_act.triggered.connect(lambda: self.seek_requested.emit(ms))
+                    menu.addAction(play_act)
                 if self._allow_zoom_click:
                     zoom_act = QAction("Zoom Full-Size Spectrogram...", self)
                     zoom_act.triggered.connect(self.clicked_zoom.emit)
                     menu.addAction(zoom_act)
-                save_act = QAction("Save Spectrogram PNG...", self)
-                save_act.triggered.connect(self.save_requested.emit)
-                menu.addAction(save_act)
-                menu.exec(self.mapToGlobal(event.position().toPoint()))
+                if self._allow_save:
+                    save_act = QAction("Save Spectrogram PNG...", self)
+                    save_act.triggered.connect(self.save_requested.emit)
+                    menu.addAction(save_act)
+                if not menu.isEmpty():
+                    menu.exec(self.mapToGlobal(event.position().toPoint()))
                 return
             if self._allow_zoom_click and event.button() == Qt.MouseButton.LeftButton:
                 self.clicked_zoom.emit()
@@ -734,7 +747,7 @@ class SpectrogramZoomDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)
 
-        self._spec = SpectrogramWidget(allow_zoom_click=False, parent=self)
+        self._spec = SpectrogramWidget(allow_zoom_click=False, allow_seek=False, allow_save=False, parent=self)
         self._spec.set_spectrogram(
             pixmap, nyquist_hz, cutoff_hz, duration_sec, freq_scale, colormap, sample_rate
         )
@@ -1364,22 +1377,48 @@ class AudioQualityDialog(QDialog):
             return
         super().keyPressEvent(event)
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def _cleanup_on_close(self) -> None:
+        if getattr(self, "_closed_cleaned", False):
+            return
+        self._closed_cleaned = True
         self._play_sync_timer.stop()
         self._settings.setValue("quality/geometry", self.saveGeometry())
         self._settings.setValue("quality/main_splitter_v2", self.main_splitter.saveState())
         self._settings.setValue("quality/left_splitter_v2", self.left_splitter.saveState())
         self._settings.setValue("quality/scan_mode", self.mode_combo.currentData())
         self._settings.setValue("quality/colormap_v3", self.cmap_combo.currentData())
-        if self._worker is not None and self._scan_active:
-            self._worker.cancel()
-            self._worker.wait(1500)
+        if self._worker is not None:
+            w = self._worker
+            self._worker = None
+            cleanup_qthread(
+                w,
+                signals=(w.progress, w.track_stage, w.result_ready, w.finished_all),
+                timeout_ms=1500,
+                cancel_fn=w.cancel,
+            )
         for sw in list(self._spec_workers):
-            if sw.isRunning():
-                sw.wait(1000)
+            cleanup_qthread(
+                sw,
+                signals=(sw.finished_image, sw.finished),
+                timeout_ms=1000,
+            )
         self._spec_workers.clear()
-        if self._trash_worker is not None and self._trash_worker.isRunning():
-            self._trash_worker.wait(2000)
+        if self._trash_worker is not None:
+            tw = self._trash_worker
+            self._trash_worker = None
+            cleanup_qthread(
+                tw,
+                signals=(tw.finished_trash,),
+                timeout_ms=2000,
+                cancel_fn=tw.cancel,
+            )
+
+    def done(self, result: int) -> None:
+        self._cleanup_on_close()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._cleanup_on_close()
         super().closeEvent(event)
 
     # ------------------------------------------------------------------
@@ -1412,6 +1451,12 @@ class AudioQualityDialog(QDialog):
             self._append_queued_row(tr, initial_label="Ready")
         self._populating_table = False
         self.table.setSortingEnabled(True)
+        self.spec_widget.set_empty("Click 'Start Audit' to analyze tracks.")
+        self.psd_widget.set_result(None)
+        self._update_diagnostics(None)
+        self.zoom_spec_btn.setEnabled(False)
+        self.save_spec_btn.setEnabled(False)
+        self.null_test_btn.setEnabled(False)
         self._update_filter_counts()
         self._update_action_buttons()
         self._sync_play_button_state()
@@ -1460,6 +1505,10 @@ class AudioQualityDialog(QDialog):
 
         self.spec_widget.set_empty("Scanning audio files...")
         self.psd_widget.set_result(None)
+        self._update_diagnostics(None)
+        self.zoom_spec_btn.setEnabled(False)
+        self.save_spec_btn.setEnabled(False)
+        self.null_test_btn.setEnabled(False)
         self._update_filter_counts()
         self._update_action_buttons()
 
@@ -1582,6 +1631,14 @@ class AudioQualityDialog(QDialog):
 
     def _on_scan_finished(self, results: list[AudioQualityResult], cancelled: bool) -> None:
         self._scan_active = False
+        if self._worker is not None:
+            w = self._worker
+            self._worker = None
+            cleanup_qthread(
+                w,
+                signals=(w.progress, w.track_stage, w.result_ready, w.finished_all),
+                timeout_ms=2000,
+            )
         self.scope_combo.setEnabled(True)
         self.mode_combo.setEnabled(True)
         self.start_btn.setEnabled(True)
@@ -1843,11 +1900,16 @@ class AudioQualityDialog(QDialog):
         self._update_action_buttons()
 
     def _update_action_buttons(self) -> None:
+        trash_busy = bool(self._trash_worker and self._trash_worker.isRunning())
         n_checked = len([p for p in self._checked_paths if p not in self._trashed_paths])
-        self.isolate_btn.setEnabled(n_checked > 0)
-        self.crate_btn.setEnabled(n_checked > 0)
-        self.trash_btn.setEnabled(n_checked > 0)
+        self.isolate_btn.setEnabled(n_checked > 0 and not trash_busy)
+        self.crate_btn.setEnabled(n_checked > 0 and not trash_busy)
+        self.trash_btn.setEnabled(n_checked > 0 and not trash_busy)
         self.export_btn.setEnabled(len(self._results) > 0)
+        if not self._scan_active:
+            self.start_btn.setEnabled(not trash_busy)
+            self.scope_combo.setEnabled(not trash_busy)
+            self.mode_combo.setEnabled(not trash_busy)
         self.isolate_btn.setText(f"Isolate Checked ({n_checked})" if n_checked else "Isolate Checked")
         self.crate_btn.setText(f"Add to Crate ({n_checked})" if n_checked else "Add Checked to Crate")
         self.trash_btn.setText(f"Trash Checked ({n_checked})..." if n_checked else "Move Checked to Trash...")
@@ -2280,6 +2342,8 @@ class AudioQualityDialog(QDialog):
             self.status_lbl.setText(f"Added {len(tracks)} checked track(s) to The Crate.")
 
     def _trash_checked(self) -> None:
+        if self._trash_worker and self._trash_worker.isRunning():
+            return
         paths = [p for p in self._checked_paths if p not in self._trashed_paths and os.path.exists(p)]
         if not paths:
             return
@@ -2294,21 +2358,33 @@ class AudioQualityDialog(QDialog):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
+        target_tracks = [self._track_by_path[p] for p in paths if p in self._track_by_path]
+        if not target_tracks:
+            return
+
         if self._release_player_cb is not None:
-            self._release_player_cb(set(paths))
+            self._release_player_cb(target_tracks)
 
         self.trash_btn.setEnabled(False)
-        self.status_lbl.setText(f"Moving {len(paths)} file(s) to Trash...")
-        self._trash_worker = TrashWorker(paths, parent=self)
-        self._trash_worker.finished_all.connect(self._on_trash_finished)
+        self.status_lbl.setText(f"Moving {len(target_tracks)} file(s) to Trash...")
+        self._trash_worker = TrashWorker(target_tracks)
+        self._trash_worker.finished_trash.connect(self._on_trash_finished)
         self._trash_worker.start()
+        self._update_action_buttons()
 
     def _on_trash_finished(
         self,
+        trashed: int,
+        failed: int,
+        errors: list[str],
         trashed_paths: list[str],
-        failed: list[tuple[str, str]],
-        trashed_pairs: list[tuple[str, str]],
     ) -> None:
+        worker = self._trash_worker
+        self._trash_worker = None
+        trashed_pairs = list(worker.trashed_pairs) if worker is not None else []
+        if worker is not None:
+            worker.wait(3000)
+            worker.deleteLater()
         if trashed_paths:
             self._trashed_paths.update(trashed_paths)
             for p in trashed_paths:
@@ -2317,15 +2393,15 @@ class AudioQualityDialog(QDialog):
             self.tracks_trashed.emit(trashed_paths, trashed_pairs, False, roots)
             self._rebuild_table()
         self._update_action_buttons()
-        if failed:
+        if failed or errors:
             QMessageBox.warning(
                 self,
                 "Some Files Failed",
-                f"Moved {len(trashed_paths)} file(s) to Trash, but {len(failed)} failed:\n"
-                + "\n".join(f"• {Path(p).name}: {e}" for p, e in failed[:5]),
+                f"Moved {trashed} file(s) to Trash, but {failed} failed:\n"
+                + "\n".join(f"• {e}" for e in errors[:5]),
             )
         else:
-            self.status_lbl.setText(f"Moved {len(trashed_paths)} file(s) to System Trash (Ctrl+Z to undo).")
+            self.status_lbl.setText(f"Moved {trashed} file(s) to System Trash (Ctrl+Z to undo).")
 
     def _export_report(self) -> None:
         if not self._results:
@@ -2488,7 +2564,7 @@ class NullTestDialog(QDialog):
         self.metrics_lbl.setStyleSheet("font-size: 12px;")
         lay.addWidget(self.metrics_lbl)
 
-        self.spec_widget = SpectrogramWidget(allow_zoom_click=False, parent=self)
+        self.spec_widget = SpectrogramWidget(allow_zoom_click=False, allow_seek=False, allow_save=False, parent=self)
         self.spec_widget.set_loading("Computing aligned difference (A − B)...")
         lay.addWidget(self.spec_widget, 1)
 
@@ -2505,9 +2581,18 @@ class NullTestDialog(QDialog):
         self._worker.finished_null.connect(self._on_null_finished)
         self._worker.start()
 
+    def _cleanup_worker(self) -> None:
+        if self._worker is not None:
+            w = self._worker
+            self._worker = None
+            cleanup_qthread(w, signals=(w.finished_null,), timeout_ms=1500)
+
+    def done(self, result: int) -> None:
+        self._cleanup_worker()
+        super().done(result)
+
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.wait(1500)
+        self._cleanup_worker()
         super().closeEvent(event)
 
     def _on_null_finished(self, res: NullTestResult) -> None:

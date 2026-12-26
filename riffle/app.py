@@ -1463,7 +1463,7 @@ class MainWindow(QMainWindow):
         tag_lookup_col_shortcut.activated.connect(self.open_tag_lookup_for_current_column)
 
         isolate_shortcut = QShortcut(QKeySequence("Ctrl+I"), self.table)
-        isolate_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        isolate_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         isolate_shortcut.activated.connect(self.isolate_current_cell)
         self._isolate_shortcut = isolate_shortcut
 
@@ -1578,11 +1578,15 @@ class MainWindow(QMainWindow):
             self._ui_save_timer.start()
 
     def _on_table_section_resized(self, logical_index: int, _old_size: int, new_size: int):
+        if self._restoring_ui:
+            return
         if new_size > 0 and not self.table.isColumnHidden(logical_index):
             self._table_col_widths[logical_index] = new_size
             self._schedule_ui_state_save()
 
     def _on_crate_section_resized(self, logical_index: int, _old_size: int, new_size: int):
+        if self._restoring_ui:
+            return
         if new_size > 0 and not self.crate_panel.tree.isColumnHidden(logical_index):
             self._crate_col_widths[logical_index] = new_size
             self._schedule_ui_state_save()
@@ -1922,29 +1926,25 @@ class MainWindow(QMainWindow):
                     event.ignore()
                     return
 
+        self._pending_undo_ops.clear()
         self._save_ui_state()
         self.player_bar.shutdown()
-        if self.scan_worker and self.scan_worker.isRunning():
-            self.scan_worker.cancel()
-            self.scan_worker.wait(4000)
-        if self.drop_worker and self.drop_worker.isRunning():
-            self.drop_worker.cancel()
-            self.drop_worker.wait(4000)
-        if self.trash_worker and self.trash_worker.isRunning():
-            self.trash_worker.cancel()
-            self.trash_worker.wait(4000)
-        if self.meta_worker and self.meta_worker.isRunning():
-            self.meta_worker.cancel()
-            self.meta_worker.wait(4000)
-        if self.organize_worker and self.organize_worker.isRunning():
-            self.organize_worker.cancel()
-            self.organize_worker.wait(4000)
-        if self._undo_organize_worker and self._undo_organize_worker.isRunning():
-            self._undo_organize_worker.wait(4000)
-        if self._undo_copy_worker and self._undo_copy_worker.isRunning():
-            self._undo_copy_worker.wait(4000)
-        if self._undo_meta_worker and self._undo_meta_worker.isRunning():
-            self._undo_meta_worker.wait(4000)
+        for worker in (
+            self.scan_worker,
+            self.drop_worker,
+            self.trash_worker,
+            self.meta_worker,
+            self.organize_worker,
+            self._undo_organize_worker,
+            self._undo_copy_worker,
+            self._undo_meta_worker,
+        ):
+            if worker is not None and worker.isRunning():
+                if hasattr(worker, "cancel"):
+                    worker.cancel()
+                if not worker.wait(4000):
+                    worker.setParent(None)
+                    worker.finished.connect(worker.deleteLater)
         super().closeEvent(event)
 
     # --- Header Column Visibility Menu ---
@@ -2017,6 +2017,8 @@ class MainWindow(QMainWindow):
                 self.stats_label.setText("Folder ready. Click 'Scan' to load songs.")
 
     def _reset_dynamic_combos(self):
+        if hasattr(self, "_stale_combo_items"):
+            self._stale_combo_items.clear()
         for combo in (self.language_combo, self.genre_combo, self.format_combo):
             combo.blockSignals(True)
             combo.clear()
@@ -2034,7 +2036,12 @@ class MainWindow(QMainWindow):
             )
             return
 
-        if self.scan_worker and self.scan_worker.isRunning():
+        if (self.scan_worker and self.scan_worker.isRunning()) or (
+            self.drop_worker and self.drop_worker.isRunning()
+        ):
+            return
+        if self._is_undo_worker_busy():
+            self.statusBar().showMessage("Wait for the current file/tag operation to finish before scanning.", 3500)
             return
 
         new_root = Path(resolved_str).resolve()
@@ -2043,6 +2050,11 @@ class MainWindow(QMainWindow):
             self._pending_path_sync.clear()
             self._inferred_sync_pattern = None
             self._refresh_tag_to_file_sync_badge()
+            if self._isolate_field:
+                self._isolate_field = ""
+                self._isolate_value = ""
+                self._isolate_display = ""
+                self._update_isolate_banner()
         self._last_scanned_root = new_root
 
         if resolved_str != self.library_root:
@@ -2148,10 +2160,21 @@ class MainWindow(QMainWindow):
         )
 
     def on_scan_finished(self, tracks: list[Track]):
+        worker = self.scan_worker
+        self.scan_worker = None
+        was_cancelled = bool(getattr(worker, "was_cancelled", False))
+        if worker is not None:
+            worker.wait(3000)
+            worker.deleteLater()
         self.cancel_scan_btn.setVisible(False)
         self.scan_progress.setVisible(False)
         self.scan_btn.setVisible(True)
         self.clear_scan_btn.setVisible(True)
+        if was_cancelled and self.model.all_tracks():
+            self._open_spotify_after_scan = False
+            self.update_stats()
+            self.statusBar().showMessage("Scan cancelled (kept previous track list).", 3000)
+            return
         self._selection_order.clear()
         self.model.set_tracks(tracks)
         self._refresh_filter_combos_from_model(preserve_active=False)
@@ -2164,6 +2187,11 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(0, self.import_spotify_into_crate)
 
     def on_scan_error(self, message: str):
+        worker = self.scan_worker
+        self.scan_worker = None
+        if worker is not None:
+            worker.wait(3000)
+            worker.deleteLater()
         self._open_spotify_after_scan = False
         self.cancel_scan_btn.setVisible(False)
         self.scan_progress.setVisible(False)
@@ -2258,6 +2286,9 @@ class MainWindow(QMainWindow):
                 self, "Scan in Progress", "Wait for the current scan to finish before dropping files."
             )
             return
+        if self._is_undo_worker_busy():
+            self.statusBar().showMessage("Wait for the current file/tag operation to finish before dropping files.", 3500)
+            return
 
         lib_root = Path(self.library_root) if self.library_root else None
         pl_paths = [p for p in paths if p.is_file() and p.suffix.lower() in {".m3u", ".m3u8"}]
@@ -2296,6 +2327,7 @@ class MainWindow(QMainWindow):
 
     def _finish_drop_append(self, tracks: list[Track]):
         before = list(self.model.all_tracks())
+        before_trashed = set(self.model._trashed_paths)
         added, skipped = self.model.append_tracks(tracks)
         if added > 0:
             self._record_undo(
@@ -2303,6 +2335,8 @@ class MainWindow(QMainWindow):
                     label=f"Drop {added} track(s) into main list",
                     before=before,
                     after=list(self.model.all_tracks()),
+                    before_trashed=before_trashed,
+                    after_trashed=set(self.model._trashed_paths),
                 )
             )
             self.activateWindow()
@@ -2319,15 +2353,30 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(msg, 4000)
 
     def _on_drop_scan_finished(self, tracks: list[Track]):
+        worker = self.drop_worker
+        self.drop_worker = None
+        was_cancelled = bool(getattr(worker, "was_cancelled", False))
+        if worker is not None:
+            worker.wait(3000)
+            worker.deleteLater()
         self.cancel_scan_btn.setVisible(False)
         self.scan_progress.setVisible(False)
         self.scan_btn.setVisible(True)
         self.clear_scan_btn.setVisible(True)
         extra = getattr(self, "_pending_drop_pl_tracks", [])
         self._pending_drop_pl_tracks = []
+        if was_cancelled:
+            self.update_stats()
+            self.statusBar().showMessage("Drop scan cancelled.", 3000)
+            return
         self._finish_drop_append(extra + tracks)
 
     def _on_drop_scan_error(self, message: str):
+        worker = self.drop_worker
+        self.drop_worker = None
+        if worker is not None:
+            worker.wait(3000)
+            worker.deleteLater()
         self.cancel_scan_btn.setVisible(False)
         self.scan_progress.setVisible(False)
         self.scan_btn.setVisible(True)
@@ -2547,11 +2596,11 @@ class MainWindow(QMainWindow):
         if criteria.dur_min is not None or criteria.dur_max is not None:
             d_min = self.dur_min_edit.text().strip()
             d_max = self.dur_max_edit.text().strip()
-            if d_min and d_max:
+            if criteria.dur_min is not None and criteria.dur_max is not None:
                 parts.append(f"Length: {d_min}–{d_max}")
-            elif d_min:
+            elif criteria.dur_min is not None:
                 parts.append(f"Length: ≥{d_min}")
-            elif d_max:
+            elif criteria.dur_max is not None:
                 parts.append(f"Length: ≤{d_max}")
         if criteria.audit and criteria.audit.upper() != "ALL":
             parts.append(f"Audit: {criteria.audit}")
@@ -3172,10 +3221,19 @@ class MainWindow(QMainWindow):
             if n == 0:
                 return
             start_row = 0
-            for idx, trk in enumerate(crate_tracks):
-                if trk.abs_path == cur_playing.abs_path:
-                    start_row = (idx + delta) % n
-                    break
+            cur_item = self.crate_panel.tree.currentItem()
+            cur_idx = (
+                self.crate_panel.tree.indexOfTopLevelItem(cur_item)
+                if cur_item is not None
+                else -1
+            )
+            if 0 <= cur_idx < n and crate_tracks[cur_idx].abs_path == cur_playing.abs_path:
+                start_row = (cur_idx + delta) % n
+            else:
+                for idx, trk in enumerate(crate_tracks):
+                    if trk.abs_path == cur_playing.abs_path:
+                        start_row = (idx + delta) % n
+                        break
             step = 1 if delta >= 0 else -1
             for offset in range(n):
                 cand_row = (start_row + offset * step) % n
@@ -3931,6 +3989,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Export Error", f"Could not save image:\n{exc}")
 
     def open_folder_cleaner_dialog(self):
+        if self._is_undo_worker_busy():
+            self.statusBar().showMessage("Wait for the current background operation to finish first.", 3500)
+            return
         initial_root = self.library_root or self.folder_edit.text().strip()
         dlg = FolderCleanerDialog(
             initial_root=initial_root,
@@ -3966,6 +4027,9 @@ class MainWindow(QMainWindow):
         )
 
     def open_find_duplicates_dialog(self):
+        if self._is_undo_worker_busy():
+            self.statusBar().showMessage("Wait for the current background operation to finish first.", 3500)
+            return
         all_active = self.model.active_tracks()
         if len(all_active) < 2:
             QMessageBox.information(
@@ -4004,6 +4068,9 @@ class MainWindow(QMainWindow):
             self._active_dup_dlg = None
 
     def open_audio_quality_dialog(self, auto_start: Optional[bool] = None):
+        if self._is_undo_worker_busy():
+            self.statusBar().showMessage("Wait for the current background operation to finish first.", 3500)
+            return
         all_active = [
             t for t in self.model.all_tracks() if not self.model.is_trashed(t.abs_path)
         ]
@@ -4054,8 +4121,10 @@ class MainWindow(QMainWindow):
         if not trashed_paths:
             return
         removed = set(trashed_paths)
+        self.proxy.unpin_paths(removed)
         self.model.mark_trashed_paths(removed)
         self.crate_panel.remove_by_paths(removed)
+        self._update_refresh_filters_button()
         if trashed_pairs:
             self._record_undo(
                 TrashFilesAction(
@@ -4105,8 +4174,10 @@ class MainWindow(QMainWindow):
         if not trashed_paths:
             return
         removed = set(trashed_paths)
+        self.proxy.unpin_paths(removed)
         self.model.mark_trashed_paths(removed)
         self.crate_panel.remove_by_paths(removed)
+        self._update_refresh_filters_button()
         if trashed_pairs:
             self._record_undo(
                 TrashFilesAction(
@@ -4129,26 +4200,35 @@ class MainWindow(QMainWindow):
             return
         path_set = set(removed_paths)
         before = self.model.all_tracks()
+        before_trashed = set(self.model._trashed_paths)
         after = [t for t in before if t.abs_path not in path_set]
         if len(after) == len(before):
             return
+        self.proxy.unpin_paths(path_set)
+        self.model.remove_by_paths(path_set)
         self._record_undo(
             MainListSnapshotAction(
                 label=f"Remove {len(before) - len(after)} duplicate(s) from list",
                 before=before,
                 after=after,
+                before_trashed=before_trashed,
+                after_trashed=set(self.model._trashed_paths),
             )
         )
-        self.model.set_tracks(after)
+        self._update_refresh_filters_button()
         self._refresh_filter_combos_from_model()
         self.proxy.invalidate()
         self.update_stats()
+        self._refresh_artwork_panel()
         self.statusBar().showMessage(
             f"Removed {len(before) - len(after)} song(s) from list (files untouched; Ctrl+Z to undo).",
             4000,
         )
 
     def open_replaygain_dialog(self):
+        if self._is_undo_worker_busy():
+            self.statusBar().showMessage("Wait for the current background operation to finish first.", 3500)
+            return
         tracks = [t for t in self.selected_tracks() if not self.model.is_trashed(t.abs_path)]
         if not tracks:
             QMessageBox.information(
@@ -4293,8 +4373,8 @@ class MainWindow(QMainWindow):
         per_file_artwork: dict[str, ArtworkPayload],
     ) -> tuple[dict[str, Track], list[str]]:
         """Atomically writes one or more Auto-Tagger tracks immediately while keeping the dialog open."""
-        if self.meta_worker and self.meta_worker.isRunning():
-            return {}, ["Please wait for the current tag save to finish."]
+        if self._is_undo_worker_busy():
+            return {}, ["Please wait for the current file or tag operation to finish."]
         if not tracks or (not per_file_tag_changes and not per_file_artwork):
             return {}, []
 
@@ -4433,9 +4513,9 @@ class MainWindow(QMainWindow):
         per_file_tag_changes: Optional[dict[str, dict[str, str]]] = None,
         per_file_artwork: Optional[dict[str, Optional[ArtworkPayload]]] = None,
     ):
-        if self.meta_worker and self.meta_worker.isRunning():
+        if self._is_undo_worker_busy():
             QMessageBox.information(
-                self, "Busy", "Please wait for the current tag save to finish."
+                self, "Busy", "Please wait for the current file or tag operation to finish."
             )
             return
 
@@ -4553,6 +4633,11 @@ class MainWindow(QMainWindow):
             self._meta_prog.setLabelText(f"{self._meta_label} ({current}/{total}): {filename}")
 
     def _on_meta_worker_finished(self, updated_pairs: list, errors: list):
+        worker = self.meta_worker
+        self.meta_worker = None
+        if worker is not None:
+            worker.wait(3000)
+            worker.deleteLater()
         if self._meta_prog is not None:
             try:
                 self._meta_prog.canceled.disconnect()
@@ -4620,6 +4705,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"{self._meta_label}: saved {len(updated_pairs)} song(s).", 3500
             )
+        self._drain_pending_undo_ops()
 
     def _set_loaded_crate_playlist(self, playlist_path: Optional[Path]):
         self._loaded_crate_playlist_path = playlist_path
@@ -4679,6 +4765,7 @@ class MainWindow(QMainWindow):
         if self.scan_worker and self.scan_worker.isRunning():
             self.cancel_scan()
         before = list(self.model.all_tracks())
+        before_trashed = set(self.model._trashed_paths)
         self._selection_order.clear()
         self._pending_path_sync.clear()
         self._inferred_sync_pattern = None
@@ -4698,21 +4785,12 @@ class MainWindow(QMainWindow):
                     label=f"Clear main list ({len(before)} songs)",
                     before=before,
                     after=[],
+                    before_trashed=before_trashed,
+                    after_trashed=set(),
                 )
             )
-        self.language_combo.blockSignals(True)
-        self.genre_combo.blockSignals(True)
-        self.format_combo.blockSignals(True)
-        self.language_combo.clear()
-        self.language_combo.addItem("ALL")
-        self.genre_combo.clear()
-        self.genre_combo.addItem("ALL")
-        self.format_combo.clear()
-        self.format_combo.addItem("ALL")
-        self.language_combo.blockSignals(False)
-        self.genre_combo.blockSignals(False)
-        self.format_combo.blockSignals(False)
-        self.proxy.invalidate()
+        self._reset_dynamic_combos()
+        self.apply_filters()
         self.update_stats()
         self._refresh_artwork_panel()
         self.statusBar().showMessage("Cleared scanned track list (The Crate was kept).", 3000)
@@ -4728,6 +4806,7 @@ class MainWindow(QMainWindow):
         first_proxy_row = min(sel_rows) if sel_rows else 0
 
         before = list(self.model.all_tracks())
+        before_trashed = set(self.model._trashed_paths)
         paths_to_remove = {t.abs_path for t in tracks}
         self.proxy.unpin_paths(paths_to_remove)
         self.model.remove_by_paths(paths_to_remove)
@@ -4739,6 +4818,8 @@ class MainWindow(QMainWindow):
                 label=f"Remove {len(tracks)} song(s) from main list",
                 before=before,
                 after=after,
+                before_trashed=before_trashed,
+                after_trashed=set(self.model._trashed_paths),
             )
         )
         self._refresh_filter_combos_from_model()
@@ -4770,6 +4851,7 @@ class MainWindow(QMainWindow):
         )
 
     def _record_undo(self, action: UndoAction):
+        self._pending_undo_ops.clear()
         self.undo_manager.push(action)
         self._refresh_undo_buttons()
 
@@ -4830,21 +4912,29 @@ class MainWindow(QMainWindow):
 
     def _on_undo_shortcut(self):
         fw = QApplication.focusWidget()
-        if isinstance(fw, QLineEdit) and fw.isUndoAvailable():
-            fw.undo()
+        if isinstance(fw, QLineEdit):
+            if fw.isUndoAvailable():
+                fw.undo()
             return
-        if isinstance(fw, QPlainTextEdit) and fw.document().isUndoAvailable():
-            fw.undo()
+        if isinstance(fw, QPlainTextEdit):
+            if fw.document().isUndoAvailable():
+                fw.undo()
+            return
+        if self.table.state() == QAbstractItemView.State.EditingState:
             return
         self.undo_last_action()
 
     def _on_redo_shortcut(self):
         fw = QApplication.focusWidget()
-        if isinstance(fw, QLineEdit) and fw.isRedoAvailable():
-            fw.redo()
+        if isinstance(fw, QLineEdit):
+            if fw.isRedoAvailable():
+                fw.redo()
             return
-        if isinstance(fw, QPlainTextEdit) and fw.document().isRedoAvailable():
-            fw.redo()
+        if isinstance(fw, QPlainTextEdit):
+            if fw.document().isRedoAvailable():
+                fw.redo()
+            return
+        if self.table.state() == QAbstractItemView.State.EditingState:
             return
         self.redo_last_action()
 
@@ -4932,7 +5022,11 @@ class MainWindow(QMainWindow):
 
         if isinstance(action, MainListSnapshotAction):
             target = action.before if is_undo else action.after
+            snap_trashed = action.before_trashed if is_undo else action.after_trashed
+            prev_trashed = set(self.model._trashed_paths) | set(snap_trashed)
             self.model.set_tracks(list(target))
+            if prev_trashed:
+                self.model.mark_trashed_paths(prev_trashed)
             self._refresh_filter_combos_from_model()
             self.apply_filters()
             self._refresh_artwork_panel()
@@ -5046,22 +5140,21 @@ class MainWindow(QMainWindow):
                 new_pairs: list[tuple[str, str]] = []
                 retrashed: set[str] = set()
                 errs = []
-                for orig_p, _old_trash_p in action.trashed_pairs:
-                    ok, new_loc = QFile.moveToTrash(orig_p)
+                for orig_p, old_trash_p in action.trashed_pairs:
+                    ok, loc_str = move_path_to_trash(orig_p)
                     if ok:
                         retrashed.add(orig_p)
-                        loc_str = str(new_loc) if new_loc else ""
-                        if not loc_str or not Path(loc_str).exists():
-                            loc_str = _locate_trashed_file(Path(orig_p))
-                        if loc_str:
-                            new_pairs.append((orig_p, loc_str))
+                        new_pairs.append((orig_p, loc_str or ""))
                     else:
+                        new_pairs.append((orig_p, old_trash_p))
                         errs.append(f"{Path(orig_p).name}: Could not move back to Trash")
                 if new_pairs:
                     action.trashed_pairs = new_pairs
                 if retrashed:
+                    self.proxy.unpin_paths(retrashed)
                     self.model.mark_trashed_paths(retrashed)
                     self.crate_panel.remove_by_paths(retrashed)
+                    self._update_refresh_filters_button()
                     dup_dlg = getattr(self, "_active_dup_dlg", None)
                     if dup_dlg is not None:
                         dup_dlg._mark_paths_trashed_in_tree(retrashed)
@@ -5234,8 +5327,18 @@ class MainWindow(QMainWindow):
             trk = tracks_by_path.get(action.abs_path)
             if trk is not None:
                 self._release_player_if_affected([trk])
+                self._undo_meta_before_tags = {
+                    action.abs_path: {
+                        fn: TrackTableModel._field_value_for_track(trk, fn)
+                        for fn in (
+                            *TrackTableModel.COLUMN_TO_TAG_FIELD.values(),
+                            *TrackTableModel.RG_COLUMN_TO_FIELD.values(),
+                        )
+                    }
+                }
+            else:
+                self._undo_meta_before_tags = None
             self._undo_meta_label = f"{verb}: {action.label}"
-            self._undo_meta_before_tags = None
             self._undo_meta_worker = UndoMetadataWorker(
                 tracks_by_path=tracks_by_path,
                 library_root=lib_path,
@@ -5288,8 +5391,11 @@ class MainWindow(QMainWindow):
             self._undo_meta_worker is not None
             or self._undo_organize_worker is not None
             or self._undo_copy_worker is not None
+            or (self.scan_worker is not None and self.scan_worker.isRunning())
+            or (self.drop_worker is not None and self.drop_worker.isRunning())
             or (self.meta_worker is not None and self.meta_worker.isRunning())
             or (self.organize_worker is not None and self.organize_worker.isRunning())
+            or (self.trash_worker is not None and self.trash_worker.isRunning())
         )
 
     def _drain_pending_undo_ops(self):
@@ -5387,20 +5493,32 @@ class MainWindow(QMainWindow):
         self._run_multi_step_history(count, is_undo=False, confirm=confirm)
 
     def undo_last_action(self):
+        if (self.scan_worker is not None and self.scan_worker.isRunning()) or (
+            self.drop_worker is not None and self.drop_worker.isRunning()
+        ):
+            self.statusBar().showMessage("Wait for the current scan to finish before undoing.", 3000)
+            return
         if self._is_undo_worker_busy():
             self._pending_undo_ops.append(True)
             return
         action = self.undo_manager.pop_undo()
         if action is None:
+            self._pending_undo_ops.clear()
             return
         self._apply_undo_or_redo(action, is_undo=True)
 
     def redo_last_action(self):
+        if (self.scan_worker is not None and self.scan_worker.isRunning()) or (
+            self.drop_worker is not None and self.drop_worker.isRunning()
+        ):
+            self.statusBar().showMessage("Wait for the current scan to finish before redoing.", 3000)
+            return
         if self._is_undo_worker_busy():
             self._pending_undo_ops.append(False)
             return
         action = self.undo_manager.pop_redo()
         if action is None:
+            self._pending_undo_ops.clear()
             return
         self._apply_undo_or_redo(action, is_undo=False)
 
@@ -5656,8 +5774,10 @@ class MainWindow(QMainWindow):
         affected_paths = set(trashed_locs_update.keys())
         if affected_paths:
             if was_undo:
+                self.proxy.unpin_paths(affected_paths)
                 self.model.mark_trashed_paths(affected_paths)
                 self.crate_panel.remove_by_paths(affected_paths)
+                self._update_refresh_filters_button()
             else:
                 self.model.unmark_trashed_paths(affected_paths)
             self.table.viewport().update()
@@ -5721,16 +5841,14 @@ class MainWindow(QMainWindow):
                 protected_roots=list(protected_roots),
                 prune_empty=prune_empty,
             )
-            self.undo_manager.push(action)
-            self._refresh_undo_buttons()
+            self._record_undo(action)
         elif mode == "copy" and result.copied_pairs:
             action = FileCopyOrganizeAction(
                 label=f"Tag → File Copy ({len(result.copied_pairs)} track(s))",
                 copied_pairs=list(result.copied_pairs),
                 protected_roots=list(protected_roots),
             )
-            self.undo_manager.push(action)
-            self._refresh_undo_buttons()
+            self._record_undo(action)
 
         msg = f"Tag → File: {result.succeeded} organized"
         if result.companion_moves:
@@ -6273,7 +6391,7 @@ class MainWindow(QMainWindow):
         self._quick_org_protected = [str(p) for p in protected]
 
         self._organize_prog = self._make_progress_dialog(
-            "Tag → File", "Organizing files from tags...", max(1, len(active_tracks)), auto_close=True
+            "Tag → File", "Organizing files from tags...", max(1, len(active_tracks)), auto_close=False
         )
 
         self.organize_worker = OrganizeWorker(
@@ -6320,6 +6438,7 @@ class MainWindow(QMainWindow):
                 "Tag → File Completed with Warnings",
                 "\n".join(result.errors[:10]),
             )
+        self._drain_pending_undo_ops()
 
     def _update_select_all_label(self, alt_held: bool):
         want = "Deselect All" if alt_held else "Select All"
@@ -6361,6 +6480,11 @@ class MainWindow(QMainWindow):
         self._refresh_artwork_panel()
 
     def _open_transfer_for_tracks(self, mode: str, tracks: list[Track]):
+        if self._is_undo_worker_busy():
+            QMessageBox.information(
+                self, "Busy", "Please wait for the current file or tag operation to finish."
+            )
+            return
         if not tracks:
             QMessageBox.information(self, "No Selection", "Select one or more songs first.")
             return
@@ -6460,6 +6584,11 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def trash_selected_tracks(self):
+        if self._is_undo_worker_busy():
+            QMessageBox.information(
+                self, "Busy", "Please wait for the current file or tag operation to finish."
+            )
+            return
         tracks = self.selected_tracks()
         if not tracks:
             QMessageBox.information(self, "No Selection", "Select one or more songs in the table first.")
@@ -6531,9 +6660,12 @@ class MainWindow(QMainWindow):
             self._trash_prog.deleteLater()
             self._trash_prog = None
 
-        trashed_pairs = (
-            list(self.trash_worker.trashed_pairs) if self.trash_worker is not None else []
-        )
+        worker = self.trash_worker
+        self.trash_worker = None
+        trashed_pairs = list(worker.trashed_pairs) if worker is not None else []
+        if worker is not None:
+            worker.wait(3000)
+            worker.deleteLater()
         prune_empty = bool(getattr(self, "_pending_trash_prune_empty", False))
         protected = [Path(self.library_root)] if self.library_root else []
         pruned_dirs: list[Path] = []
@@ -6567,6 +6699,7 @@ class MainWindow(QMainWindow):
             )
         else:
             self.statusBar().showMessage(summary, 4000)
+        self._drain_pending_undo_ops()
 
 
 def load_app_icon() -> QIcon:

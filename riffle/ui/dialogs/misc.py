@@ -51,6 +51,7 @@ from riffle.tag_editor import (
     atomic_update_track_tags,
 )
 from riffle.ui.common import (
+    cleanup_qthread,
     format_size,
     format_total_duration,
     ui_icon,
@@ -113,11 +114,11 @@ class TransferDialog(QDialog):
         last_dest = self.settings.value("last_copy_dest", "", type=str)
         if last_dest:
             self.dest_edit.setText(last_dest)
-        browse_btn = QPushButton("Browse...")
-        browse_btn.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
-        browse_btn.clicked.connect(self._browse_dest)
+        self.browse_btn = QPushButton("Browse...")
+        self.browse_btn.setIcon(ui_icon("folder-open", QStyle.StandardPixmap.SP_DirOpenIcon))
+        self.browse_btn.clicked.connect(self._browse_dest)
         dest_row.addWidget(self.dest_edit, 1)
-        dest_row.addWidget(browse_btn)
+        dest_row.addWidget(self.browse_btn)
         layout.addLayout(dest_row)
 
         self.preserve_cb = QCheckBox("Preserve subfolder structure (Artist/Album/Track)")
@@ -205,6 +206,11 @@ class TransferDialog(QDialog):
         self.settings.setValue("last_copy_dest", str(dest_path))
         self.settings.setValue("copy_preserve_structure", self.preserve_cb.isChecked())
         self.settings.setValue("copy_skip_existing", self.skip_cb.isChecked())
+        self._active_dest_path = dest_path.expanduser().resolve()
+        self.dest_edit.setEnabled(False)
+        self.browse_btn.setEnabled(False)
+        self.preserve_cb.setEnabled(False)
+        self.skip_cb.setEnabled(False)
         self.start_btn.setEnabled(False)
         self.cancel_btn.setText("Cancel")
         self.progress_bar.setValue(0)
@@ -235,7 +241,9 @@ class TransferDialog(QDialog):
     def _write_dest_playlist(self, dest_entries: list[tuple[Track, Path]]) -> Optional[Path]:
         if not self.export_pl_cb.isChecked() or not dest_entries:
             return None
-        dest_root = Path(self.dest_edit.text().strip()).expanduser().resolve()
+        dest_root = getattr(self, "_active_dest_path", None) or Path(
+            self.dest_edit.text().strip()
+        ).expanduser().resolve()
         raw_name = self.export_pl_name.text().strip() or "Playlist.m3u8"
         pl_path = dest_root / raw_name
         if pl_path.suffix.lower() not in {".m3u", ".m3u8"}:
@@ -261,6 +269,10 @@ class TransferDialog(QDialog):
         dest_entries: list,
         moved_pairs: list,
     ):
+        self.dest_edit.setEnabled(True)
+        self.browse_btn.setEnabled(True)
+        self.preserve_cb.setEnabled(True)
+        self.skip_cb.setEnabled(True)
         self.start_btn.setEnabled(True)
         self.cancel_btn.setText("Close")
         if not errors and (succeeded + skipped) == len(self.tracks):
@@ -294,9 +306,15 @@ class TransferDialog(QDialog):
             self.accept()
 
     def _stop_worker_safely(self):
-        if self.worker and self.worker.isRunning():
-            self.worker.cancel()
-            self.worker.wait(5000)
+        if self.worker is not None:
+            w = self.worker
+            self.worker = None
+            cleanup_qthread(
+                w,
+                signals=(w.progress, w.finished_transfer),
+                timeout_ms=5000,
+                cancel_fn=w.cancel,
+            )
 
     def _cancel_or_close(self):
         if self.worker and self.worker.isRunning():
@@ -305,10 +323,9 @@ class TransferDialog(QDialog):
         else:
             self.accept()
 
-    def reject(self):
-        if self.worker and self.worker.isRunning():
-            self._stop_worker_safely()
-        super().reject()
+    def done(self, result: int):
+        self._stop_worker_safely()
+        super().done(result)
 
     def closeEvent(self, event: QCloseEvent):
         self._stop_worker_safely()
@@ -351,7 +368,7 @@ class ShortcutCheatsheetDialog(QDialog):
         ("Selection & Crate", "Delete (in Crate)", "Remove selected song(s) from The Crate"),
         ("Selection & Crate", "Ctrl+Shift+A", "Deselect all songs"),
         ("Selection & Crate", "Alt + Click Select All", "Deselect all songs (label changes while Alt is held)"),
-        ("Playback & Search", "Space", "Play / Pause selected song (Main list, Crate, Auto-Tagger, or Duplicate Finder)"),
+        ("Playback & Search", "Space", "Play / Pause selected song (Main list, Crate, Auto-Tagger, Duplicate Finder, or Audio Quality Check)"),
         ("Playback & Search", "Shift+Space", "Stop preview playback"),
         ("Playback & Search", "Alt+Left / Alt+Right", "Play Previous / Next song in the inline player"),
         ("Playback & Search", "Ctrl+Left / Ctrl+Right", "Seek backward / forward 2 seconds"),
@@ -600,6 +617,10 @@ class UndoMetadataWorker(QThread):
         self.tag_map = tag_map
         self.art_map = art_map
         self.raw_ops = raw_ops
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
 
     def run(self):
         updated: list[tuple[str, Track]] = []
@@ -617,7 +638,7 @@ class UndoMetadataWorker(QThread):
         if self.raw_ops:
             abs_p, set_tags, del_keys = self.raw_ops
             trk = _resolve_trk(abs_p)
-            if trk is not None:
+            if trk is not None and not self._cancelled:
                 try:
                     new_trk = atomic_apply_raw_tag_changes(
                         trk, set_tags, del_keys, self.library_root
@@ -632,6 +653,8 @@ class UndoMetadataWorker(QThread):
                 )
             )
             for abs_p in all_paths:
+                if self._cancelled:
+                    break
                 trk = _resolve_trk(abs_p)
                 if trk is None:
                     continue

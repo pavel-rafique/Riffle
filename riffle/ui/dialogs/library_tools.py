@@ -74,6 +74,7 @@ from riffle.replaygain import (
 from riffle.scanner import Track
 from riffle.tag_editor import MetadataWriteWorker
 from riffle.ui.common import (
+    cleanup_qthread,
     format_duration,
     format_sample_spec,
     format_size,
@@ -575,16 +576,36 @@ class ReplayGainDialog(QDialog):
                 f"Removed ReplayGain tags from {len(updated_pairs)} song(s). Ready to scan again."
             )
 
-    def closeEvent(self, event: QCloseEvent):
+    def _cleanup_on_close(self):
+        if getattr(self, "_closed_cleaned", False):
+            return
+        self._closed_cleaned = True
         self._save_options()
-        if self.scan_worker and self.scan_worker.isRunning():
-            self.scan_worker.cancel()
-            self.scan_worker.wait(3000)
-        self._cleanup_worker()
-        if self.remove_worker and self.remove_worker.isRunning():
-            self.remove_worker.cancel()
-            self.remove_worker.wait(3000)
-        self._cleanup_remove_worker()
+        if self.scan_worker is not None:
+            w = self.scan_worker
+            self.scan_worker = None
+            cleanup_qthread(
+                w,
+                signals=(w.progress, w.finished_scan, w.error),
+                timeout_ms=3000,
+                cancel_fn=w.cancel,
+            )
+        if self.remove_worker is not None:
+            rw = self.remove_worker
+            self.remove_worker = None
+            cleanup_qthread(
+                rw,
+                signals=(rw.progress, rw.finished_all),
+                timeout_ms=3000,
+                cancel_fn=rw.cancel,
+            )
+
+    def done(self, result: int):
+        self._cleanup_on_close()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent):
+        self._cleanup_on_close()
         super().closeEvent(event)
 
 
@@ -912,6 +933,8 @@ class FindDuplicatesDialog(QDialog):
         self.start_scan()
 
     def start_scan(self):
+        if self.trash_worker and self.trash_worker.isRunning():
+            return
         tracks = self._active_scope_tracks()
         if len(tracks) < 2:
             self.tree.clear()
@@ -1056,7 +1079,7 @@ class FindDuplicatesDialog(QDialog):
         for _p, child in self._iter_child_items():
             if child.checkState(0) == Qt.CheckState.Checked:
                 trk = self._item_to_track.get(id(child))
-                if trk is not None:
+                if trk is not None and trk.abs_path not in self._trashed_paths:
                     out.append(trk)
         return out
 
@@ -1098,6 +1121,10 @@ class FindDuplicatesDialog(QDialog):
         self.tree.blockSignals(True)
         for j in range(parent_item.childCount()):
             ch = parent_item.child(j)
+            p = ch.data(0, Qt.ItemDataRole.UserRole)
+            if p in self._trashed_paths:
+                ch.setCheckState(0, Qt.CheckState.Unchecked)
+                continue
             ch.setCheckState(
                 0,
                 Qt.CheckState.Unchecked if ch is target_child else Qt.CheckState.Checked,
@@ -1111,10 +1138,13 @@ class FindDuplicatesDialog(QDialog):
     def _update_button_states(self, *_args):
         has_groups = self.tree.topLevelItemCount() > 0
         checked = self.checked_tracks()
-        busy = bool(
-            (self.scan_worker and self.scan_worker.isRunning())
-            or (self.trash_worker and self.trash_worker.isRunning())
-        )
+        scan_busy = bool(self.scan_worker and self.scan_worker.isRunning())
+        trash_busy = bool(self.trash_worker and self.trash_worker.isRunning())
+        busy = scan_busy or trash_busy
+        if not scan_busy:
+            self.scan_btn.setEnabled(not trash_busy)
+            self.mode_combo.setEnabled(not trash_busy)
+            self.scope_combo.setEnabled(not trash_busy)
         self.auto_select_btn.setEnabled(has_groups and not busy)
         self.uncheck_btn.setEnabled(bool(checked) and not busy)
         cur = self.tree.currentItem()
@@ -1165,9 +1195,12 @@ class FindDuplicatesDialog(QDialog):
             self._preview_current_item()
 
     def _stop_preview(self):
-        if self._player_bar is not None:
+        self._played_in_dialog = False
+        if self._stop_player_cb is not None:
+            self._stop_player_cb()
+        elif self._player_bar is not None:
             self._player_bar.stop_and_hide()
-            self._sync_preview_bar()
+        self._sync_preview_bar()
 
     def _seek_preview(self, delta_ms: int):
         if self._player_bar is not None:
@@ -1234,12 +1267,6 @@ class FindDuplicatesDialog(QDialog):
                 ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay)
             )
 
-    def _stop_preview(self):
-        self._played_in_dialog = False
-        if self._stop_player_cb is not None:
-            self._stop_player_cb()
-        self._sync_preview_bar()
-
     def _on_dialog_finished(self, _result: int = 0):
         if hasattr(self, "_preview_sync_timer"):
             self._preview_sync_timer.stop()
@@ -1263,7 +1290,7 @@ class FindDuplicatesDialog(QDialog):
         if item is None:
             return
         trk = self._item_to_track.get(id(item))
-        if trk is None:
+        if trk is None or trk.abs_path in self._trashed_paths:
             return
         menu = QMenu(self)
         if self._play_track_cb is not None:
@@ -1514,17 +1541,37 @@ class FindDuplicatesDialog(QDialog):
             )
         self._update_button_states()
 
-    def closeEvent(self, event: QCloseEvent):
+    def _cleanup_on_close(self):
+        if getattr(self, "_closed_cleaned", False):
+            return
+        self._closed_cleaned = True
         self._on_dialog_finished()
         self._save_options()
-        if self.scan_worker and self.scan_worker.isRunning():
-            self.scan_worker.cancel()
-            self.scan_worker.wait(3000)
-        self._cleanup_scan_worker()
-        if self.trash_worker and self.trash_worker.isRunning():
-            self.trash_worker.cancel()
-            self.trash_worker.wait(3000)
-        self._cleanup_trash_worker()
+        if self.scan_worker is not None:
+            w = self.scan_worker
+            self.scan_worker = None
+            cleanup_qthread(
+                w,
+                signals=(w.progress, w.finished_scan, w.error),
+                timeout_ms=3000,
+                cancel_fn=w.cancel,
+            )
+        if self.trash_worker is not None:
+            tw = self.trash_worker
+            self.trash_worker = None
+            cleanup_qthread(
+                tw,
+                signals=(tw.progress, tw.finished_trash),
+                timeout_ms=3000,
+                cancel_fn=tw.cancel,
+            )
+
+    def done(self, result: int):
+        self._cleanup_on_close()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent):
+        self._cleanup_on_close()
         super().closeEvent(event)
 
 
@@ -1740,6 +1787,7 @@ class FolderCleanerDialog(QDialog):
             )
             return
         self._save_options()
+        self._scanned_root = Path(raw_root).expanduser()
         self.tree.clear()
         self._item_to_cand.clear()
         self.candidates = []
@@ -1898,6 +1946,8 @@ class FolderCleanerDialog(QDialog):
             (self.scan_worker and self.scan_worker.isRunning())
             or (self.exec_worker and self.exec_worker.isRunning())
         )
+        exec_busy = bool(self.exec_worker and self.exec_worker.isRunning())
+        self.scan_btn.setEnabled(not exec_busy)
         self.select_safe_btn.setEnabled(has_items and not busy)
         self.uncheck_btn.setEnabled(bool(checked) and not busy)
         self.clean_btn.setEnabled(bool(checked) and not busy)
@@ -1948,7 +1998,9 @@ class FolderCleanerDialog(QDialog):
         if ans != QMessageBox.StandardButton.Yes:
             return
 
-        root_p = Path(self.root_edit.text().strip()).expanduser()
+        root_p = getattr(self, "_scanned_root", None) or Path(
+            self.root_edit.text().strip()
+        ).expanduser()
         self.progress_bar.setRange(0, len(checked))
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
@@ -2018,15 +2070,35 @@ class FolderCleanerDialog(QDialog):
             self.status_lbl.setText(msg)
         self._update_button_states()
 
-    def closeEvent(self, event: QCloseEvent):
+    def _cleanup_on_close(self):
+        if getattr(self, "_closed_cleaned", False):
+            return
+        self._closed_cleaned = True
         self._save_options()
-        if self.scan_worker and self.scan_worker.isRunning():
-            self.scan_worker.cancel()
-            self.scan_worker.wait(3000)
-        self._cleanup_scan_worker()
-        if self.exec_worker and self.exec_worker.isRunning():
-            self.exec_worker.cancel()
-            self.exec_worker.wait(3000)
-        self._cleanup_exec_worker()
+        if self.scan_worker is not None:
+            w = self.scan_worker
+            self.scan_worker = None
+            cleanup_qthread(
+                w,
+                signals=(w.progress, w.finished_scan, w.error),
+                timeout_ms=3000,
+                cancel_fn=w.cancel,
+            )
+        if self.exec_worker is not None:
+            ew = self.exec_worker
+            self.exec_worker = None
+            cleanup_qthread(
+                ew,
+                signals=(ew.progress, ew.finished_clean),
+                timeout_ms=3000,
+                cancel_fn=ew.cancel,
+            )
+
+    def done(self, result: int):
+        self._cleanup_on_close()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent):
+        self._cleanup_on_close()
         super().closeEvent(event)
 

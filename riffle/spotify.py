@@ -109,6 +109,11 @@ def parse_spotify_embed_html(html_text: str, playlist_id: str) -> SpotifyPlaylis
     except (json.JSONDecodeError, KeyError, TypeError) as exc:
         raise ValueError(f"Unexpected Spotify embed payload structure: {exc}") from exc
 
+    if not isinstance(entity, dict):
+        raise ValueError(
+            "Spotify returned no playlist data (the playlist may be private, deleted, or unavailable)."
+        )
+
     name = str(entity.get("name") or entity.get("title") or f"Spotify Playlist {playlist_id}").strip()
     raw_tracks = entity.get("trackList") or []
     tracks: list[SpotifyTrack] = []
@@ -171,8 +176,13 @@ def fetch_spotify_playlist_embed(playlist_id: str, timeout: float = 15.0) -> Spo
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             html_text = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:
+            pass
         raise RuntimeError(
-            f"Spotify returned HTTP {exc.code}. Make sure the playlist is public."
+            f"Spotify returned HTTP {code}. Make sure the playlist is public."
         ) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Network error contacting Spotify: {exc.reason}") from exc
@@ -180,20 +190,39 @@ def fetch_spotify_playlist_embed(playlist_id: str, timeout: float = 15.0) -> Spo
 
 
 def _spotify_api_get_json(url: str, token: str, timeout: float = 15.0) -> dict:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "User-Agent": _USER_AGENT,
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Spotify API HTTP {exc.code} while fetching playlist.") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Network error contacting Spotify API: {exc.reason}") from exc
+    import time
+
+    for attempt in range(3):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "User-Agent": _USER_AGENT,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            try:
+                exc.close()
+            except Exception:
+                pass
+            if code == 429 and attempt < 2:
+                try:
+                    delay = min(10.0, max(1.0, float(retry_after or 2.0)))
+                except ValueError:
+                    delay = 2.0
+                time.sleep(delay)
+                continue
+            raise RuntimeError(f"Spotify API HTTP {code} while fetching playlist.") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Network error contacting Spotify API: {exc.reason}") from exc
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Invalid JSON from Spotify API: {exc}") from exc
+    raise RuntimeError("Spotify API rate limit exceeded.")
 
 
 def _spotify_api_get_token(client_id: str, client_secret: str, timeout: float = 15.0) -> str:
@@ -213,11 +242,18 @@ def _spotify_api_get_token(client_id: str, client_secret: str, timeout: float = 
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:
+            pass
         raise RuntimeError(
-            f"Spotify authentication failed (HTTP {exc.code}). Check Client ID and Client Secret."
+            f"Spotify authentication failed (HTTP {code}). Check Client ID and Client Secret."
         ) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Network error authenticating with Spotify: {exc.reason}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON from Spotify auth endpoint: {exc}") from exc
 
     token = str(data.get("access_token") or "").strip()
     if not token:
@@ -317,7 +353,9 @@ def parse_spotify_csv(csv_path: Path) -> SpotifyPlaylistResult:
     import io
 
     raw_text = csv_path.read_text(encoding="utf-8-sig", errors="replace")
-    reader = csv.DictReader(io.StringIO(raw_text, newline=""))
+    first_line = raw_text.splitlines()[0] if raw_text.splitlines() else ""
+    delim = ";" if (first_line.count(";") > first_line.count(",")) else ","
+    reader = csv.DictReader(io.StringIO(raw_text, newline=""), delimiter=delim)
     if not reader.fieldnames:
         raise ValueError("CSV file has no header row.")
 
@@ -360,9 +398,9 @@ def parse_spotify_csv(csv_path: Path) -> SpotifyPlaylistResult:
                 parts = val.split(":")
                 try:
                     if len(parts) == 3:
-                        dur_sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+                        dur_sec = max(0, int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2]))
                     else:
-                        dur_sec = int(parts[0]) * 60 + int(parts[1])
+                        dur_sec = max(0, int(parts[0]) * 60 + int(parts[1]))
                 except (ValueError, IndexError):
                     dur_sec = 0
             else:
@@ -418,9 +456,14 @@ def _primary_artist(artist: str) -> str:
     return normalize_match_text(part)
 
 
+_ARTIST_STOP_WORDS = frozenset({"the", "and", "feat", "ft", "featuring"})
+
+
 def _artist_tokens(artist: str) -> set[str]:
     norm = normalize_match_text(artist)
-    return {tok for tok in norm.split() if len(tok) >= 2}
+    toks = {tok for tok in norm.split() if len(tok) >= 2}
+    filtered = toks - _ARTIST_STOP_WORDS
+    return filtered or toks
 
 
 def _quality_rank(track: Track) -> tuple[int, int, int]:
@@ -515,7 +558,7 @@ def match_spotify_tracks_to_library(
                 for trk in by_artist_tok.get(tok, ()):
                     pool_map[trk.abs_path] = trk
             for tok in ct.split():
-                if len(tok) >= 4:
+                if len(tok) >= 3:
                     for trk in by_title_tok.get(tok, ()):
                         pool_map[trk.abs_path] = trk
 

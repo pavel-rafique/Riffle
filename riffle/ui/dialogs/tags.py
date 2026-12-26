@@ -80,6 +80,7 @@ from riffle.ui.common import (
     DEFAULT_GOOGLE_SEARCH_TEMPLATE,
     GOOGLE_TAG_CHIPS,
     build_custom_google_query,
+    cleanup_qthread,
     format_bit_depth,
     format_duration,
     format_sample_spec,
@@ -679,7 +680,7 @@ class TagToFileDialog(QDialog):
         self.diff_box.setVisible(True)
 
     def _on_preview_item_changed(self, item: QTableWidgetItem):
-        if self._updating_table or item.column() != 0 or self.current_plan is None:
+        if self._updating_table or self.worker is not None or item.column() != 0 or self.current_plan is None:
             return
         row = item.row()
         if 0 <= row < len(self.current_plan.items):
@@ -725,6 +726,9 @@ class TagToFileDialog(QDialog):
         self.apply_btn.setEnabled(n_action > 0 and self.worker is None)
 
     def _start_organize(self, _checked: bool = False, *, confirm: bool = True):
+        if self._preview_timer.isActive():
+            self._preview_timer.stop()
+            self.refresh_preview()
         if self.current_plan is None or self.current_plan.actionable_count == 0:
             return
         self._persist_settings()
@@ -797,6 +801,7 @@ class TagToFileDialog(QDialog):
             protected.append(Path(base_dir))
 
         self.apply_btn.setEnabled(False)
+        self.preview_table.setEnabled(False)
         self.dest_edit.setEnabled(False)
         self.dest_browse_btn.setEnabled(False)
         self.pattern_combo.setEnabled(False)
@@ -858,19 +863,64 @@ class TagToFileDialog(QDialog):
             msg += f", {result.failed} failed"
         self.status_label.setText(msg)
 
+        if result.moved_pairs:
+            import dataclasses as _dc
+
+            moved_map = {str(old_p): Path(new_p) for old_p, new_p in result.moved_pairs}
+            lib_root_p = Path(self.library_root).resolve() if self.library_root else None
+            updated_tracks: list[Track] = []
+            for tr in self.tracks:
+                new_p = moved_map.get(tr.abs_path)
+                if new_p is not None:
+                    new_abs = str(new_p.resolve())
+                    new_rel = tr.rel_path
+                    if lib_root_p is not None:
+                        try:
+                            new_rel = new_p.resolve().relative_to(lib_root_p).as_posix()
+                        except ValueError:
+                            new_rel = new_p.name
+                    updated_tracks.append(
+                        _dc.replace(
+                            tr,
+                            abs_path=new_abs,
+                            rel_path=new_rel,
+                        )
+                    )
+                else:
+                    updated_tracks.append(tr)
+            self.tracks = updated_tracks
+
         if result.errors:
+            self._restore_controls_after_run()
             QMessageBox.warning(
                 self,
                 "Tag → File Completed with Warnings",
                 msg + "\n\n" + "\n".join(result.errors[:10]),
             )
-        elif not result.cancelled:
+        elif result.cancelled:
+            self._restore_controls_after_run()
+        else:
             self.accept()
 
+    def _restore_controls_after_run(self):
+        self.preview_table.setEnabled(True)
+        self.pattern_combo.setEnabled(True)
+        self.mode_combo.setEnabled(True)
+        self.collision_combo.setEnabled(True)
+        self.show_full_paths_chk.setEnabled(True)
+        self._on_mode_changed()
+        self.refresh_preview()
+
     def _stop_worker_safely(self):
-        if self.worker and self.worker.isRunning():
-            self.worker.cancel()
-            self.worker.wait(5000)
+        if self.worker is not None:
+            w = self.worker
+            self.worker = None
+            cleanup_qthread(
+                w,
+                signals=(w.progress, w.finished_organize),
+                timeout_ms=5000,
+                cancel_fn=w.cancel,
+            )
 
     def _cancel_or_close(self):
         if self.worker and self.worker.isRunning():
@@ -1812,6 +1862,13 @@ class AllTagsDialog(QDialog):
 
     def add_tag_entry(self, key: str, value: str):
         """Programmatically adds a validated tag entry (used by Add Tag dialog and tests)."""
+        for idx, row in enumerate(self._rows):
+            if row["key"] == key and row["editable"]:
+                row["deleted"] = False
+                row["value"] = value
+                self._rebuild_table()
+                self.tags_table.selectRow(idx)
+                return
         self._rows.append(
             {
                 "key": key,

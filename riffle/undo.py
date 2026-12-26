@@ -18,6 +18,8 @@ class MainListSnapshotAction:
     label: str
     before: list[Track]
     after: list[Track]
+    before_trashed: set[str] = field(default_factory=set)
+    after_trashed: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -34,12 +36,11 @@ class ArtworkEditAction:
     after_art: dict[str, Optional[ArtworkPayload]]   # abs_path -> new payload or None
 
     def byte_size(self) -> int:
+        seen: set[int] = set()
         total = 0
-        for p in self.before_art.values():
-            if p is not None:
-                total += len(p.data)
-        for p in self.after_art.values():
-            if p is not None:
+        for p in list(self.before_art.values()) + list(self.after_art.values()):
+            if p is not None and id(p) not in seen:
+                seen.add(id(p))
                 total += len(p.data)
         return total
 
@@ -53,12 +54,11 @@ class CompoundTagArtworkAction:
     after_art: dict[str, Optional[ArtworkPayload]]   # abs_path -> new payload or None
 
     def byte_size(self) -> int:
+        seen: set[int] = set()
         total = 0
-        for p in self.before_art.values():
-            if p is not None:
-                total += len(p.data)
-        for p in self.after_art.values():
-            if p is not None:
+        for p in list(self.before_art.values()) + list(self.after_art.values()):
+            if p is not None and id(p) not in seen:
+                seen.add(id(p))
                 total += len(p.data)
         return total
 
@@ -207,6 +207,16 @@ class UndoManager:
         action = self._redo_stack.pop()
         self._undo_stack.append(action)
         return action
+
+    def rollback_undo(self) -> None:
+        """Moves the most recently popped undo action back from redo to undo stack (e.g. on total failure)."""
+        if self._redo_stack:
+            self._undo_stack.append(self._redo_stack.pop())
+
+    def rollback_redo(self) -> None:
+        """Moves the most recently popped redo action back from undo to redo stack (e.g. on total failure)."""
+        if self._undo_stack:
+            self._redo_stack.append(self._undo_stack.pop())
 
     def clear(self):
         self._undo_stack.clear()

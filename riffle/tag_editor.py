@@ -226,6 +226,28 @@ def extract_track_artwork(filepath: str | Path) -> Optional[ArtworkPayload]:
                         nul = raw_val.find(b"\x00")
                         raw_data = raw_val[nul + 1 :] if nul != -1 else raw_val
                         break
+                elif kl == "wm/picture":
+                    val = tags[k]
+                    items = val if isinstance(val, (list, tuple)) else [val]
+                    for item in items:
+                        blob = getattr(item, "value", item)
+                        if not isinstance(blob, (bytes, bytearray)) or len(blob) < 9:
+                            continue
+                        pic_len = int.from_bytes(blob[1:5], "little")
+                        pos = 5
+                        # Skip two UTF-16LE null-terminated strings (MIME type & description)
+                        for _ in range(2):
+                            while pos + 1 < len(blob):
+                                if blob[pos] == 0 and blob[pos + 1] == 0:
+                                    pos += 2
+                                    break
+                                pos += 2
+                        if pos < len(blob):
+                            end = pos + pic_len if pic_len > 0 else len(blob)
+                            raw_data = bytes(blob[pos:end])
+                            break
+                    if raw_data:
+                        break
         except Exception:
             pass
 
@@ -348,6 +370,24 @@ def _apply_id3_changes(tags: ID3, changes: dict[str, str]):
 
     if "date" in changes:
         val = changes["date"].strip()
+        if val:
+            # Validate ID3 TDRC timestamp before deleting existing date frames
+            if not re.fullmatch(r"\d{4}(?:-\d{2}(?:-\d{2})?(?:[ T]\d{2}:\d{2}(?::\d{2})?)?)?", val):
+                m_iso = re.search(r"\b(\d{4}-\d{2}-\d{2}|\d{4}-\d{2})\b", val)
+                m_yr = re.search(r"\b((?:1[89]|20)\d{2})\b", val)
+                if m_iso:
+                    val = m_iso.group(1)
+                elif m_yr:
+                    val = m_yr.group(1)
+                else:
+                    raise ValueError(
+                        f"Invalid ID3 date '{val}'. Use YYYY, YYYY-MM, or YYYY-MM-DD."
+                    )
+            probe = TDRC(encoding=3, text=[val])
+            if not probe.text or not str(probe.text[0]).strip():
+                raise ValueError(
+                    f"Invalid ID3 date '{val}'. Use YYYY, YYYY-MM, or YYYY-MM-DD."
+                )
         for fid in ("TDRC", "TYER", "TDOR", "TORY"):
             tags.delall(fid)
         _del_txxx_matching({"originaldate", "originalyear", "date", "year"})
@@ -377,20 +417,35 @@ def _apply_id3_changes(tags: ID3, changes: dict[str, str]):
             tags.add(TPOS(encoding=3, text=[txt]))
 
     rg_id3_map = {
-        "rg_track_gain": ("REPLAYGAIN_TRACK_GAIN", ("track", "track gain")),
-        "rg_track_peak": ("REPLAYGAIN_TRACK_PEAK", ("track", "track gain")),
-        "rg_album_gain": ("REPLAYGAIN_ALBUM_GAIN", ("album", "album gain")),
-        "rg_album_peak": ("REPLAYGAIN_ALBUM_PEAK", ("album", "album gain")),
+        "rg_track_gain": ("REPLAYGAIN_TRACK_GAIN", "REPLAYGAIN_TRACK_PEAK", "rg_track_peak", "peak", ("track", "track gain")),
+        "rg_track_peak": ("REPLAYGAIN_TRACK_PEAK", "REPLAYGAIN_TRACK_GAIN", "rg_track_gain", "gain", ("track", "track gain")),
+        "rg_album_gain": ("REPLAYGAIN_ALBUM_GAIN", "REPLAYGAIN_ALBUM_PEAK", "rg_album_peak", "peak", ("album", "album gain")),
+        "rg_album_peak": ("REPLAYGAIN_ALBUM_PEAK", "REPLAYGAIN_ALBUM_GAIN", "rg_album_gain", "gain", ("album", "album gain")),
     }
-    for field_key, (txxx_desc, rva_descs) in rg_id3_map.items():
+    for field_key, (txxx_desc, sibling_desc, sibling_field, sibling_attr, rva_descs) in rg_id3_map.items():
         if field_key in changes:
             val = changes[field_key].strip()
+            preserved_sibling: Optional[str] = None
             for k in list(tags.keys()):
                 kl = str(k).lower()
                 if kl == f"txxx:{txxx_desc.lower()}":
                     del tags[k]
-                elif not val and kl.startswith("rva2:") and kl[5:].strip() in rva_descs:
+                elif kl.startswith("rva2:") and kl[5:].strip() in rva_descs:
+                    if sibling_desc and sibling_field not in changes and preserved_sibling is None:
+                        rva_frame = tags[k]
+                        sv = getattr(rva_frame, sibling_attr, None)
+                        if isinstance(sv, (int, float)):
+                            if sibling_attr == "peak" and sv > 0:
+                                preserved_sibling = f"{float(sv):.6f}"
+                            elif sibling_attr == "gain":
+                                preserved_sibling = f"{float(sv):+.2f} dB"
                     del tags[k]
+            if preserved_sibling is not None and sibling_desc:
+                has_sibling_txxx = any(
+                    str(k).lower() == f"txxx:{sibling_desc.lower()}" for k in tags.keys()
+                )
+                if not has_sibling_txxx:
+                    tags.add(TXXX(encoding=3, desc=sibling_desc, text=[preserved_sibling]))
             if val:
                 tags.add(TXXX(encoding=3, desc=txxx_desc, text=[val]))
 
@@ -509,8 +564,7 @@ def _apply_vorbis_or_ape_changes(tags: Any, changes: dict[str, str], is_ape: boo
     for field_key, (canon, aliases) in rg_vorbis_map.items():
         if field_key in changes:
             val = changes[field_key].strip()
-            clear_set = aliases if not val else {canon.lower()}
-            _set_field(canon, clear_set, [val] if val else [])
+            _set_field(canon, aliases, [val] if val else [])
 
 
 def _apply_mp4_changes(tags: MP4Tags, changes: dict[str, str]):
@@ -775,37 +829,39 @@ def _atomic_mutate_track(
 ) -> Track:
     """Safely updates a track via sibling temp copy -> mutagen save -> fsync -> verify -> os.replace."""
     src = Path(track.abs_path)
-    if not src.is_file():
+    is_link = src.is_symlink()
+    target = src.resolve() if is_link else src
+    if not target.is_file():
         raise FileNotFoundError(f"Audio file not found: {src}")
-    if not os.access(src, os.W_OK) or not os.access(src.parent, os.W_OK):
-        raise PermissionError(f"No write permission for: {src}")
+    if not os.access(target, os.W_OK) or not os.access(target.parent, os.W_OK):
+        raise PermissionError(f"No write permission for: {target}")
 
-    orig_stat = src.stat()
-    enough_space, free_bytes = check_disk_space(src.parent, orig_stat.st_size + 4 * 1024 * 1024)
+    orig_stat = target.stat()
+    enough_space, free_bytes = check_disk_space(target.parent, orig_stat.st_size + 4 * 1024 * 1024)
     if not enough_space:
         raise OSError(
             f"Not enough free disk space on drive ({free_bytes // (1024 * 1024)} MB free) "
             "for safe atomic tag save."
         )
 
-    orig_audio = mutagen.File(str(src), easy=False)
+    orig_audio = mutagen.File(str(target), easy=False)
     if orig_audio is None:
-        raise ValueError(f"Could not parse audio container: {src.name}")
+        raise ValueError(f"Could not parse audio container: {target.name}")
     orig_len = float(getattr(getattr(orig_audio, "info", None), "length", 0.0) or 0.0)
 
     fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{src.stem[:40]}.",
-        suffix=f".riffle_tmp{src.suffix}",
-        dir=str(src.parent),
+        prefix=f".{target.stem[:40]}.",
+        suffix=f".riffle_tmp{target.suffix}",
+        dir=str(target.parent),
     )
     os.close(fd)
     tmp_path = Path(tmp_name)
 
     try:
-        shutil.copy2(src, tmp_path)
+        shutil.copy2(target, tmp_path)
         audio = mutagen.File(str(tmp_path), easy=False)
         if audio is None:
-            raise ValueError(f"Could not reopen temporary audio copy: {src.name}")
+            raise ValueError(f"Could not reopen temporary audio copy: {target.name}")
 
         mutator(audio)
         audio.save()
@@ -824,7 +880,7 @@ def _atomic_mutate_track(
         if orig_len > 0 and abs(new_len - orig_len) > 1.5:
             raise RuntimeError("Post-write audio stream duration mismatch — aborted.")
 
-        os.replace(str(tmp_path), str(src))
+        os.replace(str(tmp_path), str(target))
     except BaseException:
         try:
             if tmp_path.exists():
@@ -833,9 +889,9 @@ def _atomic_mutate_track(
             pass
         raise
 
-    if library_root is not None and library_root.exists() and is_inside_folder(src, library_root):
+    if not is_link and library_root is not None and library_root.exists() and is_inside_folder(src, library_root):
         return read_track_metadata(src.resolve(), library_root.resolve())
-    refreshed = read_track_metadata(src.resolve(), src.resolve().parent)
+    refreshed = read_track_metadata(target, target.parent)
     return dataclasses.replace(refreshed, abs_path=track.abs_path, rel_path=track.rel_path)
 
 
@@ -1155,7 +1211,7 @@ def _detect_container_kind(audio: Any) -> tuple[str, str]:
         return f"{cls_name} (Vorbis)", "vorbis"
     if isinstance(audio, MP4) or isinstance(tags, MP4Tags):
         return "MP4 / M4A", "mp4"
-    if isinstance(tags, ID3) or cls_name in {"MP3", "WAVE", "AIFF", "DSF"}:
+    if isinstance(tags, ID3) or cls_name in {"MP3", "WAVE", "AIFF", "DSF", "DSDIFF"}:
         return f"{cls_name} (ID3)", "id3"
     if isinstance(tags, APEv2) or cls_name in {"WavPack", "Musepack", "MonkeysAudio"}:
         return f"{cls_name} (APEv2)", "ape"
@@ -1175,7 +1231,7 @@ def validate_new_tag_key(raw_key: str, container_kind: str) -> tuple[bool, str, 
         return False, "", "Tag name cannot contain '='."
 
     kl = key.lower()
-    if kl in _RESERVED_BINARY_KEYS or kl.startswith("apic:") or kl.startswith("priv:"):
+    if kl in _RESERVED_BINARY_KEYS or kl.split(":", 1)[0] in _RESERVED_BINARY_KEYS:
         return False, "", f"'{key}' is a reserved binary/artwork tag and cannot be edited as text."
 
     if container_kind == "vorbis":
@@ -1199,7 +1255,13 @@ def validate_new_tag_key(raw_key: str, container_kind: str) -> tuple[bool, str, 
             return True, f"TXXX:{desc}", ""
         if up.startswith("COMM:") or up.startswith("USLT:"):
             prefix = "COMM:" if up.startswith("COMM:") else "USLT:"
-            return True, prefix + key[5:], ""
+            rest = key[5:]
+            if ":" in rest:
+                desc, raw_lang = rest.rsplit(":", 1)
+            else:
+                desc, raw_lang = rest, "eng"
+            lang = raw_lang if len(raw_lang) == 3 else (raw_lang or "eng")[:3].ljust(3, "x")
+            return True, f"{prefix}{desc}:{lang}", ""
         # Direct 4-char standard ID3 text frame (e.g., TPUB, TBPM, TSRC)
         if len(up) == 4 and up.startswith("T") and up != "TXXX":
             cls = ID3Frames.get(up)
@@ -1524,7 +1586,7 @@ def _apply_raw_tag_changes_to_audio(
     # Guard against touching reserved binary/artwork keys
     for k in list(delete_keys) + list(set_tags.keys()):
         kl = str(k).lower()
-        if kl in _RESERVED_BINARY_KEYS or kl.startswith("apic:") or kl.startswith("priv:"):
+        if kl in _RESERVED_BINARY_KEYS or kl.split(":", 1)[0] in _RESERVED_BINARY_KEYS:
             raise ValueError(f"Refusing to modify binary/reserved tag: {k}")
 
     if container_kind in {"vorbis", "ape"}:
@@ -1550,23 +1612,52 @@ def _apply_raw_tag_changes_to_audio(
                 continue
             if k.startswith("TXXX:"):
                 desc = k.split(":", 1)[1]
-                tags[k] = TXXX(encoding=3, desc=desc, text=_split_multi(v) if ";" in v else [v])
+                vals = _split_multi(v) if ";" in v else [v]
+                if vals:
+                    tags[k] = TXXX(encoding=3, desc=desc, text=vals)
+                elif k in tags:
+                    del tags[k]
             elif k.startswith("COMM:"):
-                parts = k.split(":", 2)
-                desc = parts[1] if len(parts) > 1 else ""
-                lang = (parts[2] if len(parts) > 2 else "eng")[:3].ljust(3, "x")
-                tags[k] = COMM(encoding=3, lang=lang, desc=desc, text=[v])
+                existing = tags.get(k)
+                if existing is not None and hasattr(existing, "desc") and hasattr(existing, "lang"):
+                    desc = str(existing.desc)
+                    raw_lang = str(existing.lang)
+                else:
+                    rest = k[5:]
+                    if ":" in rest:
+                        desc, raw_lang = rest.rsplit(":", 1)
+                    else:
+                        desc, raw_lang = rest, "eng"
+                lang = raw_lang if len(raw_lang) == 3 else (raw_lang or "eng")[:3].ljust(3, "x")
+                new_key = f"COMM:{desc}:{lang}"
+                if new_key != k and k in tags:
+                    del tags[k]
+                tags[new_key] = COMM(encoding=3, lang=lang, desc=desc, text=[v])
             elif k.startswith("USLT:"):
-                parts = k.split(":", 2)
-                desc = parts[1] if len(parts) > 1 else ""
-                lang = (parts[2] if len(parts) > 2 else "eng")[:3].ljust(3, "x")
-                tags[k] = USLT(encoding=3, lang=lang, desc=desc, text=v)
+                existing = tags.get(k)
+                if existing is not None and hasattr(existing, "desc") and hasattr(existing, "lang"):
+                    desc = str(existing.desc)
+                    raw_lang = str(existing.lang)
+                else:
+                    rest = k[5:]
+                    if ":" in rest:
+                        desc, raw_lang = rest.rsplit(":", 1)
+                    else:
+                        desc, raw_lang = rest, "eng"
+                lang = raw_lang if len(raw_lang) == 3 else (raw_lang or "eng")[:3].ljust(3, "x")
+                new_key = f"USLT:{desc}:{lang}"
+                if new_key != k and k in tags:
+                    del tags[k]
+                tags[new_key] = USLT(encoding=3, lang=lang, desc=desc, text=v)
             else:
                 fid = k.split(":", 1)[0].upper()
                 cls = ID3Frames.get(fid)
                 if cls is not None and issubclass(cls, ID3TextFrame):
                     vals = _split_multi(v) if (";" in v and fid not in {"TDRC", "TDOR", "TRCK", "TPOS"}) else [v]
-                    tags[fid] = cls(encoding=3, text=vals)
+                    if vals:
+                        tags[fid] = cls(encoding=3, text=vals)
+                    elif fid in tags:
+                        del tags[fid]
                 else:
                     tags[f"TXXX:{k}"] = TXXX(encoding=3, desc=k, text=[v])
         return
@@ -1591,10 +1682,16 @@ def _apply_raw_tag_changes_to_audio(
                 tags["tmpo"] = [int(m.group(1))]
             elif k.startswith("----:"):
                 vals = _split_multi(v) if ("\n" not in v and ";" in v) else [v]
-                tags[k] = [MP4FreeForm(x.encode("utf-8"), AtomDataType.UTF8) for x in vals]
+                if vals:
+                    tags[k] = [MP4FreeForm(x.encode("utf-8"), AtomDataType.UTF8) for x in vals]
+                else:
+                    tags.pop(k, None)
             else:
                 vals = _split_multi(v) if ("\n" not in v and ";" in v and k != "\xa9lyr") else [v]
-                tags[k] = vals
+                if vals:
+                    tags[k] = vals
+                else:
+                    tags.pop(k, None)
         return
 
     if container_kind == "asf":
@@ -1604,7 +1701,8 @@ def _apply_raw_tag_changes_to_audio(
             tags.pop(k, None)
             if v != "":
                 vals = _split_multi(v) if ("\n" not in v and ";" in v) else [v]
-                tags[k] = vals
+                if vals:
+                    tags[k] = vals
         return
 
     raise ValueError(f"Extended tag editing is not supported for container: {type(audio).__name__}")

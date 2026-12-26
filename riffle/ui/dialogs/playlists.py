@@ -66,7 +66,7 @@ from riffle.spotify import (
     match_spotify_tracks_to_library,
     parse_spotify_csv,
 )
-from riffle.ui.common import ui_icon
+from riffle.ui.common import cleanup_qthread, ui_icon
 from typing import Optional
 
 
@@ -1476,7 +1476,9 @@ class SpotifyImportDialog(QDialog):
             self.settings.setValue("spotify_client_id", cid)
             self.settings.setValue("spotify_client_secret", csec)
 
+        self._cleanup_worker()
         self.fetch_btn.setEnabled(False)
+        self.csv_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.status_label.setText("Fetching Spotify playlist and matching against local library...")
 
@@ -1486,6 +1488,8 @@ class SpotifyImportDialog(QDialog):
         self.worker.start()
 
     def _import_csv(self):
+        if self.worker and self.worker.isRunning():
+            return
         last_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)
         path_str, _ = QFileDialog.getOpenFileName(
             self,
@@ -1504,11 +1508,13 @@ class SpotifyImportDialog(QDialog):
 
     def _on_fetch_ok(self, pl_res: SpotifyPlaylistResult, matches: list[MatchResult]):
         self.fetch_btn.setEnabled(True)
+        self.csv_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
         self.populate_results(pl_res, matches)
 
     def _on_fetch_failed(self, err: str):
         self.fetch_btn.setEnabled(True)
+        self.csv_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
         self.status_label.setText(f"<span style='color:#c62828;'>Error: {html.escape(err)}</span>")
         QMessageBox.warning(self, "Spotify Import Error", err)
@@ -1648,6 +1654,20 @@ class SpotifyImportDialog(QDialog):
             return
         self.chosen_action = "playlist"
         self.accept()
+
+    def _cleanup_worker(self):
+        w = getattr(self, "worker", None)
+        if w is not None:
+            self.worker = None
+            cleanup_qthread(w, signals=(w.finished_ok, w.failed), timeout_ms=1500)
+
+    def done(self, result: int):
+        self._cleanup_worker()
+        super().done(result)
+
+    def closeEvent(self, event):
+        self._cleanup_worker()
+        super().closeEvent(event)
 
 
 class _LibraryTrackPickerDialog(QDialog):
@@ -1983,18 +2003,17 @@ class RefreshPlaylistDialog(QDialog):
 
     def _stop_worker(self):
         if self.worker is not None:
-            if self.worker.isRunning():
-                self.worker.wait(5000)
-            self.worker.deleteLater()
+            w = self.worker
             self.worker = None
+            cleanup_qthread(w, signals=(w.progress, w.finished_ok, w.failed), timeout_ms=1500)
+
+    def done(self, result: int):
+        self._stop_worker()
+        super().done(result)
 
     def closeEvent(self, event):
         self._stop_worker()
         super().closeEvent(event)
-
-    def reject(self):
-        self._stop_worker()
-        super().reject()
 
     def _pick_playlist_file(self):
         last_dir = self.settings.value("last_playlist_dir", str(Path.home()), type=str)

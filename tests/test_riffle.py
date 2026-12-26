@@ -8799,6 +8799,389 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertTrue(copied_new.is_file())
             self.assertTrue(f_new.is_file())
 
+    def test_audit_batch_regression_guards(self):
+        """Regression tests for critical/high audit fixes across search, organizer, cleaner, duplicates, replaygain, tag_lookup, spotify, crate, and quality dialog."""
+        from unittest.mock import patch
+        from riffle.cleaner import scan_for_junk_and_empty
+        from riffle.duplicates import find_duplicates, track_quality_key
+        from riffle.organizer import build_organize_plan, evaluate_pattern, sanitize_path_segment
+        from riffle.player import _parse_rg_float
+        from riffle.playlist import _collapse_posix_slashes
+        from riffle.replaygain import parse_rsgain_tsv
+        from riffle.spotify import match_spotify_tracks_to_library, parse_spotify_embed_html, SpotifyTrack
+        from riffle.tag_lookup import (
+            LookupCandidate,
+            TagLookupRules,
+            _extract_json_from_gemini_text,
+            normalize_candidate_for_riffle,
+        )
+        from riffle.ui.search import parse_smart_search
+
+        # 1. Smart search boundary dates must not raise OverflowError/OSError
+        for q in ("added:9999-12-31", "modified:9999-12-31", "added:>=9999-12-31", "added:99999999999999999999999d"):
+            parsed = parse_smart_search(q)
+            self.assertIsNotNone(parsed)
+
+        # 2. Organizer: collision_policy='rename' resolving to src must not crash on dict.add()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f1 = root / "Track.wav"
+            f2 = root / "Track (1).wav"
+            _write_silent_wav(f1, seconds=1)
+            _write_silent_wav(f2, seconds=1)
+            t1 = dataclasses.replace(read_track_metadata(f1, root), title="Track")
+            t2 = dataclasses.replace(read_track_metadata(f2, root), title="Track")
+            plan = build_organize_plan([t1, t2], root, "%title%", mode="move", collision_policy="rename")
+            self.assertEqual(len(plan.items), 2)
+            self.assertEqual(plan.items[1].status, "unchanged")
+
+            # Windows reserved names & backslash pattern evaluation
+            self.assertEqual(sanitize_path_segment("CON"), "CON_")
+            self.assertEqual(sanitize_path_segment("aux.flac"), "aux_.flac")
+            ev_bs = evaluate_pattern(r"%artist%\%title%", dataclasses.replace(t1, artist="Pink Floyd"), base_dir=root)
+            self.assertEqual(ev_bs.error, "")
+            self.assertEqual(ev_bs.dst.parent.name, "Pink Floyd")
+
+            # 3. Cleaner: macOS AppleDouble ._*.flac must be flagged as os_junk, not real audio
+            junk_dir = root / "MacJunk"
+            junk_dir.mkdir()
+            apple_double = junk_dir / "._01 - Song.flac"
+            apple_double.write_bytes(b"\x00\x05\x16\x07")
+            cands = scan_for_junk_and_empty(junk_dir, include_empty=False, include_os_junk=True, include_orphan=False)
+            self.assertEqual([c.path for c in cands], [apple_double])
+
+            # 4. Duplicates: lossy bitrate beats sample rate; symlink deduplicated in favor of real file
+            mp3_320 = dataclasses.replace(t1, is_lossless=False, is_hires=False, bitrate=320, sample_rate=44100)
+            mp3_128 = dataclasses.replace(t2, is_lossless=False, is_hires=False, bitrate=128, sample_rate=48000)
+            self.assertGreater(track_quality_key(mp3_320), track_quality_key(mp3_128))
+            sym = root / "a.wav"
+            sym.symlink_to(f1)
+            t_sym = read_track_metadata(sym, root)
+            self.assertEqual(find_duplicates([t1, t_sym], mode="exact_sha256"), [])
+
+            # 5. ReplayGain TSV: failed track with colliding basename must not steal succeeded track's row
+            d1 = root / "Disc1"
+            d2 = root / "Disc2"
+            d1.mkdir()
+            d2.mkdir()
+            p1 = d1 / "01.wav"
+            p2 = d2 / "01.wav"
+            _write_silent_wav(p1, seconds=1)
+            _write_silent_wav(p2, seconds=1)
+            tr1 = read_track_metadata(p1, root)
+            tr2 = read_track_metadata(p2, root)
+            tsv = f"Filename\tLoudness (LUFS)\tGain (dB)\tPeak\n{p1.resolve()}\t-14.0\t-4.00\t0.950000\n"
+            rg_res = parse_rsgain_tsv(tsv, [tr1, tr2], "Album", album_mode=False)
+            self.assertEqual(rg_res[0].status, "OK")
+            self.assertNotEqual(rg_res[1].status, "OK")
+
+        # 6. Tag Lookup: trailing grounding citations + non-OST Various Artists preservation
+        self.assertEqual(_extract_json_from_gemini_text('[{"title": "Time"}]\nSources: [1] [2]'), [{"title": "Time"}])
+        va_cand = LookupCandidate(
+            source="musicbrainz",
+            title="Song",
+            artists=["Artist A"],
+            album_artist="Various Artists",
+            album="Best of 90s",
+            is_soundtrack=False,
+        )
+        norm_va = normalize_candidate_for_riffle(va_cand, TagLookupRules())
+        self.assertEqual(norm_va["album_artist"], "Various Artists")
+
+        # 7. Spotify: entity:null raises ValueError (not AttributeError); 3-letter tokens & 'the' stop-word
+        from riffle.spotify import _artist_tokens
+
+        null_html = '<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":null}}}}}</script>'
+        with self.assertRaises(ValueError):
+            parse_spotify_embed_html(null_html, "abc")
+        self.assertEqual(_artist_tokens("The Beatles"), {"beatles"})
+        self.assertEqual(_artist_tokens("The Weeknd"), {"weeknd"})
+        self.assertEqual(_artist_tokens("The Beatles") & _artist_tokens("The Weeknd"), set())
+
+        # 8. Player scientific-notation RG float & UNC slash preservation
+        self.assertAlmostEqual(_parse_rg_float("1.23e-05"), 1.23e-5)
+        self.assertAlmostEqual(_parse_rg_float(".985"), 0.985)
+        self.assertEqual(_collapse_posix_slashes("//server/share//music//a.flac"), "//server/share/music/a.flac")
+
+        # 9. Model mark_trashed_paths ignores non-loaded paths (Copy Undo safety) & CratePanel._last_snapshot sync
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f1 = root / "01.wav"
+            f2 = root / "02.wav"
+            _write_silent_wav(f1, seconds=1)
+            _write_silent_wav(f2, seconds=1)
+            t1 = read_track_metadata(f1, root)
+            t2 = read_track_metadata(f2, root)
+            settings = QSettings(str(root / "audit_ui.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.model.set_tracks([t1])
+            win.model.mark_trashed_paths({str(root / "external_copy.wav")})
+            self.assertEqual(win.model.trashed_count(), 0)
+
+            win.crate_panel.add_tracks([t1, t2])
+            win.crate_panel.remove_by_paths({t1.abs_path})
+            self.assertEqual([t.abs_path for t in win.crate_panel._last_snapshot], [t2.abs_path])
+            win.close()
+
+    def test_pass2_audit_regression_guards(self):
+        """Regression tests for Pass 2 critical/high audit fixes across tagging, QThread cleanup, file ops, cleaner, replaygain, quality, playlist, and UI."""
+        import errno
+        import os
+        import time
+        from unittest.mock import patch
+        from PyQt6.QtCore import QThread
+        from PyQt6.QtWidgets import QLineEdit
+        from mutagen.id3 import COMM, ID3, RVA2
+        from riffle.cleaner import CleanCandidate, CleanExecuteWorker
+        from riffle.file_ops import restore_from_trash
+        from riffle.organizer import _is_same_file_case_diff, sanitize_path_segment
+        from riffle.playlist import detect_common_path_prefix
+        from riffle.quality import analyze_mastering_and_integrity
+        from riffle.replaygain import scan_group_rsgain
+        from riffle.tag_editor import _apply_id3_changes, _apply_raw_tag_changes_to_audio, validate_new_tag_key
+        from riffle.tag_lookup import _extract_json_from_gemini_text
+        from riffle.ui.common import _ORPHANED_THREADS, cleanup_qthread
+        from riffle.ui.dialogs.tags import AllTagsDialog
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1. cleanup_qthread keeps slow orphaned QThread alive until finished (prevents PyQt6 SIGABRT)
+        class _SlowThread(QThread):
+            def run(self):
+                time.sleep(0.08)
+
+        st = _SlowThread()
+        st.start()
+        cleanup_qthread(st, timeout_ms=5)
+        self.assertIn(st, _ORPHANED_THREADS)
+        st.wait(2000)
+        app.processEvents()
+        self.assertNotIn(st, _ORPHANED_THREADS)
+
+        # 2. ID3 RVA2 sibling preservation on single-field gain or peak edit
+        tags = ID3()
+        tags.add(RVA2(desc="track", channel=1, gain=-6.5, peak=0.987654))
+        _apply_id3_changes(tags, {"rg_track_gain": "-5.00 dB"})
+        self.assertEqual(str(tags["TXXX:REPLAYGAIN_TRACK_GAIN"].text[0]), "-5.00 dB")
+        self.assertEqual(str(tags["TXXX:REPLAYGAIN_TRACK_PEAK"].text[0]), "0.987654")
+
+        tags2 = ID3()
+        tags2.add(RVA2(desc="track", channel=1, gain=-6.5, peak=0.987654))
+        _apply_id3_changes(tags2, {"rg_track_peak": "0.950000"})
+        self.assertEqual(str(tags2["TXXX:REPLAYGAIN_TRACK_PEAK"].text[0]), "0.950000")
+        self.assertEqual(str(tags2["TXXX:REPLAYGAIN_TRACK_GAIN"].text[0]), "-6.50 dB")
+
+        # 3. COMM/USLT key normalization + colon-in-desc preservation
+        ok, norm_k, _ = validate_new_tag_key("COMM:Note", "id3")
+        self.assertTrue(ok)
+        self.assertEqual(norm_k, "COMM:Note:eng")
+        ok2, norm_k2, _ = validate_new_tag_key("COMM:foo:bar:eng", "id3")
+        self.assertTrue(ok2)
+        self.assertEqual(norm_k2, "COMM:foo:bar:eng")
+
+        class _FakeID3Audio:
+            def __init__(self, t):
+                self.tags = t
+
+        tags3 = ID3()
+        tags3.add(COMM(encoding=3, lang="eng", desc="foo:bar", text=["old"]))
+        _apply_raw_tag_changes_to_audio(_FakeID3Audio(tags3), {"COMM:foo:bar:eng": "new"}, [])
+        self.assertIn("COMM:foo:bar:eng", tags3)
+        self.assertEqual(str(tags3["COMM:foo:bar:eng"].text[0]), "new")
+
+        # 4. Gemini JSON extraction ignores leading [1] and [MusicBrainz] citations
+        self.assertEqual(
+            _extract_json_from_gemini_text('Per source [1], here is metadata: {"title": "Time"}'),
+            {"title": "Time"},
+        )
+        self.assertEqual(
+            _extract_json_from_gemini_text('Based on [MusicBrainz]: [{"title": "Time"}]'),
+            [{"title": "Time"}],
+        )
+
+        # 5. Organizer: Windows reserved name with trailing space before dot + cross-dir hardlink guard
+        self.assertEqual(sanitize_path_segment("CON .mp3"), "CON _.mp3")
+
+        # 6. UNC playlist common prefix preservation
+        self.assertEqual(
+            detect_common_path_prefix([
+                r"\\server\share\Music\A\01.flac",
+                r"\\server\share\Music\B\02.flac",
+            ]),
+            r"\\server\share\Music",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 7. restore_from_trash cross-device fallback on read-only (0o444) file + broken symlink guard
+            trash_f = root / "trashed_ro.wav"
+            _write_silent_wav(trash_f, seconds=1)
+            os.chmod(trash_f, 0o444)
+            orig_f = root / "restored_ro.wav"
+            real_replace = os.replace
+
+            def _exdev_once(src, dst):
+                if Path(src) == trash_f and Path(dst) == orig_f:
+                    raise OSError(errno.EXDEV, "Invalid cross-device link")
+                return real_replace(src, dst)
+
+            with patch("os.replace", side_effect=_exdev_once):
+                restore_from_trash(orig_f, trash_f)
+            self.assertTrue(orig_f.is_file())
+            self.assertFalse(trash_f.exists())
+            os.chmod(orig_f, 0o644)
+
+            broken = root / "broken_link.wav"
+            broken.symlink_to(root / "nonexistent_target.wav")
+            trash_f2 = root / "trashed2.wav"
+            _write_silent_wav(trash_f2, seconds=1)
+            with self.assertRaises(FileExistsError):
+                restore_from_trash(broken, trash_f2)
+
+            # 8. Cross-dir hardlink is not misclassified as case-only diff
+            dir_a = root / "DirA"
+            dir_b = root / "DirB"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            ha = dir_a / "song.wav"
+            hb = dir_b / "song.wav"
+            _write_silent_wav(ha, seconds=1)
+            os.link(ha, hb)
+            self.assertFalse(_is_same_file_case_diff(ha, hb))
+
+            # 9. Cleaner TOCTOU guard skips dir with symlink; empty trash_loc (Windows) still recorded
+            empty_with_sym = root / "EmptyWithSym"
+            empty_with_sym.mkdir()
+            (empty_with_sym / "sub_link").symlink_to(dir_a)
+            junk_f = root / ".DS_Store"
+            junk_f.write_bytes(b"junk")
+
+            done_args = []
+            w_clean = CleanExecuteWorker(
+                [
+                    CleanCandidate(empty_with_sym, "empty_dir", "empty", 0, default_checked=True),
+                    CleanCandidate(junk_f, "os_junk", "junk", 4, default_checked=True),
+                ],
+                protected_roots=[root],
+            )
+            w_clean.finished_clean.connect(lambda tp, rd, errs: done_args.append((tp, rd, errs)))
+            with patch("riffle.cleaner.move_path_to_trash", return_value=(True, "")):
+                w_clean.run()
+            self.assertEqual(len(done_args), 1)
+            tp, _rd, errs = done_args[0]
+            self.assertTrue(any("EmptyWithSym" in e for e in errs))
+            self.assertEqual(tp, [(str(junk_f), "")])
+
+            # 10. ReplayGain Windows >28k cmdline album_mode fallback does not NameError on detect_ffmpeg
+            fake_tracks = [
+                dataclasses.replace(read_track_metadata(ha, root), abs_path=str(root / f"{'x' * 150}_{i}.wav"))
+                for i in range(220)
+            ]
+            with (
+                patch("riffle.replaygain.sys.platform", "win32"),
+                patch("riffle.replaygain._find_bundled_rg_binary", return_value="/usr/bin/ffmpeg"),
+                patch("riffle.replaygain.scan_group_ffmpeg", return_value=[]) as mock_ff,
+            ):
+                res_rg = scan_group_rsgain(fake_tracks, "BigAlbum", album_mode=True)
+            self.assertEqual(res_rg, [])
+            mock_ff.assert_called_once()
+
+            # 11. Audio Quality Check does not falsely flag a clean file named "Corrupt.wav"
+            corrupt_named = root / "01 - Corrupt.wav"
+            _write_silent_wav(corrupt_named, seconds=1)
+            mast = analyze_mastering_and_integrity(str(corrupt_named), "WAV")
+            self.assertNotEqual(mast["integrity_status"], "Corrupt")
+
+            # 12. MainListSnapshotAction undo preserves trashed state + F2 inline Ctrl+Z + AllTagsDialog duplicate guard
+            f1 = root / "01.wav"
+            f2 = root / "02.wav"
+            _write_silent_wav(f1, seconds=1)
+            _write_silent_wav(f2, seconds=1)
+            t1 = read_track_metadata(f1, root)
+            t2 = read_track_metadata(f2, root)
+            settings = QSettings(str(root / "pass2_ui.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win.model.set_tracks([t1, t2])
+            win.model.mark_trashed_paths({t1.abs_path})
+            win.clear_scan()
+            self.assertEqual(win.model.trashed_count(), 0)
+            win.undo_last_action()
+            self.assertTrue(win.model.is_trashed(t1.abs_path))
+            self.assertFalse(win.model.is_trashed(t2.abs_path))
+
+            # Inline F2 editor Ctrl+Z must undo text inside QLineEdit
+            win.show()
+            win.table.setFocus()
+            title_col = win.model.COLUMNS.index("Title")
+            target_proxy_row = 0
+            for pr in range(win.proxy.rowCount()):
+                sr = win.proxy.mapToSource(win.proxy.index(pr, 0)).row()
+                tr_p = win.model.track_at(sr)
+                if tr_p is not None and tr_p.abs_path == t2.abs_path:
+                    target_proxy_row = pr
+                    break
+            idx_title = win.proxy.index(target_proxy_row, title_col)
+            win.table.setCurrentIndex(idx_title)
+            win.table.edit(idx_title)
+            app.processEvents()
+            editor = QApplication.focusWidget()
+            self.assertIsInstance(editor, QLineEdit)
+            orig_txt = editor.text()
+            editor.insert("XYZ")
+            self.assertEqual(editor.text(), "XYZ")
+            win._on_undo_shortcut()
+            self.assertEqual(editor.text(), orig_txt)
+            win.close()
+
+            # AllTagsDialog re-adding deleted key updates existing row in place
+            at_dlg = AllTagsDialog(t1, library_root=root)
+            at_dlg._rows = [
+                {
+                    "key": "GENRE",
+                    "label": "GENRE",
+                    "value": "Rock",
+                    "orig_value": "Rock",
+                    "editable": True,
+                    "is_new": False,
+                    "deleted": True,
+                }
+            ]
+            at_dlg.add_tag_entry("GENRE", "Jazz")
+            self.assertEqual(len([r for r in at_dlg._rows if r["key"] == "GENRE"]), 1)
+            self.assertFalse(at_dlg._rows[0]["deleted"])
+            self.assertEqual(at_dlg._rows[0]["value"], "Jazz")
+            _as, _ad, _bs, bd = at_dlg._compute_diff()
+            self.assertEqual(bd, [])
+            at_dlg.close()
+
+            # TagToFileDialog._on_finished updates self.tracks with moved_pairs without crashing
+            from riffle.organizer import OrganizeResult
+            from riffle.ui.dialogs.tags import TagToFileDialog
+
+            ttf_dlg = TagToFileDialog(
+                tracks=[t1, t2],
+                settings=settings,
+                library_root=str(root),
+            )
+            moved_dst = root / "Moved" / "01.wav"
+            moved_dst.parent.mkdir(exist_ok=True)
+            f1.rename(moved_dst)
+            ttf_dlg._run_mode = "move"
+            ttf_dlg._run_base_dir = str(root)
+            ttf_dlg._run_prune = False
+            ttf_dlg._run_protected = [str(root)]
+            ttf_dlg._on_finished(
+                OrganizeResult(
+                    succeeded=1,
+                    moved_pairs=[(t1.abs_path, moved_dst)],
+                    cancelled=True,
+                )
+            )
+            self.assertEqual(ttf_dlg.tracks[0].abs_path, str(moved_dst.resolve()))
+            self.assertEqual(ttf_dlg.tracks[0].rel_path, "Moved/01.wav")
+            ttf_dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

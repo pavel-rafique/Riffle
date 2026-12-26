@@ -95,10 +95,10 @@ def _parse_iso_day_bounds(date_str: str) -> Optional[tuple[float, float]]:
         return None
     try:
         dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    except ValueError:
+        start_ts = dt.timestamp()
+        end_ts = (dt + timedelta(days=1)).timestamp() - 1e-6
+    except (ValueError, OverflowError, OSError):
         return None
-    start_ts = dt.timestamp()
-    end_ts = (dt + timedelta(days=1)).timestamp() - 1e-6
     return start_ts, end_ts
 
 
@@ -124,16 +124,22 @@ def _parse_timestamp_filter(
 
     rm = _REL_AGE_RE.match(val)
     if rm:
-        amount = int(rm.group(1))
-        unit = rm.group(2).lower()
-        mult = {
-            "h": 3600.0,
-            "d": 86400.0,
-            "w": 7 * 86400.0,
-            "m": 30 * 86400.0,
-            "y": 365 * 86400.0,
-        }[unit]
-        return max(0.0, now - amount * mult), None
+        try:
+            amount = int(rm.group(1))
+            unit = rm.group(2).lower()
+            mult = {
+                "h": 3600.0,
+                "d": 86400.0,
+                "w": 7 * 86400.0,
+                "m": 30 * 86400.0,
+                "y": 365 * 86400.0,
+            }[unit]
+            delta = float(amount) * mult
+            if not (delta >= 0.0 and delta < 1e15):
+                return 0.0, None
+            return max(0.0, now - delta), None
+        except (ValueError, OverflowError):
+            return None, None
 
     rng = _ISO_DATE_RANGE_RE.match(val)
     if rng:

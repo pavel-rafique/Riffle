@@ -17,6 +17,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from riffle.file_ops import (
     COPY_CHUNK_SIZE,
+    _safe_unlink,
     check_disk_space,
     is_inside_folder,
     move_path_to_trash,
@@ -88,6 +89,13 @@ def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
             cut = cut[:-1]
 
 
+_WIN_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
 def sanitize_path_segment(
     value: str, replacement: str = "_", max_bytes: int = _MAX_DIR_BYTES
 ) -> str:
@@ -97,6 +105,9 @@ def sanitize_path_segment(
     cleaned = cleaned.strip(". ")
     if not cleaned or cleaned in {".", ".."}:
         return ""
+    stem, dot, rest = cleaned.partition(".")
+    if stem.rstrip(" ").lower() in _WIN_RESERVED_NAMES:
+        cleaned = f"{stem}{replacement}{dot}{rest}" if dot else f"{stem}{replacement}"
     return _truncate_utf8_bytes(cleaned, max_bytes)
 
 
@@ -248,7 +259,7 @@ class _PatternEvaluator:
                 pos += 1
                 continue
 
-            if ch == "/":
+            if ch in ("/", "\\"):
                 out.append(_SEP_SENTINEL)
                 pos += 1
                 continue
@@ -782,8 +793,14 @@ def check_edited_track_path_sync(
 
 
 def _is_same_file_case_diff(src: Path, dst: Path) -> bool:
-    """Returns True if src and dst refer to the same file on disk but with different casing."""
+    """Returns True if src and dst refer to the same file on a case-insensitive FS with different casing."""
     if _paths_equal_exact(src, dst):
+        return False
+    if src.is_symlink() or dst.is_symlink():
+        return False
+    src_norm = os.path.normpath(os.path.abspath(str(src)))
+    dst_norm = os.path.normpath(os.path.abspath(str(dst)))
+    if src_norm.casefold() != dst_norm.casefold():
         return False
     try:
         return src.exists() and dst.exists() and os.path.samefile(src, dst)
@@ -891,7 +908,7 @@ def build_organize_plan(
                 dst = candidate
                 norm_key = os.path.normpath(os.path.abspath(str(dst))).casefold()
                 if mode != "copy" and _paths_equal_exact(src, dst):
-                    claimed_targets.add(norm_key)
+                    claimed_targets[norm_key] = idx
                     items.append(
                         OrganizePlanItem(
                             track=track,
@@ -1065,12 +1082,12 @@ def _copy_verified_and_unlink(
         if created_dst:
             try:
                 if dst.exists():
-                    dst.unlink()
+                    _safe_unlink(dst)
             except OSError:
                 pass
         raise
 
-    os.unlink(src)
+    _safe_unlink(src)
 
 
 def safe_move_file(
@@ -1084,18 +1101,40 @@ def safe_move_file(
 
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    # Case-only rename on case-insensitive filesystems (two-step temp hop)
+    # Case-only rename on case-insensitive filesystems (two-step temp hop for dirs & filename)
     if _is_same_file_case_diff(src, dst):
-        tmp = src.with_name(f".{src.name}.riffle_case_{uuid.uuid4().hex[:8]}")
-        os.rename(src, tmp)
-        try:
-            os.rename(tmp, dst)
-        except BaseException:
+        if not _paths_equal_exact(src.parent, dst.parent):
+            src_parts = Path(os.path.normpath(os.path.abspath(str(src.parent)))).parts
+            dst_parts = Path(os.path.normpath(os.path.abspath(str(dst.parent)))).parts
+            if len(src_parts) == len(dst_parts):
+                cur_dir = Path(dst_parts[0])
+                for sp, dp in zip(src_parts[1:], dst_parts[1:]):
+                    if sp != dp and sp.casefold() == dp.casefold():
+                        old_d = cur_dir / sp
+                        new_d = cur_dir / dp
+                        tmp_d = cur_dir / f".{sp}.riffle_case_{uuid.uuid4().hex[:8]}"
+                        os.rename(old_d, tmp_d)
+                        try:
+                            os.rename(tmp_d, new_d)
+                        except BaseException:
+                            try:
+                                os.rename(tmp_d, old_d)
+                            except OSError:
+                                pass
+                            raise
+                    cur_dir = cur_dir / dp
+        cur_src = dst.parent / src.name
+        if src.name != dst.name:
+            tmp = cur_src.with_name(f".{src.name}.riffle_case_{uuid.uuid4().hex[:8]}")
+            os.rename(cur_src, tmp)
             try:
-                os.rename(tmp, src)
-            except OSError:
-                pass
-            raise
+                os.rename(tmp, dst)
+            except BaseException:
+                try:
+                    os.rename(tmp, cur_src)
+                except OSError:
+                    pass
+                raise
         return
 
     if dst.exists() or dst.is_symlink():
@@ -1151,7 +1190,7 @@ def safe_copy_file(
         if created_dst:
             try:
                 if dst.exists():
-                    dst.unlink()
+                    _safe_unlink(dst)
             except OSError:
                 pass
         raise
@@ -1236,8 +1275,11 @@ def prune_empty_dirs(
     uniq: list[Path] = []
     seen: set[Path] = set()
     for d in candidate_dirs:
+        p = Path(d)
+        if p.is_symlink():
+            continue
         try:
-            rd = Path(d).resolve()
+            rd = p.resolve()
         except OSError:
             continue
         if rd not in seen:
@@ -1399,6 +1441,10 @@ class UndoOrganizeWorker(QThread):
         self.companion_moves = companion_moves
         self.protected_roots = [Path(p) for p in protected_roots if p]
         self.prune_empty = prune_empty
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
 
     def run(self):
         moved_pairs: list[tuple[str, Path]] = []
@@ -1407,31 +1453,39 @@ class UndoOrganizeWorker(QThread):
         candidate_prune_dirs: set[Path] = set()
 
         for src_str, dst_str in self.track_moves:
+            if self._cancelled:
+                break
             src = Path(src_str)
             dst = Path(dst_str)
             try:
                 old_parent = src.parent
-                safe_move_file(src, dst)
+                safe_move_file(src, dst, is_cancelled=lambda: self._cancelled)
                 moved_pairs.append((src_str, dst))
                 candidate_prune_dirs.add(old_parent)
+            except InterruptedError:
+                break
             except Exception as exc:
                 errors.append(f"{src.name}: {exc}")
 
         for src_str, dst_str in self.companion_moves:
+            if self._cancelled:
+                break
             src = Path(src_str)
             dst = Path(dst_str)
             if not src.is_file():
                 continue
             try:
                 old_parent = src.parent
-                safe_move_file(src, dst)
+                safe_move_file(src, dst, is_cancelled=lambda: self._cancelled)
                 companion_ok.append((src_str, dst_str))
                 candidate_prune_dirs.add(old_parent)
+            except InterruptedError:
+                break
             except Exception as exc:
                 errors.append(f"{src.name} (companion): {exc}")
 
         pruned: list[Path] = []
-        if self.prune_empty and candidate_prune_dirs:
+        if self.prune_empty and candidate_prune_dirs and not self._cancelled:
             pruned = prune_empty_dirs(candidate_prune_dirs, protected_roots=self.protected_roots)
 
         self.finished_undo.emit(moved_pairs, companion_ok, pruned, errors)
@@ -1455,6 +1509,10 @@ class UndoCopyOrganizeWorker(QThread):
         self.trashed_locs = dict(trashed_locs)
         self.protected_roots = [Path(p) for p in protected_roots if p]
         self.is_undo = is_undo
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
 
     def run(self):
         updated_locs: dict[str, str] = {}
@@ -1464,8 +1522,10 @@ class UndoCopyOrganizeWorker(QThread):
         if self.is_undo:
             candidate_prune_dirs: set[Path] = set()
             for _src_str, dst_str in reversed(self.copied_pairs):
+                if self._cancelled:
+                    break
                 dst = Path(dst_str)
-                if not dst.exists() and not dst.is_symlink():
+                if dst.is_symlink() or not dst.is_file():
                     continue
                 try:
                     ok, trash_loc = move_path_to_trash(dst)
@@ -1477,12 +1537,14 @@ class UndoCopyOrganizeWorker(QThread):
                     candidate_prune_dirs.add(dst.parent)
                 else:
                     errors.append(f"{dst.name}: Could not move copy to Trash")
-            if candidate_prune_dirs:
+            if candidate_prune_dirs and not self._cancelled:
                 pruned = prune_empty_dirs(
                     candidate_prune_dirs, protected_roots=self.protected_roots
                 )
         else:
             for src_str, dst_str in self.copied_pairs:
+                if self._cancelled:
+                    break
                 dst = Path(dst_str)
                 if dst.exists() or dst.is_symlink():
                     continue
@@ -1498,8 +1560,10 @@ class UndoCopyOrganizeWorker(QThread):
                 src = Path(src_str)
                 if src.is_file():
                     try:
-                        safe_copy_file(src, dst)
+                        safe_copy_file(src, dst, is_cancelled=lambda: self._cancelled)
                         updated_locs[dst_str] = ""
+                    except InterruptedError:
+                        break
                     except Exception as exc:
                         errors.append(f"{dst.name}: {exc}")
                 else:

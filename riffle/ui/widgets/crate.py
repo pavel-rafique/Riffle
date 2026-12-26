@@ -500,6 +500,7 @@ class CratePanel(QFrame):
                 removed_any = True
         if removed_any:
             self._renumber_rows()
+            self._last_snapshot = self.tracks()
             self.changed.emit()
 
     def apply_moved_paths(
@@ -520,7 +521,7 @@ class CratePanel(QFrame):
             new_dst = move_map.get(trk.abs_path)
             if new_dst is None:
                 continue
-            resolved_dst = new_dst.resolve()
+            resolved_dst = new_dst.resolve(strict=False)
             if lib_resolved is not None and is_inside_folder(resolved_dst, lib_resolved):
                 rel = resolved_dst.relative_to(lib_resolved).as_posix()
             else:
@@ -528,8 +529,17 @@ class CratePanel(QFrame):
             new_trk = dataclasses.replace(trk, abs_path=str(resolved_dst), rel_path=rel)
             item.setText(7, str(resolved_dst))
             item.setData(0, Qt.ItemDataRole.UserRole, new_trk)
+            tip = (
+                f"{new_trk.artist} — {new_trk.title}\n"
+                f"Album: {new_trk.album or '—'} ({new_trk.year or '—'})\n"
+                f"Language: {new_trk.language or '—'} | Format: {new_trk.fmt}\n"
+                f"{new_trk.rel_path}"
+            )
+            for c in range(len(self.COLUMNS)):
+                item.setToolTip(c, tip)
             changed_any = True
         if changed_any:
+            self._last_snapshot = self.tracks()
             self.changed.emit()
 
     def apply_updated_tracks(self, updated_pairs: list[tuple[str, Track]]):
@@ -563,6 +573,7 @@ class CratePanel(QFrame):
                 item.setToolTip(c, tip)
             changed_any = True
         if changed_any:
+            self._last_snapshot = self.tracks()
             self.changed.emit()
 
     def remove_selected(self):

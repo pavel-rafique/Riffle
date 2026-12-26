@@ -179,9 +179,7 @@ def scan_for_junk_and_empty(
                 sz = 0
             total_bytes += sz
             ext = os.path.splitext(fn)[1].lower()
-            if ext in SUPPORTED_EXTENSIONS:
-                has_audio = True
-            elif is_os_junk_file(fn):
+            if is_os_junk_file(fn):
                 if include_os_junk:
                     os_junk_candidates.append(
                         CleanCandidate(
@@ -192,6 +190,8 @@ def scan_for_junk_and_empty(
                             default_checked=True,
                         )
                     )
+            elif ext in SUPPORTED_EXTENSIONS:
+                has_audio = True
             else:
                 has_non_junk = True
                 if len(sample_files) < 4:
@@ -380,6 +380,28 @@ class CleanExecuteWorker(QThread):
                 continue
 
             if cand.category == "empty_dir":
+                # Re-verify directory is still strictly empty and not a symlink (TOCTOU guard)
+                if p.is_symlink() or not p.is_dir():
+                    continue
+                still_empty = True
+
+                def _on_walk_err(_exc):
+                    nonlocal still_empty
+                    still_empty = False
+
+                try:
+                    for _r, _ds, _fs in os.walk(p, followlinks=False, onerror=_on_walk_err):
+                        if not still_empty or _fs:
+                            still_empty = False
+                            break
+                        if any((Path(_r) / d).is_symlink() for d in _ds):
+                            still_empty = False
+                            break
+                except OSError:
+                    still_empty = False
+                if not still_empty:
+                    errors.append(f"{p.name}: Skipped (folder is no longer empty)")
+                    continue
                 ok, trash_loc = move_path_to_trash(p)
                 if ok:
                     if trash_loc:
@@ -394,8 +416,7 @@ class CleanExecuteWorker(QThread):
                 # os_junk file or orphan_dir -> always move to OS System Trash
                 ok, trash_loc = move_path_to_trash(p)
                 if ok:
-                    if trash_loc:
-                        trashed_pairs.append((str(p), trash_loc))
+                    trashed_pairs.append((str(p), trash_loc or ""))
                     prune_parents.append(p.parent)
                 else:
                     errors.append(f"{p.name}: System Trash rejected item")

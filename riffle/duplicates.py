@@ -31,12 +31,26 @@ def _norm_text(text: str) -> str:
 
 def track_quality_key(track: Track) -> tuple:
     """Sort key (higher is better) for choosing the best copy in a duplicate group."""
+    is_real = 0 if Path(track.abs_path).is_symlink() else 1
+    if track.is_lossless:
+        q_metrics = (
+            1 if track.is_hires else 0,
+            1,
+            track.sample_rate or 0,
+            track.bit_depth or 0,
+            track.bitrate or 0,
+        )
+    else:
+        q_metrics = (
+            0,
+            0,
+            track.bitrate or 0,
+            track.sample_rate or 0,
+            track.bit_depth or 0,
+        )
     return (
-        1 if track.is_hires else 0,
-        1 if track.is_lossless else 0,
-        track.sample_rate or 0,
-        track.bit_depth or 0,
-        track.bitrate or 0,
+        is_real,
+        *q_metrics,
         track.size or 0,
         1 if track.has_cover else 0,
         -len(track.abs_path),
@@ -120,6 +134,31 @@ def find_duplicates(
     cancel_check: Callable[[], bool] = lambda: False,
 ) -> list[DuplicateGroup]:
     """Find duplicate tracks using tag+duration matching or 3-stage exact SHA-256."""
+    if len(tracks) < 2:
+        return []
+
+    # Deduplicate tracks referring to the exact same underlying file (symlinks / hardlinks),
+    # always preferring a real non-symlink path so the real file is never trashed for a symlink.
+    deduped_tracks: list[Track] = []
+    seen_inodes: dict[tuple[int, int], int] = {}
+    for t in tracks:
+        p = Path(t.abs_path)
+        try:
+            st = p.stat()
+            inode_key = (st.st_dev, st.st_ino) if st.st_ino else None
+        except OSError:
+            inode_key = None
+        if inode_key is None:
+            deduped_tracks.append(t)
+        elif inode_key not in seen_inodes:
+            seen_inodes[inode_key] = len(deduped_tracks)
+            deduped_tracks.append(t)
+        else:
+            prev_idx = seen_inodes[inode_key]
+            prev = deduped_tracks[prev_idx]
+            if Path(prev.abs_path).is_symlink() and not p.is_symlink():
+                deduped_tracks[prev_idx] = t
+    tracks = deduped_tracks
     if len(tracks) < 2:
         return []
 

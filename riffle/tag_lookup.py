@@ -1023,10 +1023,10 @@ def normalize_candidate_for_riffle(
             else:
                 final_aa = "Various Artists"
     else:
-        # Non-OST album: never copy guest feat. artists into Album Artist
-        if source_aa_parts and not (
-            len(source_aa_parts) == 1 and source_aa_parts[0].lower() == "various artists"
-        ):
+        # Non-OST album: never copy guest feat. artists into Album Artist; preserve Various Artists compilations
+        if source_aa_parts and len(source_aa_parts) == 1 and source_aa_parts[0].lower() == "various artists":
+            final_aa = "Various Artists"
+        elif source_aa_parts:
             final_aa = _format_joint_aa(source_aa_parts)
         elif final_artists:
             feat_lower = {f.lower() for f in all_feats}
@@ -1319,12 +1319,15 @@ def search_musicbrainz(
             return []
         query = q_text
     else:
+        def _esc_lucene(val: str) -> str:
+            return val.replace("\\", "\\\\").replace('"', '\\"')
+
         if title:
-            parts.append(f'recording:"{title}"')
+            parts.append(f'recording:"{_esc_lucene(title)}"')
         if artist:
-            parts.append(f'artist:"{artist}"')
+            parts.append(f'artist:"{_esc_lucene(artist)}"')
         if album and not artist:
-            parts.append(f'release:"{album}"')
+            parts.append(f'release:"{_esc_lucene(album)}"')
         query = " AND ".join(parts)
         if not query:
             return []
@@ -1712,18 +1715,37 @@ def _extract_json_from_gemini_text(text: str) -> Any:
         return json.loads(raw)
     except json.JSONDecodeError:
         pass
-    # Locate first JSON object or array
-    start_obj = raw.find("{")
-    start_arr = raw.find("[")
-    starts = [i for i in (start_obj, start_arr) if i >= 0]
-    if not starts:
+    # Locate candidate JSON objects/arrays and decode cleanly (ignoring prose/citations like [1])
+    decoder = json.JSONDecoder()
+    fallback_obj: Any = None
+    last_exc: Optional[Exception] = None
+    pos = 0
+    found_any_brace = False
+    while pos < len(raw):
+        next_obj = raw.find("{", pos)
+        next_arr = raw.find("[", pos)
+        starts = [i for i in (next_obj, next_arr) if i >= 0]
+        if not starts:
+            break
+        start = min(starts)
+        found_any_brace = True
+        try:
+            obj, end_idx = decoder.raw_decode(raw, start)
+            if isinstance(obj, dict) or (
+                isinstance(obj, list) and any(isinstance(x, dict) for x in obj)
+            ):
+                return obj
+            if fallback_obj is None and isinstance(obj, list):
+                fallback_obj = obj
+            pos = max(end_idx, start + 1)
+        except json.JSONDecodeError as exc:
+            last_exc = exc
+            pos = start + 1
+    if fallback_obj is not None:
+        return fallback_obj
+    if not found_any_brace:
         raise ValueError("Gemini response did not contain valid JSON.")
-    start = min(starts)
-    end_ch = "}" if raw[start] == "{" else "]"
-    end = raw.rfind(end_ch)
-    if end <= start:
-        raise ValueError("Gemini JSON response was truncated.")
-    return json.loads(raw[start : end + 1])
+    raise ValueError(f"Invalid JSON in Gemini response: {last_exc}") from last_exc
 
 
 def _build_gemini_generation_config(
@@ -1792,7 +1814,14 @@ def _call_gemini_single_attempt(
     if not cands:
         raise RuntimeError("Gemini returned no candidates.")
     parts = (cands[0].get("content") or {}).get("parts") or []
-    text = "\n".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+    answer_parts = [
+        str(p.get("text") or "")
+        for p in parts
+        if isinstance(p, dict) and not p.get("thought")
+    ]
+    text = "\n".join(answer_parts).strip()
+    if not text:
+        text = "\n".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
 
     sources: list[str] = []
     gm = cands[0].get("groundingMetadata") or {}
@@ -2213,6 +2242,7 @@ def search_gemini_album(
     rules: TagLookupRules,
     album_hint: str = "",
     artist_hint: str = "",
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> dict[str, LookupCandidate]:
     """Batched Gemini album lookup: identifies an entire album in 1 call for 100% consistency."""
     if not tracks:
@@ -2245,6 +2275,8 @@ def search_gemini_album(
         model=rules.gemini_model,
         use_search=rules.gemini_use_search,
         timeout=45.0,
+        max_output_tokens=min(8192, max(1024, len(tracks) * 400)),
+        cancel_check=cancel_check,
     )
     parsed = _extract_json_from_gemini_text(text)
     if isinstance(parsed, dict) and isinstance(parsed.get("tracks"), list):
@@ -2404,11 +2436,12 @@ def lookup_single_track(
             errors.append(str(exc))
     else:
         # Pass 1: primary query
-        all_cands.extend(_run_free_dbs(title_hint, artist_hint, album_hint, relaxed_mb=False))
+        if not (cancel_check and cancel_check()):
+            all_cands.extend(_run_free_dbs(title_hint, artist_hint, album_hint, relaxed_mb=False))
         best_score = max((c.score for c in all_cands), default=0.0)
 
         # Pass 2 / Deep Fallback: if low score or force_deep, try filename/folder hints + relaxed MB
-        if (force_deep or best_score < 60.0) and not query_override.strip():
+        if not (cancel_check and cancel_check()) and (force_deep or best_score < 60.0) and not query_override.strip():
             fn_t, fn_a, fn_alb = parse_messy_filename(Path(track.abs_path))
             if fn_t and (fn_t != title_hint or fn_a != artist_hint or force_deep):
                 used_deep = True
@@ -2417,7 +2450,8 @@ def lookup_single_track(
         # Enrich top MusicBrainz match with work-level composers & languages when missing
         mb_best = next((c for c in sorted(all_cands, key=lambda x: x.score, reverse=True) if c.source == "MusicBrainz"), None)
         if (
-            mb_best is not None
+            not (cancel_check and cancel_check())
+            and mb_best is not None
             and mb_best.mb_recording_id
             and mb_best.score >= 65.0
             and (not mb_best.composers or not mb_best.languages)
@@ -2449,7 +2483,7 @@ def lookup_single_track(
             all_cands.insert(0, merged)
 
         # Hybrid Gemini Enhance: when API key is configured and top result is weak or missing composer/language
-        if source == "hybrid" and rules.gemini_api_key.strip():
+        if not (cancel_check and cancel_check()) and source == "hybrid" and rules.gemini_api_key.strip():
             all_cands.sort(key=lambda c: c.score, reverse=True)
             top = all_cands[0] if all_cands else None
             needs_gemini = (
@@ -2483,7 +2517,8 @@ def lookup_single_track(
                         else:
                             all_cands.insert(0, g0)
                 except Exception as exc:
-                    errors.append(f"Gemini: {exc}")
+                    if not (cancel_check and cancel_check()):
+                        errors.append(f"Gemini: {exc}")
 
     all_cands.sort(key=lambda c: c.score, reverse=True)
     return TrackLookupResult(
@@ -2518,7 +2553,13 @@ def lookup_album_tracks(
         if progress_cb:
             progress_cb(1, max(1, len(tracks)), f"Gemini album lookup: {album_hint}...")
         try:
-            gem_map = search_gemini_album(tracks, rules, album_hint=album_hint, artist_hint=artist_hint)
+            gem_map = search_gemini_album(
+                tracks,
+                rules,
+                album_hint=album_hint,
+                artist_hint=artist_hint,
+                cancel_check=cancel_check,
+            )
             if gem_map:
                 results: list[TrackLookupResult] = []
                 for idx, trk in enumerate(tracks, start=1):
@@ -2537,8 +2578,13 @@ def lookup_album_tracks(
                     )
                 return results
         except Exception:
+            if cancel_check and cancel_check():
+                return []
             if source == "gemini":
                 raise
+
+    if cancel_check and cancel_check():
+        return []
 
     # Free DB album lookup: search iTunes for album tracks first, fall back to track-by-track with shared album context
     it_album_tracks: list[LookupCandidate] = []
@@ -2573,7 +2619,7 @@ def lookup_album_tracks(
                 )
             )
         else:
-            res = lookup_single_track(trk, source=source, rules=rules)
+            res = lookup_single_track(trk, source=source, rules=rules, cancel_check=cancel_check)
             if matched_from_album:
                 res.candidates = sorted(
                     [*res.candidates, *matched_from_album[:3]],
@@ -2682,4 +2728,7 @@ class TagLookupWorker(QThread):
                     self.track_done.emit(idx, res)
             self.finished_all.emit(results, "")
         except Exception as exc:
-            self.finished_all.emit(results, str(exc))
+            if self._cancelled:
+                self.finished_all.emit(results, "")
+            else:
+                self.finished_all.emit(results, str(exc))

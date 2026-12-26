@@ -3,8 +3,10 @@ import errno
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 from pathlib import Path
 from typing import Callable
@@ -14,6 +16,16 @@ from PyQt6.QtCore import QFile, QThread, pyqtSignal
 from riffle.scanner import Track
 
 COPY_CHUNK_SIZE = 1024 * 1024  # 1 MiB chunks for responsive cancel & smooth progress
+
+
+def _safe_unlink(path: Path) -> None:
+    """Unlinks a file, clearing the Windows read-only attribute first if needed."""
+    if sys.platform == "win32":
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+    os.unlink(path)
 
 
 def is_inside_folder(target: Path, root: Path) -> bool:
@@ -144,7 +156,7 @@ class TransferWorker(QThread):
         except BaseException:
             try:
                 if dst.exists():
-                    dst.unlink()
+                    _safe_unlink(dst)
             except OSError:
                 pass
             raise
@@ -171,6 +183,8 @@ class TransferWorker(QThread):
             src = Path(track.abs_path)
             if self.preserve_structure:
                 dst = self.dest_dir / Path(track.rel_path)
+                if not is_inside_folder(dst, self.dest_dir):
+                    dst = self.dest_dir / src.name
             else:
                 dst = self.dest_dir / src.name
 
@@ -192,7 +206,13 @@ class TransferWorker(QThread):
                     continue
 
                 # Prevent truncating a file onto itself in place
-                if dst.exists() and dst.resolve() == src.resolve():
+                same_file = False
+                if dst.exists():
+                    try:
+                        same_file = os.path.samefile(src, dst)
+                    except OSError:
+                        same_file = dst.resolve() == src.resolve()
+                if same_file:
                     skipped += 1
                     dest_entries.append((track, dst))
                     work_done += file_work
@@ -251,7 +271,7 @@ class TransferWorker(QThread):
                             work_done += file_work
                             continue
 
-                        os.unlink(src)
+                        _safe_unlink(src)
                         succeeded += 1
                         dest_entries.append((track, dst))
                         moved_pairs.append((track.abs_path, dst))
@@ -307,13 +327,13 @@ class TransferWorker(QThread):
                     except BaseException:
                         try:
                             if dst.exists():
-                                dst.unlink()
+                                _safe_unlink(dst)
                         except OSError:
                             pass
                         raise
 
                     # Phase 3: Permanently delete source ONLY after verified copy
-                    os.unlink(src)
+                    _safe_unlink(src)
                     work_done = after_copy_work + max(written, track.size)
                     succeeded += 1
                     dest_entries.append((track, dst))
@@ -364,18 +384,15 @@ class TrashWorker(QThread):
             src = Path(track.abs_path)
             self.progress.emit(idx, total, src.name)
 
-            if not src.exists():
+            if not src.exists() and not src.is_symlink():
                 failed += 1
                 errors.append(f"{src.name}: File not found")
                 continue
 
-            ok, trash_loc = QFile.moveToTrash(str(src))
+            ok, loc_str = move_path_to_trash(src)
             if ok:
                 trashed += 1
                 trashed_paths.append(track.abs_path)
-                loc_str = str(trash_loc) if trash_loc else ""
-                if not loc_str or not Path(loc_str).exists():
-                    loc_str = _locate_trashed_file(src)
                 if loc_str:
                     self.trashed_pairs.append((track.abs_path, loc_str))
             else:
@@ -498,7 +515,9 @@ def _freedesktop_move_to_trash(target: Path) -> tuple[bool, str]:
 
     if mount_root is not None:
         try:
-            rel_str = str(target.resolve().relative_to(mount_root.resolve()))
+            rel_str = os.path.relpath(str(target), str(mount_root))
+            if rel_str.startswith(".."):
+                rel_str = str(target)
         except (OSError, ValueError):
             rel_str = str(target)
         encoded_path = urllib.parse.quote(rel_str, safe="/")
@@ -543,7 +562,11 @@ def _windows_move_to_trash(target: Path) -> bool:
         import ctypes
         from ctypes import wintypes
 
+        abs_target = Path(os.path.abspath(str(target)))
+
         class SHFILEOPSTRUCTW(ctypes.Structure):
+            if ctypes.sizeof(ctypes.c_void_p) == 4:
+                _pack_ = 1
             _fields_ = [
                 ("hwnd", wintypes.HWND),
                 ("wFunc", wintypes.UINT),
@@ -564,7 +587,7 @@ def _windows_move_to_trash(target: Path) -> bool:
         op = SHFILEOPSTRUCTW()
         op.hwnd = None
         op.wFunc = FO_DELETE
-        op.pFrom = str(target) + "\0\0"
+        op.pFrom = str(abs_target) + "\0\0"
         op.pTo = None
         op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
         op.fAnyOperationsAborted = False
@@ -572,7 +595,7 @@ def _windows_move_to_trash(target: Path) -> bool:
         op.lpszProgressTitle = None
 
         res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
-        return res == 0 and not op.fAnyOperationsAborted and not target.exists()
+        return res == 0 and not op.fAnyOperationsAborted and not abs_target.exists()
     except Exception:
         return False
 
@@ -633,9 +656,9 @@ def restore_from_trash(orig_path: str | Path, trash_path: str | Path) -> None:
             "please restore this item directly from your system Recycle Bin / Trash."
         )
     trashed = Path(raw_trash)
-    if not trashed.exists():
+    if not trashed.exists() and not trashed.is_symlink():
         raise FileNotFoundError(f"Trashed file is no longer in Trash: {trashed}")
-    if orig.exists():
+    if orig.exists() or orig.is_symlink():
         raise FileExistsError(f"A file already exists at the original path: {orig}")
 
     orig.parent.mkdir(parents=True, exist_ok=True)
@@ -644,23 +667,54 @@ def restore_from_trash(orig_path: str | Path, trash_path: str | Path) -> None:
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
-        if trashed.is_dir():
-            shutil.copytree(str(trashed), str(orig))
-            shutil.rmtree(str(trashed))
+        if trashed.is_symlink():
+            link_target = os.readlink(str(trashed))
+            os.symlink(link_target, str(orig))
+            _safe_unlink(trashed)
+        elif trashed.is_dir():
+            tmp_dir = Path(
+                tempfile.mkdtemp(
+                    prefix=f".{orig.name[:40]}.",
+                    suffix=".riffle_restore_dir",
+                    dir=str(orig.parent),
+                )
+            )
+            try:
+                tmp_target = tmp_dir / "payload"
+                shutil.copytree(str(trashed), str(tmp_target), symlinks=True)
+                os.replace(str(tmp_target), str(orig))
+                shutil.rmtree(str(trashed))
+            except Exception:
+                raise
+            finally:
+                shutil.rmtree(str(tmp_dir), ignore_errors=True)
         else:
             # Cross-device fallback: SHA-256 verified copy + delete
-            tmp = orig.parent / f".{orig.name}.riffle_restore_tmp"
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{orig.stem[:40]}.",
+                suffix=".riffle_restore_tmp",
+                dir=str(orig.parent),
+            )
+            os.close(fd)
+            tmp = Path(tmp_name)
             try:
                 src_hash = sha256_file(trashed)
-                shutil.copy2(str(trashed), str(tmp))
+                shutil.copyfile(str(trashed), str(tmp))
                 with open(tmp, "rb+") as fh:
                     os.fsync(fh.fileno())
                 if sha256_file(tmp) != src_hash:
                     raise IOError("SHA-256 mismatch while restoring from Trash")
+                try:
+                    shutil.copystat(str(trashed), str(tmp))
+                except OSError:
+                    pass
                 os.replace(str(tmp), str(orig))
-                trashed.unlink(missing_ok=True)
+                _safe_unlink(trashed)
             except Exception:
-                tmp.unlink(missing_ok=True)
+                try:
+                    _safe_unlink(tmp)
+                except OSError:
+                    pass
                 raise
 
     # Clean up FreeDesktop .trashinfo metadata if present

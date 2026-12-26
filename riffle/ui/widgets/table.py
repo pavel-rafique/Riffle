@@ -302,7 +302,13 @@ class TrackTableView(QTableView):
         sel_model.setCurrentIndex(cur_idx, QItemSelectionModel.SelectionFlag.NoUpdate)
 
     def _on_autoscroll_tick(self):
-        if self._drag_mode != "select" or self._last_drag_pos is None:
+        if (
+            self._drag_mode != "select"
+            or self._last_drag_pos is None
+            or not (QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+        ):
+            self._drag_mode = ""
+            self._last_drag_pos = None
             self._autoscroll_timer.stop()
             return
         vp_h = self.viewport().height()
@@ -316,6 +322,13 @@ class TrackTableView(QTableView):
             self._select_range_to_pos(self._last_drag_pos)
         else:
             self._autoscroll_timer.stop()
+
+    def focusOutEvent(self, event):
+        self._autoscroll_timer.stop()
+        if self._drag_mode == "select":
+            self._drag_mode = ""
+            self._last_drag_pos = None
+        super().focusOutEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent):
         self._autoscroll_timer.stop()
@@ -362,6 +375,7 @@ class TrackTableView(QTableView):
                 QItemSelectionModel.SelectionFlag.ClearAndSelect
                 | QItemSelectionModel.SelectionFlag.Rows,
             )
+        self.pressed.emit(idx)
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent):

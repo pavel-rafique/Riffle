@@ -21,6 +21,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -343,9 +345,9 @@ def analyze_spectrum(
         for fi in range(n_frames):
             pos = min(max_start, fi * step)
             frame = pcm[pos : pos + FFT_SIZE]
-            # Skip near-silent frames (RMS < -55 dBFS)
+            # Skip near-silent or non-finite frames (RMS < -55 dBFS)
             rms_sq = sum(x * x for x in frame) / FFT_SIZE
-            if rms_sq < 3.16e-6:  # ~ -55 dBFS
+            if not math.isfinite(rms_sq) or rms_sq < 3.16e-6:  # ~ -55 dBFS
                 continue
             spectra.append(_fft_power_db(frame))
 
@@ -353,7 +355,9 @@ def analyze_spectrum(
     if not spectra:
         pcm = _extract_pcm_window(file_path, 0.0, min(3.0, float(dur)), eff_sr)
         if len(pcm) >= FFT_SIZE:
-            spectra.append(_fft_power_db(pcm[:FFT_SIZE]))
+            first_frame = pcm[:FFT_SIZE]
+            if all(math.isfinite(x) for x in first_frame):
+                spectra.append(_fft_power_db(first_frame))
 
     if not spectra:
         return {
@@ -731,28 +735,81 @@ def _compute_dr_and_phase_from_pcm(raw_pcm: bytes, sr: int = 11025) -> dict[str,
     }
 
 
-def _check_flac_native_integrity(file_path: str) -> tuple[str, str]:
+def _run_cancellable_bytes(
+    cmd: list[str],
+    timeout_sec: float,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> tuple[int, bytes, bytes, bool]:
+    """Runs a subprocess with byte stdout/stderr, responsive to cancel_check and timeout_sec.
+
+    Returns ``(returncode, stdout_bytes, stderr_bytes, was_cancelled)``.
+    Raises ``subprocess.TimeoutExpired`` on timeout.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=SUBPROCESS_FLAGS,
+    )
+    deadline = time.monotonic() + float(timeout_sec)
+    try:
+        while True:
+            if cancel_check is not None and cancel_check():
+                try:
+                    proc.terminate()
+                    proc.communicate(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.communicate(timeout=2)
+                    except Exception:
+                        pass
+                return -1, b"", b"", True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                try:
+                    proc.kill()
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
+                raise subprocess.TimeoutExpired(cmd, timeout_sec)
+            try:
+                out_b, err_b = proc.communicate(timeout=min(0.15, remaining))
+                return proc.returncode, out_b or b"", err_b or b"", False
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+
+def _check_flac_native_integrity(
+    file_path: str,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> tuple[str, str]:
     """Run ``flac -t --silent`` for bit-perfect frame + MD5 verification."""
     flac_bin = _find_quality_binary("flac")
     if not flac_bin:
         return "", ""
     try:
-        proc = subprocess.run(
+        rc, _out_b, err_b, cancelled = _run_cancellable_bytes(
             [flac_bin, "-t", "--silent", file_path],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            timeout=120,
-            creationflags=SUBPROCESS_FLAGS,
+            timeout_sec=120.0,
+            cancel_check=cancel_check,
         )
     except Exception as exc:
         return "Corrupt", f"flac -t error: {exc}"
+    if cancelled:
+        return "", ""
 
-    stderr = (proc.stderr or "").strip()
-    if proc.returncode != 0:
-        return "Corrupt", stderr or f"flac -t exited with code {proc.returncode}"
+    stderr = err_b.decode("utf-8", errors="replace").strip()
+    if rc != 0:
+        return "Corrupt", stderr or f"flac -t exited with code {rc}"
     if "md5 signature is unpopulated" in stderr.lower() or "md5" in stderr.lower() and "0000" in stderr:
         return "OK (No MD5)", "FLAC stream valid, but MD5 signature is unset"
     return "OK", ""
@@ -762,6 +819,7 @@ def analyze_mastering_and_integrity(
     file_path: str,
     fmt: str,
     timeout_sec: int = 180,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> dict[str, object]:
     """Single-pass full-stream integrity + ebur128 + astats + TT-DR + phase."""
     out: dict[str, object] = {
@@ -812,10 +870,15 @@ def analyze_mastering_and_integrity(
 
     # Optional native FLAC MD5 check
     if fmt.upper() == "FLAC" and _find_quality_binary("flac"):
-        f_status, f_err = _check_flac_native_integrity(file_path)
+        if cancel_check is not None and cancel_check():
+            return out
+        f_status, f_err = _check_flac_native_integrity(file_path, cancel_check=cancel_check)
         if f_status:
             out["integrity_status"] = f_status
             out["integrity_errors"] = f_err
+
+    if cancel_check is not None and cancel_check():
+        return out
 
     # Single-pass ffmpeg:
     # - Branch [a1]: ebur128=peak=true,astats=metadata=0:reset=0 -> null sink (prints to stderr)
@@ -844,13 +907,8 @@ def analyze_mastering_and_integrity(
         "-",
     ]
     try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout_sec,
-            creationflags=SUBPROCESS_FLAGS,
+        rc, stdout_bytes, stderr_bytes, cancelled = _run_cancellable_bytes(
+            cmd, timeout_sec=float(timeout_sec), cancel_check=cancel_check
         )
     except subprocess.TimeoutExpired:
         out["integrity_status"] = "Corrupt"
@@ -861,12 +919,19 @@ def analyze_mastering_and_integrity(
         out["integrity_errors"] = str(exc)
         return out
 
-    stderr_text = proc.stderr.decode("utf-8", errors="replace")
+    if cancelled:
+        return out
 
-    # Check ffmpeg return code / fatal decode errors
+    stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+
+    # Check ffmpeg return code / fatal decode errors (only real decoder/demuxer diagnostics,
+    # never filenames or embedded tag metadata printed under Input # / Metadata:)
     err_lines: list[str] = []
     for line in stderr_text.splitlines():
-        low = line.lower()
+        stripped = line.strip()
+        if not stripped.startswith("["):
+            continue
+        low = stripped.lower()
         if any(
             kw in low
             for kw in (
@@ -880,15 +945,21 @@ def analyze_mastering_and_integrity(
                 "failed to decode",
             )
         ):
-            err_lines.append(line.strip())
+            err_lines.append(stripped)
 
-    if proc.returncode != 0 or err_lines:
+    if rc != 0 or err_lines:
         out["integrity_status"] = "Corrupt"
-        combined = "; ".join(err_lines[:3]) if err_lines else f"ffmpeg exit code {proc.returncode}"
+        combined = "; ".join(err_lines[:3]) if err_lines else f"ffmpeg exit code {rc}"
         if out["integrity_errors"]:
             out["integrity_errors"] = f"{out['integrity_errors']}; {combined}"
         else:
             out["integrity_errors"] = combined
+
+    class _ProcShim:
+        stdout = stdout_bytes
+        returncode = rc
+
+    proc = _ProcShim()
 
     # Parse EBU R128 Summary block (last match wins — that's the final Summary)
     m_lufs = list(_RE_LUFS.finditer(stderr_text))
@@ -1169,7 +1240,7 @@ def _classify_result(res: AudioQualityResult) -> None:
         details.append(f"Elevated DC offset ({res.dc_offset:.4f}).")
         score -= 5
 
-    if res.is_dual_mono:
+    if res.is_dual_mono and res.channels >= 2:
         flags.append("fake_stereo")
         details.append("Dual-Mono / Fake Stereo: Left and Right channels are virtually identical.")
         score -= 4
@@ -1261,6 +1332,7 @@ def analyze_track_quality(
     track: Track,
     scan_mode: str = "full",
     stage_cb: Optional[Callable[[str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> AudioQualityResult:
     """Analyze a single Track for spectral authenticity, bit-depth, mastering & integrity."""
     ext = Path(track.abs_path).suffix.lower()
@@ -1302,6 +1374,8 @@ def analyze_track_quality(
         return res
 
     # 1. Spectral Cutoff & PSD
+    if cancel_check is not None and cancel_check():
+        return res
     if stage_cb is not None:
         stage_cb("Spectral...")
     spec = analyze_spectrum(
@@ -1319,6 +1393,8 @@ def analyze_track_quality(
     res.psd_peak_db = tuple(spec["psd_peak_db"])  # type: ignore[arg-type]
 
     # 2. Effective Bit-Depth
+    if cancel_check is not None and cancel_check():
+        return res
     if stage_cb is not None:
         stage_cb("Bit-Depth...")
     eff_bits, bit_note = analyze_effective_bit_depth(
@@ -1333,9 +1409,13 @@ def analyze_track_quality(
 
     # 3. Mastering & Full-Stream Integrity (in Full Audit mode)
     if scan_mode == "full":
+        if cancel_check is not None and cancel_check():
+            return res
         if stage_cb is not None:
             stage_cb("Mastering...")
-        mast = analyze_mastering_and_integrity(track.abs_path, track.fmt)
+        mast = analyze_mastering_and_integrity(
+            track.abs_path, track.fmt, cancel_check=cancel_check
+        )
         res.dr_score = mast["dr_score"]  # type: ignore[assignment]
         res.crest_factor_db = mast["crest_factor_db"]  # type: ignore[assignment]
         res.rms_level_dbfs = mast["rms_level_dbfs"]  # type: ignore[assignment]
@@ -1367,6 +1447,8 @@ def analyze_track_quality(
 
         # 4. Forensic MDCT Frame-Pattern Check (MP3 576 / AAC 1024) on lossless PCM
         if track.is_lossless and not is_dsd:
+            if cancel_check is not None and cancel_check():
+                return res
             if stage_cb is not None:
                 stage_cb("Forensic...")
             pat_codec, pat_strength = analyze_lossy_frame_pattern(
@@ -1374,6 +1456,7 @@ def analyze_track_quality(
                 sample_rate=track.sample_rate or 44100,
                 duration=track.duration or 0,
                 cutoff_hz=res.cutoff_hz,
+                cancel_check=cancel_check,
             )
             res.lossy_pattern_codec = pat_codec
             res.lossy_pattern_strength = pat_strength
@@ -1653,7 +1736,13 @@ class QualityScanWorker(QThread):
                             self.track_stage.emit(path, stage)
                     return _cb
 
-                fut = pool.submit(analyze_track_quality, tr, self._scan_mode, _make_cb(p_str))
+                fut = pool.submit(
+                    analyze_track_quality,
+                    tr,
+                    self._scan_mode,
+                    _make_cb(p_str),
+                    lambda: self._cancelled,
+                )
                 future_map[fut] = tr
 
             for fut in as_completed(future_map):
@@ -1763,11 +1852,12 @@ def analyze_lossy_frame_pattern(
     sample_rate: int = 44100,
     duration: int = 0,
     cutoff_hz: float = 0.0,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> tuple[str, float]:
     """Detect periodic MDCT block-boundary fingerprints (MP3 576 / AAC 1024).
 
-    Scans the full track (up to 10 min) in a single lightweight pass using
-    ``hop=64`` (exact divisor of both 576 and 1024) and smart band selection
+    Scans the full track (up to 10 min) in a single lightweight streaming pass
+    using ``hop=64`` (exact divisor of both 576 and 1024) and smart band selection
     (16.5 kHz+ sfb21 band when cutoff >= 17.5 kHz, else 12 kHz+).
     Returns ``(codec_label, pattern_strength)``.
     """
@@ -1794,45 +1884,98 @@ def analyze_lossy_frame_pattern(
         "-vn",
         "-ac",
         "1",
+        "-ar",
+        str(sr),
         "-af",
         f"highpass=f={hp_freq},highpass=f={hp_freq}",
         "-f",
         "f32le",
         "-",
     ]
+    hop = 64  # Exact divisor of both 576 (9 hops) and 1024 (16 hops)
+    hop_bytes = hop * 4
+    chunk_bytes = hop_bytes * 512  # 128 KiB per chunk (constant RAM)
+    env: list[float] = []
+    proc: Optional[subprocess.Popen] = None
+    stop_watch = threading.Event()
+    aborted = [False]
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=45,
+            stderr=subprocess.DEVNULL,
             creationflags=SUBPROCESS_FLAGS,
         )
+        leftover = b""
+        deadline = time.monotonic() + 45.0
+
+        def _watchdog() -> None:
+            while not stop_watch.wait(0.15):
+                if (cancel_check is not None and cancel_check()) or time.monotonic() > deadline:
+                    aborted[0] = True
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    return
+
+        watcher = threading.Thread(target=_watchdog, daemon=True)
+        watcher.start()
+        assert proc.stdout is not None
+        while True:
+            if aborted[0] or (cancel_check is not None and cancel_check()) or time.monotonic() > deadline:
+                aborted[0] = True
+                proc.terminate()
+                return "", 0.0
+            data = proc.stdout.read(chunk_bytes)
+            if not data:
+                break
+            if aborted[0]:
+                return "", 0.0
+            buf = leftover + data
+            usable = (len(buf) // hop_bytes) * hop_bytes
+            leftover = buf[usable:]
+            if usable <= 0:
+                continue
+            arr = array.array("f")
+            arr.frombytes(buf[:usable])
+            if sys.byteorder != "little":
+                arr.byteswap()
+            n_chunk_hops = usable // hop_bytes
+            for h in range(n_chunk_hops):
+                s = h * hop
+                e = 1e-12
+                for i in range(s, s + hop, 4):
+                    v = arr[i]
+                    if math.isfinite(v):
+                        e += v * v
+                env.append(math.log(e))
+        proc.wait(timeout=5)
     except Exception:
         return "", 0.0
+    finally:
+        stop_watch.set()
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
 
-    raw = proc.stdout
-    n_samples = len(raw) // 4
-    hop = 64  # Exact divisor of both 576 (9 hops) and 1024 (16 hops)
-    n_hops = n_samples // hop
+    n_hops = len(env)
     if n_hops < 300:
         return "", 0.0
-
-    arr = array.array("f")
-    arr.frombytes(raw[: n_samples * 4])
-    if sys.byteorder != "little":
-        arr.byteswap()
-
-    # Subsample every 4th sample inside each 64-sample hop (16 samples/hop -> 4x faster)
-    env = [0.0] * n_hops
-    for h in range(n_hops):
-        s = h * hop
-        e = 1e-12
-        for i in range(s, s + hop, 4):
-            v = arr[i]
-            e += v * v
-        env[h] = math.log(e)
 
     best_codec = ""
     best_strength = 0.0
@@ -1955,18 +2098,26 @@ def run_null_test(path_a: str, path_b: str, sr: int = 44100) -> NullTestResult:
     if na < sr or nb < sr:
         return NullTestResult(path_a, path_b, "Error", error="Audio too short for Null Test.")
 
-    # Fast path: check exact lag=0 first (instant for bit-identical files!)
+    # Fast path: check exact lag=0 first (instant for bit-identical non-silent files!)
     overlap0 = min(na, nb)
     eval0 = min(overlap0, sr * 25)
     same_peak = 0.0
+    sig_peak = 0.0
     for i in range(0, eval0 * 2, 4):
-        d = abs(a[i] - b[i])
+        dl = abs(a[i] - b[i])
+        dr = abs(a[i + 1] - b[i + 1])
+        d = dl if dl >= dr else dr
         if d > same_peak:
             same_peak = d
             if same_peak > 1e-5:
                 break
+        al = abs(a[i])
+        ar = abs(a[i + 1])
+        sp = al if al >= ar else ar
+        if sp > sig_peak:
+            sig_peak = sp
 
-    if same_peak <= 1e-5:
+    if same_peak <= 1e-5 and sig_peak > 1e-5:
         best_fine_lag = 0
     else:
         # 2-stage coarse-to-fine alignment (±1.5s) using a 2-second active anchor

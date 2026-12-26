@@ -52,8 +52,11 @@ def format_track_path(
 
     if not prefix:
         if relative_to_dir is not None and os.path.isabs(track.abs_path):
-            rel = os.path.relpath(track.abs_path, start=str(relative_to_dir))
-            rel_posix = Path(rel).as_posix()
+            try:
+                rel = os.path.relpath(track.abs_path, start=str(relative_to_dir))
+                rel_posix = Path(rel).as_posix()
+            except ValueError:
+                rel_posix = Path(track.abs_path).as_posix()
         else:
             rel_posix = track.rel_path
         return rel_posix.replace("/", sep)
@@ -85,7 +88,13 @@ def _basename_key(norm_path: str) -> str:
 def _read_existing_playlist_lines(playlist_path: Path) -> tuple[list[str], str, bool]:
     raw_bytes = playlist_path.read_bytes()
     line_ending = "\r\n" if b"\r\n" in raw_bytes else "\n"
-    text = raw_bytes.decode("utf-8-sig", errors="replace")
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            text = raw_bytes.decode("cp1252")
+        except UnicodeDecodeError:
+            text = raw_bytes.decode("utf-8-sig", errors="replace")
     lines = text.splitlines()
     has_extinf = any(line.strip().startswith("#EXTINF") for line in lines)
     return lines, line_ending, has_extinf
@@ -162,12 +171,23 @@ def analyze_playlist_update(
 ) -> tuple[int, list[Track], int]:
     """Returns (existing_entry_count, new_tracks_to_add, duplicate_count) in O(N + M)."""
     lines, _, _ = _read_existing_playlist_lines(playlist_path)
+    pl_dir = playlist_path.parent.resolve()
     existing_entries = [
         _normalize_for_match(ln)
         for ln in lines
         if ln.strip() and not ln.strip().startswith("#")
     ]
     existing_set = set(existing_entries)
+    for ln in lines:
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        if not _is_absolute_entry(s.replace("\\", "/")):
+            try:
+                resolved_abs = _normalize_for_match(str((pl_dir / s.replace("\\", "/")).resolve()))
+                existing_set.add(resolved_abs)
+            except OSError:
+                pass
     existing_by_name: dict[str, list[str]] = defaultdict(list)
     for entry in existing_entries:
         existing_by_name[_basename_key(entry)].append(entry)
@@ -179,10 +199,11 @@ def analyze_playlist_update(
         candidate = _normalize_for_match(
             format_track_path(track, custom_prefix, separator_mode, relative_to_dir)
         )
+        abs_norm = _normalize_for_match(track.abs_path)
         rel_norm = _normalize_for_match(track.rel_path)
         bname = _basename_key(rel_norm)
 
-        is_dup = candidate in existing_set or any(
+        is_dup = candidate in existing_set or abs_norm in existing_set or any(
             entry == rel_norm or entry.endswith("/" + rel_norm)
             for entry in existing_by_name.get(bname, ())
         )
@@ -624,12 +645,21 @@ def build_synced_playlist_lines(
     used_existing: set[int] = set()
     matched_for_track: dict[int, tuple[str, Optional[str]]] = {}
 
-    # Pass 1: exact abs_path matches first (1-to-1)
+    # Pass 1: exact abs_path matches first (1-to-1), including relative entries resolved against playlist dir
+    pl_dir = playlist_path.parent.resolve()
     by_norm_idx: dict[str, list[int]] = defaultdict(list)
     by_bname_idx: dict[str, list[int]] = defaultdict(list)
-    for idx, (entry_norm, _raw, _ext) in enumerate(existing_items):
+    for idx, (entry_norm, raw_p, _ext) in enumerate(existing_items):
         by_norm_idx[entry_norm].append(idx)
         by_bname_idx[_basename_key(entry_norm)].append(idx)
+        raw_posix = raw_p.replace("\\", "/")
+        if not _is_absolute_entry(raw_posix):
+            try:
+                res_norm = _normalize_for_match(str((pl_dir / raw_posix).resolve()))
+                if res_norm != entry_norm:
+                    by_norm_idx[res_norm].append(idx)
+            except OSError:
+                pass
 
     for t_idx, track in enumerate(tracks):
         abs_norm = _normalize_for_match(track.abs_path)
@@ -831,6 +861,8 @@ def _is_absolute_entry(path_posix: str) -> bool:
 
 
 def _collapse_posix_slashes(path_posix: str) -> str:
+    if path_posix.startswith("//"):
+        return "//" + re.sub(r"/+", "/", path_posix[2:])
     return re.sub(r"/+", "/", path_posix)
 
 
@@ -847,8 +879,9 @@ def detect_common_path_prefix(entries: list[str]) -> str:
             return ""
         parent = norm.rsplit("/", 1)[0]
         parts = [p for p in parent.split("/") if p != ""]
-        has_leading_slash = norm.startswith("/")
-        if has_leading_slash:
+        if norm.startswith("//"):
+            parts = ["", ""] + parts
+        elif norm.startswith("/"):
             parts = [""] + parts
         split_dirs.append(parts)
 
@@ -864,6 +897,8 @@ def detect_common_path_prefix(entries: list[str]) -> str:
 
     if common == [""]:
         return "/"
+    if common == ["", ""]:
+        return dominant_sep * 2
     joined = dominant_sep.join(common)
     return joined
 
@@ -1772,6 +1807,7 @@ def build_repaired_playlist_lines(
     entry_by_idx = {e.index: e for e in analysis.entries}
     out_lines: list[str] = []
     pending_extinf: Optional[str] = None
+    pending_between: list[str] = []
     track_idx = 0
     repaired_count = 0
     removed_count = 0
@@ -1782,20 +1818,22 @@ def build_repaired_playlist_lines(
         stripped = ln.strip()
         if not stripped:
             if pending_extinf is not None:
-                out_lines.append(pending_extinf)
-                pending_extinf = None
-            out_lines.append(ln)
+                pending_between.append(ln)
+            else:
+                out_lines.append(ln)
             continue
         if stripped.startswith("#EXTINF:"):
             if pending_extinf is not None:
                 out_lines.append(pending_extinf)
+                out_lines.extend(pending_between)
+                pending_between.clear()
             pending_extinf = ln
             continue
         if stripped.startswith("#"):
             if pending_extinf is not None:
-                out_lines.append(pending_extinf)
-                pending_extinf = None
-            out_lines.append(ln)
+                pending_between.append(ln)
+            else:
+                out_lines.append(ln)
             continue
 
         track_idx += 1
@@ -1804,6 +1842,8 @@ def build_repaired_playlist_lines(
 
         if action == "remove":
             pending_extinf = None
+            out_lines.extend(pending_between)
+            pending_between.clear()
             removed_count += 1
             continue
 
@@ -1811,6 +1851,8 @@ def build_repaired_playlist_lines(
             new_path = format_repaired_track_path(chosen_track, analysis)
             if pending_extinf is not None or analysis.has_extinf:
                 out_lines.append(_format_extinf(chosen_track))
+            out_lines.extend(pending_between)
+            pending_between.clear()
             pending_extinf = None
             out_lines.append(new_path)
             repaired_count += 1
@@ -1828,16 +1870,21 @@ def build_repaired_playlist_lines(
             if pending_extinf is None or pending_extinf.strip() != new_ext:
                 refreshed_extinf_count += 1
             out_lines.append(new_ext)
+            out_lines.extend(pending_between)
+            pending_between.clear()
             pending_extinf = None
         else:
             if pending_extinf is not None:
                 out_lines.append(pending_extinf)
+                out_lines.extend(pending_between)
+                pending_between.clear()
                 pending_extinf = None
         out_lines.append(ln)
         kept_count += 1
 
     if pending_extinf is not None:
         out_lines.append(pending_extinf)
+        out_lines.extend(pending_between)
 
     return out_lines, {
         "total": track_idx,
