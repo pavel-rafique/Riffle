@@ -55,11 +55,11 @@ I built **Riffle** so I could do all of that in one clean, fast desktop window w
 ### Option 1: Pre-Built Downloads (Windows & Linux — Recommended)
 Grab the latest build from **[GitHub Releases](https://github.com/pavel-rafique/Riffle/releases)**. Everything (`ffmpeg`, `flac`, `rsgain`, Python, and Qt) is already bundled inside — you don't need to install anything else.
 
-* **Windows:** **`Riffle-1.9.1-Setup.exe`** (Installer) or **`Riffle-Windows-Portable.zip`** (unzip anywhere and run `Riffle.exe`).
-* **Linux (`x86_64`):** **`Riffle-1.9.1-x86_64.AppImage`** — mark it executable and run:
+* **Windows:** **`Riffle-1.9.2-Setup.exe`** (Installer) or **`Riffle-Windows-Portable.zip`** (unzip anywhere and run `Riffle.exe`).
+* **Linux (`x86_64`):** **`Riffle-1.9.2-x86_64.AppImage`** — mark it executable and run:
   ```bash
-  chmod +x Riffle-1.9.1-x86_64.AppImage
-  ./Riffle-1.9.1-x86_64.AppImage
+  chmod +x Riffle-1.9.2-x86_64.AppImage
+  ./Riffle-1.9.2-x86_64.AppImage
   ```
   *(Or right-click the file → **Properties** → **Allow executing**, then double-click.)*
 
