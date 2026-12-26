@@ -20,14 +20,11 @@ from PyQt6.QtWidgets import (
 )
 
 from riffle.scanner import Track
+from riffle.ui.common import ui_icon
 
 
 def _theme_icon(theme_name: str, fallback: QStyle.StandardPixmap) -> QIcon:
-    icon = QIcon.fromTheme(theme_name)
-    if not icon.isNull():
-        return icon
-    style = QApplication.style()
-    return style.standardIcon(fallback) if style else QIcon()
+    return ui_icon(theme_name, fallback)
 
 
 def _fmt_ms(ms: int) -> str:

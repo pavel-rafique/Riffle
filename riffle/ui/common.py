@@ -234,8 +234,12 @@ def _make_symbolic_icon(theme_name: str) -> Optional[QIcon]:
         "edit-paste",
         "document-save",
         "audio-volume-high",
+        "audio-volume-muted",
         "media-playback-start",
+        "media-playback-pause",
         "media-playback-stop",
+        "media-skip-backward",
+        "media-skip-forward",
         "list-add",
         "list-remove",
         "insert-image",
@@ -341,11 +345,28 @@ def _make_symbolic_icon(theme_name: str) -> Optional[QIcon]:
         p.drawArc(QRectF(11.5, 8.5, 5.0, 7.0), -55 * 16, 110 * 16)
         p.drawArc(QRectF(13.0, 6.0, 7.0, 12.0), -55 * 16, 110 * 16)
 
+    elif theme_name == "audio-volume-muted":
+        p.drawPath(_poly_path([(4.0, 9.5), (7.8, 9.5), (12.2, 5.8), (12.2, 18.2), (7.8, 14.5), (4.0, 14.5)], closed=True))
+        p.drawLine(QPointF(15.2, 9.2), QPointF(20.0, 14.8))
+        p.drawLine(QPointF(20.0, 9.2), QPointF(15.2, 14.8))
+
     elif theme_name == "media-playback-start":
         p.drawPath(_poly_path([(7.5, 5.5), (18.5, 12.0), (7.5, 18.5)], closed=True))
 
+    elif theme_name == "media-playback-pause":
+        p.drawRoundedRect(QRectF(6.5, 5.5, 3.6, 13.0), 1.0, 1.0)
+        p.drawRoundedRect(QRectF(13.9, 5.5, 3.6, 13.0), 1.0, 1.0)
+
     elif theme_name == "media-playback-stop":
         p.drawRoundedRect(QRectF(6.5, 6.5, 11.0, 11.0), 1.2, 1.2)
+
+    elif theme_name == "media-skip-backward":
+        p.drawLine(QPointF(6.0, 6.0), QPointF(6.0, 18.0))
+        p.drawPath(_poly_path([(18.0, 6.0), (8.8, 12.0), (18.0, 18.0)], closed=True))
+
+    elif theme_name == "media-skip-forward":
+        p.drawPath(_poly_path([(6.0, 6.0), (15.2, 12.0), (6.0, 18.0)], closed=True))
+        p.drawLine(QPointF(18.0, 6.0), QPointF(18.0, 18.0))
 
     elif theme_name == "list-add":
         p.drawLine(QPointF(12.0, 5.5), QPointF(12.0, 18.5))

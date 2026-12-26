@@ -6491,7 +6491,7 @@ def load_app_icon() -> QIcon:
 
 
 def _apply_breeze_light_theme(app: QApplication) -> None:
-    """Apply KDE Plasma's Breeze Light palette on non-Linux platforms."""
+    """Apply KDE Plasma's Breeze Light palette on non-Linux platforms and Linux AppImages."""
     pal = QPalette()
     pal.setColor(QPalette.ColorRole.Window, QColor("#eff0f1"))
     pal.setColor(QPalette.ColorRole.WindowText, QColor("#232629"))
@@ -6524,11 +6524,287 @@ def _apply_breeze_light_theme(app: QApplication) -> None:
     app.setPalette(pal)
 
 
+_APPIMAGE_BREEZE_QSS = """
+QPushButton {
+    background-color: #fcfcfc;
+    border: 1px solid #bdc3c7;
+    border-radius: 4px;
+    padding: 3px 7px;
+}
+QPushButton:hover {
+    border-color: #3daee9;
+    background-color: #f4fafe;
+}
+QPushButton:pressed, QPushButton:checked {
+    background-color: #d8effb;
+    border-color: #2980b9;
+}
+QPushButton:focus {
+    border-color: #3daee9;
+}
+QPushButton:disabled {
+    background-color: #e6e8ea;
+    border-color: #d0d4d8;
+    color: #9da4ab;
+}
+
+QToolButton {
+    background-color: #fcfcfc;
+    border: 1px solid #bdc3c7;
+    border-radius: 4px;
+    padding: 3px 5px;
+}
+QToolButton:hover {
+    border-color: #3daee9;
+    background-color: #f4fafe;
+}
+QToolButton:pressed, QToolButton:checked {
+    background-color: #d8effb;
+    border-color: #2980b9;
+}
+QToolButton:disabled {
+    background-color: #e6e8ea;
+    border-color: #d0d4d8;
+    color: #9da4ab;
+}
+QToolButton[popupMode="1"] {
+    padding: 3px 20px 3px 7px;
+}
+QToolButton::menu-button {
+    border: none;
+    border-left: 1px solid #d5d9dd;
+    border-top-right-radius: 3px;
+    border-bottom-right-radius: 3px;
+    width: 16px;
+}
+QToolButton::menu-button:hover {
+    background-color: rgba(61, 174, 233, 0.16);
+}
+QToolButton[autoRaise="true"] {
+    background-color: transparent;
+    border: 1px solid transparent;
+}
+QToolButton[autoRaise="true"]:hover {
+    background-color: rgba(61, 174, 233, 0.14);
+    border-color: #3daee9;
+}
+QToolButton[autoRaise="true"]:pressed, QToolButton[autoRaise="true"]:checked {
+    background-color: rgba(61, 174, 233, 0.24);
+    border-color: #3daee9;
+}
+QToolButton[autoRaise="true"]:disabled {
+    background-color: transparent;
+    border-color: transparent;
+    color: #9da4ab;
+}
+
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {
+    background-color: #ffffff;
+    border: 1px solid #bdc3c7;
+    border-radius: 4px;
+    padding: 3px 6px;
+    selection-background-color: #3daee9;
+    selection-color: #ffffff;
+}
+QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover,
+QPlainTextEdit:hover, QTextEdit:hover {
+    border-color: #93cee9;
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus,
+QPlainTextEdit:focus, QTextEdit:focus {
+    border-color: #3daee9;
+}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
+QPlainTextEdit:disabled, QTextEdit:disabled {
+    background-color: #e6e8ea;
+    color: #9da4ab;
+}
+QComboBox {
+    padding-right: 20px;
+}
+
+QTableView, QTreeView, QListView {
+    background-color: #ffffff;
+    alternate-background-color: #f7f8f9;
+    border: 1px solid #cfd5d9;
+    border-radius: 3px;
+    selection-background-color: #3daee9;
+    selection-color: #ffffff;
+    gridline-color: #e6e9ec;
+}
+QHeaderView::section {
+    background-color: #eff0f1;
+    color: #232629;
+    border: none;
+    border-right: 1px solid #d5d9dd;
+    border-bottom: 1px solid #c5cbd0;
+    padding: 4px 6px;
+}
+QHeaderView::section:hover {
+    background-color: #e3e6e9;
+}
+
+QTabWidget::pane {
+    border: 1px solid #cfd5d9;
+    border-radius: 3px;
+    background-color: #eff0f1;
+}
+QTabBar::tab {
+    background-color: #e5e7e9;
+    color: #4d5359;
+    border: 1px solid #cfd5d9;
+    border-bottom: none;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+    padding: 5px 12px;
+    margin-right: 2px;
+}
+QTabBar::tab:selected {
+    background-color: #fcfcfc;
+    color: #232629;
+    border-top: 2px solid #3daee9;
+}
+QTabBar::tab:hover:!selected {
+    background-color: #eef5fa;
+}
+
+QMenuBar {
+    background-color: #eff0f1;
+    border-bottom: 1px solid #d5d9dd;
+}
+QMenuBar::item {
+    padding: 4px 8px;
+    border-radius: 3px;
+}
+QMenuBar::item:selected {
+    background-color: rgba(61, 174, 233, 0.20);
+}
+QMenu {
+    background-color: #fcfcfc;
+    border: 1px solid #bdc3c7;
+    border-radius: 4px;
+    padding: 4px 4px;
+}
+QMenu::icon {
+    padding-left: 8px;
+}
+QMenu::item {
+    padding: 5px 24px 5px 28px;
+    border-radius: 3px;
+}
+QMenu::item:selected {
+    background-color: #3daee9;
+    color: #ffffff;
+}
+QMenu::item:disabled {
+    color: #9da4ab;
+}
+QMenu::separator {
+    height: 1px;
+    background-color: #dfe2e5;
+    margin: 4px 8px;
+}
+
+QGroupBox {
+    border: 1px solid #cfd5d9;
+    border-radius: 4px;
+    margin-top: 8px;
+    padding-top: 6px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 8px;
+    padding: 0 4px;
+    color: #4d5359;
+}
+
+QProgressBar {
+    border: 1px solid #bdc3c7;
+    border-radius: 4px;
+    background-color: #e5e7e9;
+    text-align: center;
+    min-height: 14px;
+}
+QProgressBar::chunk {
+    background-color: #3daee9;
+    border-radius: 3px;
+}
+
+QScrollBar:vertical {
+    background: transparent;
+    width: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical {
+    background: #c0c6cc;
+    border-radius: 4px;
+    min-height: 24px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #3daee9;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+    height: 0px;
+}
+
+QScrollBar:horizontal {
+    background: transparent;
+    height: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:horizontal {
+    background: #c0c6cc;
+    border-radius: 4px;
+    min-width: 24px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #3daee9;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: transparent;
+    width: 0px;
+}
+
+QSplitter::handle {
+    background-color: #dfe2e5;
+}
+QSplitter::handle:hover {
+    background-color: #3daee9;
+}
+
+QToolTip {
+    background-color: #fcfcfc;
+    color: #232629;
+    border: 1px solid #bdc3c7;
+    border-radius: 3px;
+    padding: 3px 6px;
+}
+"""
+
+
+def _apply_appimage_breeze_style(app: QApplication) -> None:
+    """Apply a modern KDE Breeze Light look when running inside a Linux AppImage."""
+    app.setStyle("Fusion")
+    _apply_breeze_light_theme(app)
+    app.setStyleSheet(_APPIMAGE_BREEZE_QSS)
+    if not QIcon.themeName() and Path("/usr/share/icons/breeze").is_dir():
+        paths = list(QIcon.themeSearchPaths())
+        if "/usr/share/icons" not in paths:
+            paths.insert(0, "/usr/share/icons")
+        QIcon.setThemeSearchPaths(paths)
+        QIcon.setThemeName("breeze")
+
+
 def main():
     app = QApplication(sys.argv)
     if sys.platform != "linux":
         app.setStyle("Fusion")
         _apply_breeze_light_theme(app)
+    elif os.environ.get("APPIMAGE"):
+        _apply_appimage_breeze_style(app)
     app.setDesktopFileName("Riffle")
 
     icon = load_app_icon()
