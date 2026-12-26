@@ -313,7 +313,7 @@ def build_manual_html() -> str:
     <li><b>Atomic tag &amp; artwork writes:</b> Every edit writes to a temporary copy first, flushes it to disk (<span class="code">fsync</span>), verifies the audio stream and duration are intact, and only then swaps it into place. Combined tag + cover writes happen in a single all-or-nothing atomic pass.</li>
     <li><b>SHA-256 verified moves:</b> Cross-drive moves copy the file, verify the SHA-256 checksum byte-for-byte, and only delete the source after a 100% match.</li>
     <li><b>OS System Trash:</b> Deleting songs, duplicates, or junk/empty folders sends them to your operating system's Trash (never permanent unlink).</li>
-    <li><b>50-step Undo / Redo:</b> Press <span class="kbd">Ctrl+Z</span> / <span class="kbd">Ctrl+Y</span> across tags, artwork, ReplayGain, Tag → File moves, Trash, Crate edits, and playlist updates.</li>
+    <li><b>50-step Undo / Redo:</b> Press <span class="kbd">Ctrl+Z</span> / <span class="kbd">Ctrl+Y</span> across tags, artwork, ReplayGain, Tag → File moves &amp; copies, Trash, Crate edits, and playlist updates.</li>
   </ul>
 </div>
 
@@ -509,7 +509,7 @@ def build_manual_html() -> str:
   <li><b>Separate Library Folder &amp; Naming Pattern Presets:</b> Save multiple reusable patterns and insert tag chips with one click.</li>
   <li><b>2-Level Inline Diff Preview:</b> Changed words highlight in red/green directly inside the table, plus a wrapped <b>Current / New</b> diff strip below for the selected row and a <b>Show full paths</b> toggle.</li>
   <li><b>Live <span class="code">Tag → File (N)</span> Badge &amp; Exit Reminder:</b> Whenever tag edits put files out of sync with your naming pattern, the bottom button shows a live count badge and reminds you before closing Riffle. Riffle automatically adapts to whichever library folder you currently scanned so stale saved paths never hide mismatched files.</li>
-  <li><b>Safe Extras:</b> Optionally move companion files (<span class="code">cover.jpg</span>, <span class="code">.lrc</span>, <span class="code">.cue</span>, <span class="code">.log</span>) with the album, delete empty folders to OS Trash, and undo the entire move with <span class="kbd">Ctrl+Z</span>.</li>
+  <li><b>Safe Extras:</b> Optionally move companion files (<span class="code">cover.jpg</span>, <span class="code">.lrc</span>, <span class="code">.cue</span>, <span class="code">.log</span>) with the album, delete empty folders to OS Trash, and undo the entire move or copy with <span class="kbd">Ctrl+Z</span>.</li>
 </ul>
 
 <!-- ==================== SECTION 13 ==================== -->

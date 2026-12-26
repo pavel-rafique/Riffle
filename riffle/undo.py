@@ -81,6 +81,14 @@ class FileOrganizeAction:
 
 
 @dataclass
+class FileCopyOrganizeAction:
+    label: str
+    copied_pairs: list[tuple[str, str]]  # [(src_abs, dst_abs), ...] for newly created copies
+    protected_roots: list[str] = field(default_factory=list)
+    trashed_locs: dict[str, str] = field(default_factory=dict)  # dst_abs -> trash_loc
+
+
+@dataclass
 class RawTagEditAction:
     label: str
     abs_path: str
@@ -114,6 +122,7 @@ UndoAction = Union[
     CompoundTagArtworkAction,
     PlaylistFileAction,
     FileOrganizeAction,
+    FileCopyOrganizeAction,
     RawTagEditAction,
     TrashFilesAction,
     FolderCleanAction,

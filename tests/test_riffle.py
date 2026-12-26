@@ -8638,6 +8638,167 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertTrue(win.table.isColumnHidden(24))
             win.close()
 
+    def test_tag_to_file_copy_undo_redo_and_overwrite_safety(self):
+        from unittest.mock import patch
+        from riffle.organizer import (
+            OrganizeWorker,
+            UndoCopyOrganizeWorker,
+            build_organize_plan,
+        )
+        from riffle.undo import FileCopyOrganizeAction
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "source"
+            dst_base = root / "organized"
+            fake_trash = root / "trash"
+            src_dir.mkdir()
+            dst_base.mkdir()
+            fake_trash.mkdir()
+
+            f_new = src_dir / "new_song.wav"
+            f_over = src_dir / "existing_song.wav"
+            _write_silent_wav(f_new, seconds=1)
+            _write_silent_wav(f_over, seconds=1)
+
+            pre_dir = dst_base / "Miles Davis" / "Kind of Blue"
+            pre_existing = pre_dir / "01 - So What.wav"
+
+            def _mk_trk(path: Path, artist: str, album: str, title: str, trk_no: int) -> Track:
+                return Track(
+                    abs_path=str(path.resolve()),
+                    rel_path=path.name,
+                    title=title,
+                    artist=artist,
+                    album_artist=artist,
+                    album=album,
+                    composer="",
+                    genre="Rock",
+                    language="English",
+                    comment="",
+                    year=1973,
+                    raw_date="1973",
+                    track_num=trk_no,
+                    disc_num=1,
+                    fmt="WAV",
+                    is_lossless=True,
+                    is_hires=False,
+                    bitrate=1411,
+                    sample_rate=44100,
+                    bit_depth=16,
+                    duration=1,
+                    size=path.stat().st_size,
+                    has_cover=False,
+                )
+
+            t_new = _mk_trk(f_new, "Pink Floyd", "DSOTM", "Time", 4)
+            t_over = _mk_trk(f_over, "Miles Davis", "Kind of Blue", "So What", 1)
+
+            plan = build_organize_plan(
+                [t_new, t_over],
+                base_dir=dst_base,
+                pattern="%artist%/%album%/$num(%track%,2) - %title%",
+                mode="copy",
+                collision_policy="skip",
+            )
+            # Simulate a pre-existing file appearing at dst before copy executes
+            pre_dir.mkdir(parents=True)
+            _write_silent_wav(pre_existing, seconds=1)
+            results = []
+            worker = OrganizeWorker(
+                plan=plan,
+                mode="copy",
+                prune_empty=False,
+                protected_roots=[src_dir, dst_base],
+            )
+            worker.finished_organize.connect(results.append)
+            worker.run()
+
+            self.assertEqual(len(results), 1)
+            res = results[0]
+            self.assertEqual(res.succeeded, 1)
+            self.assertEqual(res.failed, 1)
+
+            copied_new = dst_base / "Pink Floyd" / "DSOTM" / "04 - Time.wav"
+            self.assertTrue(copied_new.is_file())
+            self.assertTrue(pre_existing.is_file())
+            self.assertTrue(f_new.is_file())
+            self.assertTrue(f_over.is_file())
+
+            # Only the brand-new copy is tracked for Undo; overwritten pre-existing file is excluded
+            self.assertEqual(
+                res.copied_pairs,
+                [(str(f_new.resolve()), str(copied_new.resolve()))],
+            )
+
+            # MainWindow._on_organize_finished pushes FileCopyOrganizeAction in copy mode
+            settings = QSettings(str(root / "copy_undo.ini"), QSettings.Format.IniFormat)
+            win = MainWindow(settings=settings)
+            win._on_organize_finished(res, "copy", str(dst_base), False, [str(src_dir), str(dst_base)])
+            self.assertTrue(win.undo_manager.can_undo())
+            self.assertIn("Tag → File Copy", win.undo_manager.undo_label())
+            top_action = win.undo_manager.undo_history(1)[0]
+            self.assertIsInstance(top_action, FileCopyOrganizeAction)
+            win.close()
+
+            def _fake_move_to_trash(p):
+                src_p = Path(p)
+                dst_p = fake_trash / src_p.name
+                src_p.replace(dst_p)
+                return True, str(dst_p)
+
+            # Undo: moves newly created copy to Trash, prunes empty created folders, keeps original & dst_base
+            undo_out = []
+            with patch("riffle.organizer.move_path_to_trash", side_effect=_fake_move_to_trash):
+                u_worker = UndoCopyOrganizeWorker(
+                    copied_pairs=res.copied_pairs,
+                    trashed_locs={},
+                    protected_roots=[str(src_dir), str(dst_base)],
+                    is_undo=True,
+                )
+                u_worker.finished_undo_copy.connect(lambda locs, pr, errs: undo_out.append((locs, pr, errs)))
+                u_worker.run()
+
+            self.assertEqual(len(undo_out), 1)
+            locs, pruned, errs = undo_out[0]
+            self.assertEqual(errs, [])
+            self.assertFalse(copied_new.exists())
+            self.assertFalse((dst_base / "Pink Floyd" / "DSOTM").exists())
+            self.assertFalse((dst_base / "Pink Floyd").exists())
+            self.assertTrue(dst_base.is_dir())
+            self.assertTrue(f_new.is_file())
+            self.assertTrue(pre_existing.is_file())
+            self.assertTrue(Path(locs[str(copied_new.resolve())]).is_file())
+
+            # Redo (Linux / normal path): restores directly from Trash
+            redo_out = []
+            r_worker = UndoCopyOrganizeWorker(
+                copied_pairs=res.copied_pairs,
+                trashed_locs=locs,
+                protected_roots=[str(src_dir), str(dst_base)],
+                is_undo=False,
+            )
+            r_worker.finished_undo_copy.connect(lambda l2, pr2, e2: redo_out.append((l2, pr2, e2)))
+            r_worker.run()
+            self.assertEqual(redo_out[0][2], [])
+            self.assertTrue(copied_new.is_file())
+
+            # Redo fallback (Windows Recycle Bin empty trash_loc): re-copies cleanly from original
+            copied_new.unlink()
+            redo_fb = []
+            r_worker2 = UndoCopyOrganizeWorker(
+                copied_pairs=res.copied_pairs,
+                trashed_locs={str(copied_new.resolve()): ""},
+                protected_roots=[str(src_dir), str(dst_base)],
+                is_undo=False,
+            )
+            r_worker2.finished_undo_copy.connect(lambda l3, pr3, e3: redo_fb.append((l3, pr3, e3)))
+            r_worker2.run()
+            self.assertEqual(redo_fb[0][2], [])
+            self.assertTrue(copied_new.is_file())
+            self.assertTrue(f_new.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

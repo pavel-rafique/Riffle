@@ -15,7 +15,14 @@ from typing import Callable, Iterable, Optional
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from riffle.file_ops import COPY_CHUNK_SIZE, check_disk_space, is_inside_folder, move_path_to_trash, sha256_file
+from riffle.file_ops import (
+    COPY_CHUNK_SIZE,
+    check_disk_space,
+    is_inside_folder,
+    move_path_to_trash,
+    restore_from_trash,
+    sha256_file,
+)
 from riffle.scanner import SUPPORTED_EXTENSIONS, Track
 
 DEFAULT_PATTERNS: list[str] = [
@@ -1266,6 +1273,7 @@ class OrganizeResult:
     failed: int = 0
     errors: list[str] = field(default_factory=list)
     moved_pairs: list[tuple[str, Path]] = field(default_factory=list)
+    copied_pairs: list[tuple[str, str]] = field(default_factory=list)
     companion_moves: list[tuple[str, str]] = field(default_factory=list)
     pruned_dirs: list[Path] = field(default_factory=list)
     cancelled: bool = False
@@ -1316,8 +1324,11 @@ class OrganizeWorker(QThread):
 
             try:
                 if self.mode == "copy":
+                    existed_before = item.dst.exists()
                     safe_copy_file(item.src, item.dst, is_cancelled=lambda: self._cancelled)
                     res.succeeded += 1
+                    if not existed_before:
+                        res.copied_pairs.append((item.track.abs_path, str(item.dst.resolve())))
                 else:
                     old_parent = item.src.parent
                     safe_move_file(item.src, item.dst, is_cancelled=lambda: self._cancelled)
@@ -1424,3 +1435,76 @@ class UndoOrganizeWorker(QThread):
             pruned = prune_empty_dirs(candidate_prune_dirs, protected_roots=self.protected_roots)
 
         self.finished_undo.emit(moved_pairs, companion_ok, pruned, errors)
+
+
+class UndoCopyOrganizeWorker(QThread):
+    """Safely undoes (moves copies to Trash) or redoes (restores/re-copies) a FileCopyOrganizeAction."""
+
+    finished_undo_copy = pyqtSignal(dict, list, list)
+    # trashed_locs_update {dst_abs: trash_loc}, pruned_dirs, errors
+
+    def __init__(
+        self,
+        copied_pairs: list[tuple[str, str]],
+        trashed_locs: dict[str, str],
+        protected_roots: list[str],
+        is_undo: bool = True,
+    ):
+        super().__init__()
+        self.copied_pairs = list(copied_pairs)
+        self.trashed_locs = dict(trashed_locs)
+        self.protected_roots = [Path(p) for p in protected_roots if p]
+        self.is_undo = is_undo
+
+    def run(self):
+        updated_locs: dict[str, str] = {}
+        pruned: list[Path] = []
+        errors: list[str] = []
+
+        if self.is_undo:
+            candidate_prune_dirs: set[Path] = set()
+            for _src_str, dst_str in reversed(self.copied_pairs):
+                dst = Path(dst_str)
+                if not dst.exists() and not dst.is_symlink():
+                    continue
+                try:
+                    ok, trash_loc = move_path_to_trash(dst)
+                except Exception as exc:
+                    errors.append(f"{dst.name}: {exc}")
+                    continue
+                if ok:
+                    updated_locs[dst_str] = trash_loc
+                    candidate_prune_dirs.add(dst.parent)
+                else:
+                    errors.append(f"{dst.name}: Could not move copy to Trash")
+            if candidate_prune_dirs:
+                pruned = prune_empty_dirs(
+                    candidate_prune_dirs, protected_roots=self.protected_roots
+                )
+        else:
+            for src_str, dst_str in self.copied_pairs:
+                dst = Path(dst_str)
+                if dst.exists() or dst.is_symlink():
+                    continue
+                trash_loc = self.trashed_locs.get(dst_str, "")
+                if trash_loc and Path(trash_loc).exists():
+                    try:
+                        restore_from_trash(dst, trash_loc)
+                        updated_locs[dst_str] = ""
+                        continue
+                    except Exception as exc:
+                        errors.append(f"{dst.name}: {exc}")
+                        continue
+                src = Path(src_str)
+                if src.is_file():
+                    try:
+                        safe_copy_file(src, dst)
+                        updated_locs[dst_str] = ""
+                    except Exception as exc:
+                        errors.append(f"{dst.name}: {exc}")
+                else:
+                    errors.append(
+                        f"{dst.name}: Original file is missing and Trash copy is unavailable"
+                    )
+
+        self.finished_undo_copy.emit(updated_locs, pruned, errors)

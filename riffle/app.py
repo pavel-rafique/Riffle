@@ -136,6 +136,7 @@ from riffle.organizer import (
     OrganizePlan,
     OrganizeResult,
     OrganizeWorker,
+    UndoCopyOrganizeWorker,
     UndoOrganizeWorker,
     _plan_companion_moves,
     _resolve_base_dir,
@@ -206,6 +207,7 @@ from riffle.undo import (
     ArtworkEditAction,
     CompoundTagArtworkAction,
     CrateSnapshotAction,
+    FileCopyOrganizeAction,
     FileOrganizeAction,
     FolderCleanAction,
     MainListSnapshotAction,
@@ -414,6 +416,8 @@ class MainWindow(QMainWindow):
         self.trash_worker: Optional[TrashWorker] = None
         self.organize_worker: Optional[OrganizeWorker] = None
         self._undo_organize_worker: Optional[UndoOrganizeWorker] = None
+        self._undo_copy_worker: Optional[UndoCopyOrganizeWorker] = None
+        self._undo_copy_action: Optional[FileCopyOrganizeAction] = None
         self._organize_prog: Optional[QProgressDialog] = None
         self.meta_worker: Optional[MetadataWriteWorker] = None
         self._undo_meta_worker: Optional[UndoMetadataWorker] = None
@@ -1937,6 +1941,8 @@ class MainWindow(QMainWindow):
             self.organize_worker.wait(4000)
         if self._undo_organize_worker and self._undo_organize_worker.isRunning():
             self._undo_organize_worker.wait(4000)
+        if self._undo_copy_worker and self._undo_copy_worker.isRunning():
+            self._undo_copy_worker.wait(4000)
         if self._undo_meta_worker and self._undo_meta_worker.isRunning():
             self._undo_meta_worker.wait(4000)
         super().closeEvent(event)
@@ -5133,6 +5139,38 @@ class MainWindow(QMainWindow):
             self._refresh_undo_buttons()
             return
 
+        if isinstance(action, FileCopyOrganizeAction):
+            if self._undo_copy_worker and self._undo_copy_worker.isRunning():
+                QMessageBox.information(
+                    self, "Busy", "Wait for the current file copy undo/redo operation to finish."
+                )
+                return
+            if is_undo:
+                tracks_by_path_copy: dict[str, Track] = {
+                    t.abs_path: t for t in self.model.active_tracks()
+                }
+                for t in self.crate_panel.tracks():
+                    tracks_by_path_copy.setdefault(t.abs_path, t)
+                affected_copy = [
+                    tracks_by_path_copy[dst]
+                    for _src, dst in action.copied_pairs
+                    if dst in tracks_by_path_copy
+                ]
+                self._release_player_if_affected(affected_copy)
+            self._undo_copy_action = action
+            self._undo_copy_is_undo = is_undo
+            self._undo_copy_label = f"{verb}: {action.label}"
+            self._undo_copy_worker = UndoCopyOrganizeWorker(
+                copied_pairs=action.copied_pairs,
+                trashed_locs=action.trashed_locs,
+                protected_roots=action.protected_roots,
+                is_undo=is_undo,
+            )
+            self._undo_copy_worker.finished_undo_copy.connect(self._on_undo_copy_finished)
+            self._undo_copy_worker.start()
+            self._refresh_undo_buttons()
+            return
+
         if (self.meta_worker and self.meta_worker.isRunning()) or (
             self._undo_meta_worker and self._undo_meta_worker.isRunning()
         ):
@@ -5249,6 +5287,7 @@ class MainWindow(QMainWindow):
         return (
             self._undo_meta_worker is not None
             or self._undo_organize_worker is not None
+            or self._undo_copy_worker is not None
             or (self.meta_worker is not None and self.meta_worker.isRunning())
             or (self.organize_worker is not None and self.organize_worker.isRunning())
         )
@@ -5598,6 +5637,48 @@ class MainWindow(QMainWindow):
         self._refresh_undo_buttons()
         self._drain_pending_undo_ops()
 
+    def _on_undo_copy_finished(
+        self,
+        trashed_locs_update: dict,
+        pruned_dirs: list,
+        errors: list,
+    ):
+        worker = self._undo_copy_worker
+        self._undo_copy_worker = None
+        if worker is not None:
+            worker.wait(3000)
+            worker.deleteLater()
+        action = self._undo_copy_action
+        self._undo_copy_action = None
+        was_undo = getattr(self, "_undo_copy_is_undo", True)
+        if action is not None and trashed_locs_update:
+            action.trashed_locs.update(trashed_locs_update)
+        affected_paths = set(trashed_locs_update.keys())
+        if affected_paths:
+            if was_undo:
+                self.model.mark_trashed_paths(affected_paths)
+                self.crate_panel.remove_by_paths(affected_paths)
+            else:
+                self.model.unmark_trashed_paths(affected_paths)
+            self.table.viewport().update()
+            self.update_stats()
+            self._refresh_artwork_panel()
+        label = getattr(self, "_undo_copy_label", "Tag → File Copy")
+        if errors:
+            self._pending_undo_ops.clear()
+            QMessageBox.warning(
+                self,
+                "Undo/Redo Completed with Warnings",
+                f"{label}\n\n" + "\n".join(errors[:10]),
+            )
+        else:
+            msg = label
+            if pruned_dirs:
+                msg += f" ({len(pruned_dirs)} empty folder(s) removed)"
+            self.statusBar().showMessage(msg, 4000)
+        self._refresh_undo_buttons()
+        self._drain_pending_undo_ops()
+
     def _on_organize_finished(
         self,
         result: OrganizeResult,
@@ -5639,6 +5720,14 @@ class MainWindow(QMainWindow):
                 companion_moves=list(result.companion_moves),
                 protected_roots=list(protected_roots),
                 prune_empty=prune_empty,
+            )
+            self.undo_manager.push(action)
+            self._refresh_undo_buttons()
+        elif mode == "copy" and result.copied_pairs:
+            action = FileCopyOrganizeAction(
+                label=f"Tag → File Copy ({len(result.copied_pairs)} track(s))",
+                copied_pairs=list(result.copied_pairs),
+                protected_roots=list(protected_roots),
             )
             self.undo_manager.push(action)
             self._refresh_undo_buttons()
