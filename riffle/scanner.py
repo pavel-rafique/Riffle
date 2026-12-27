@@ -47,7 +47,7 @@ ITUNES_INTERNAL_COMMENTS = {
     "itunsmpb",
     "itunmovi",
     "ituncddbid",
-    "accurateip",
+    "accuraterip",
 }
 
 
@@ -385,20 +385,20 @@ class _TagReader:
                         except (TypeError, ValueError):
                             pass
 
-        # Opus RFC 7845 fallback: R128_TRACK_GAIN / R128_ALBUM_GAIN (Q7.8 integer)
+        # Opus RFC 7845 fallback: R128_TRACK_GAIN / R128_ALBUM_GAIN (Q7.8 integer at -23 LUFS -> +5 dB for -18 LUFS)
         if ext in {".opus", ".oga"}:
             if not t_gain:
                 raw_r128_t = self.get_str(lower_keys=("r128_track_gain",))
                 if raw_r128_t:
                     try:
-                        t_gain = f"{int(raw_r128_t) / 256.0:+.2f} dB"
+                        t_gain = f"{(int(raw_r128_t) / 256.0) + 5.0:+.2f} dB"
                     except ValueError:
                         pass
             if not a_gain:
                 raw_r128_a = self.get_str(lower_keys=("r128_album_gain",))
                 if raw_r128_a:
                     try:
-                        a_gain = f"{int(raw_r128_a) / 256.0:+.2f} dB"
+                        a_gain = f"{(int(raw_r128_a) / 256.0) + 5.0:+.2f} dB"
                     except ValueError:
                         pass
 

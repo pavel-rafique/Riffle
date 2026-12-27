@@ -920,9 +920,8 @@ class TrackFilterProxyModel(QSortFilterProxyModel):
             if normalize_search_str(val) == target:
                 return True
             return any(
-                normalize_search_str(tok) == target
-                for tok in val.split(";")
-                if tok.strip()
+                normalize_search_str(tok) == target.strip()
+                for tok in _split_tag_tokens(val)
             )
         if field in {"title", "album", "album_artist", "comment"}:
             val = str(getattr(track, field, "") or "").strip()

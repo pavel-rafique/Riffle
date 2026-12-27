@@ -6,7 +6,7 @@ import html
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
-from PyQt6.QtCore import QSettings, Qt, pyqtSignal
+from PyQt6.QtCore import QEventLoop, QSettings, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QCloseEvent, QColor, QImage, QKeySequence, QMouseEvent, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -665,7 +665,7 @@ class TagLookupRulesDialog(QDialog):
             return
         self.fetch_models_btn.setEnabled(False)
         self._set_test_status("Fetching available Gemini models...")
-        QApplication.processEvents()
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
         try:
             models = list_gemini_models(key)
             if not models:
@@ -696,7 +696,7 @@ class TagLookupRulesDialog(QDialog):
             return
         self.test_conn_btn.setEnabled(False)
         self._set_test_status(f"Testing {model}...")
-        QApplication.processEvents()
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
         ok, msg = test_gemini_connection(key, model, use_search=use_search)
         self.test_conn_btn.setEnabled(True)
         self._set_test_status(msg, "#1e8449" if ok else "#c0392b")
@@ -1598,6 +1598,18 @@ class TagLookupDialog(QDialog):
 
     def _finish_worker_ui(self):
         self._lookup_active = False
+        if self._worker is not None:
+            w = self._worker
+            self._worker = None
+            if not w.isRunning():
+                w.deleteLater()
+            else:
+                cleanup_qthread(
+                    w,
+                    signals=(w.progress, w.track_done, w.finished_all),
+                    timeout_ms=1000,
+                    cancel_fn=w.cancel,
+                )
         self.run_btn.setEnabled(True)
         self.re_search_btn.setEnabled(True)
         self.deep_btn.setEnabled(True)
@@ -1765,8 +1777,13 @@ class TagLookupDialog(QDialog):
         self.diff_header_lbl.setText(
             f"<b>Before → After Preview:</b> {html.escape(Path(trk.abs_path).name)}"
         )
-        if res.query and not self.query_edit.text().strip():
-            self.query_edit.setPlaceholderText(f"Custom query (auto: {res.query})")
+        if not self.query_edit.text().strip():
+            if res.query:
+                self.query_edit.setPlaceholderText(f"Custom query (auto: {res.query})")
+            else:
+                self.query_edit.setPlaceholderText(
+                    "Custom search query for active song (e.g. Artist - Title)..."
+                )
 
         if cand is not None and cand.notes:
             self.notes_lbl.setText(
@@ -1919,13 +1936,14 @@ class TagLookupDialog(QDialog):
             return
         self.fetch_art_btn.setEnabled(False)
         self.new_art_info.setText("Downloading cover preview...")
-        QApplication.processEvents()
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
         try:
             payload = fetch_cover_art_payload(cand.cover_url)
             self._cover_payloads[row] = payload
         except Exception as exc:
             QMessageBox.warning(self, "Cover Download Failed", str(exc))
-        self._render_cover_strip(row)
+        if row == self._active_row:
+            self._render_cover_strip(row)
 
     # ---- Signal Handlers ----
 
@@ -2207,7 +2225,7 @@ class TagLookupDialog(QDialog):
                 payload = self._cover_payloads.get(row)
                 if payload is None:
                     self.summary_lbl.setText(f"Downloading cover art: {Path(trk.abs_path).name}...")
-                    QApplication.processEvents()
+                    QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
                     try:
                         payload = fetch_cover_art_payload(cand.cover_url)
                         self._cover_payloads[row] = payload
@@ -2272,7 +2290,7 @@ class TagLookupDialog(QDialog):
             payload = self._cover_payloads.get(row)
             if payload is None:
                 self.summary_lbl.setText(f"Downloading cover art: {Path(trk.abs_path).name}...")
-                QApplication.processEvents()
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
                 try:
                     payload = fetch_cover_art_payload(cand.cover_url)
                     self._cover_payloads[row] = payload

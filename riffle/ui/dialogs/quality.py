@@ -878,6 +878,7 @@ class AudioQualityDialog(QDialog):
         self._populate_scope_tracks()
         self.start_btn.setFocus(Qt.FocusReason.TabFocusReason)
 
+        self._auto_start_timer = None
         should_auto = (
             bool(auto_start)
             if auto_start is not None
@@ -886,7 +887,10 @@ class AudioQualityDialog(QDialog):
         if should_auto and self._engines["ffmpeg"]:
             # Start automatically on next event loop tick so dialog renders immediately
             from PyQt6.QtCore import QTimer
-            QTimer.singleShot(40, self._start_scan)
+            self._auto_start_timer = QTimer(self)
+            self._auto_start_timer.setSingleShot(True)
+            self._auto_start_timer.timeout.connect(self._start_scan)
+            self._auto_start_timer.start(40)
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -1326,6 +1330,16 @@ class AudioQualityDialog(QDialog):
         seek_fwd_5 = QShortcut(QKeySequence("Ctrl+Shift+Right"), self)
         seek_fwd_5.activated.connect(lambda: self._seek_rel(5000))
 
+        self._search_conflicting_shortcuts = [
+            space_sc,
+            stop_sc,
+            seek_back_2,
+            seek_fwd_2,
+            seek_back_5,
+            seek_fwd_5,
+        ]
+        self.search_edit.installEventFilter(self)
+
         vol_up = QShortcut(QKeySequence("Ctrl+Up"), self)
         vol_up.activated.connect(lambda: self._adjust_vol(5))
         vol_dn = QShortcut(QKeySequence("Ctrl+Down"), self)
@@ -1366,6 +1380,17 @@ class AudioQualityDialog(QDialog):
             self._focus_start_button()
         return res
 
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "search_edit", None):
+            et = event.type()
+            if et == QEvent.Type.FocusIn:
+                for sc in getattr(self, "_search_conflicting_shortcuts", ()):
+                    sc.setEnabled(False)
+            elif et == QEvent.Type.FocusOut:
+                for sc in getattr(self, "_search_conflicting_shortcuts", ()):
+                    sc.setEnabled(True)
+        return super().eventFilter(obj, event)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if (
             event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
@@ -1381,6 +1406,8 @@ class AudioQualityDialog(QDialog):
         if getattr(self, "_closed_cleaned", False):
             return
         self._closed_cleaned = True
+        if getattr(self, "_auto_start_timer", None) is not None:
+            self._auto_start_timer.stop()
         self._play_sync_timer.stop()
         self._settings.setValue("quality/geometry", self.saveGeometry())
         self._settings.setValue("quality/main_splitter_v2", self.main_splitter.saveState())
@@ -1396,11 +1423,11 @@ class AudioQualityDialog(QDialog):
                 timeout_ms=1500,
                 cancel_fn=w.cancel,
             )
-        for sw in list(self._spec_workers):
+        for idx, sw in enumerate(list(self._spec_workers)):
             cleanup_qthread(
                 sw,
                 signals=(sw.finished_image, sw.finished),
-                timeout_ms=1000,
+                timeout_ms=600 if idx == 0 else 100,
             )
         self._spec_workers.clear()
         if self._trash_worker is not None:
@@ -1471,6 +1498,12 @@ class AudioQualityDialog(QDialog):
         self._start_scan()
 
     def _start_scan(self) -> None:
+        if (
+            self._scan_active
+            or getattr(self, "_closed_cleaned", False)
+            or (self._worker is not None and self._worker.isRunning())
+        ):
+            return
         if not self._engines["ffmpeg"]:
             QMessageBox.warning(
                 self,
@@ -1494,14 +1527,14 @@ class AudioQualityDialog(QDialog):
         for k, btn in self._filter_btns.items():
             btn.setChecked(k == "all")
 
-        # Pre-populate the table immediately with Queued rows
+        # Pre-populate the table immediately with Queued rows (keep sorting off until scan completes)
+        self._scan_tracks = list(tracks)
         self.table.setSortingEnabled(False)
         self._populating_table = True
         self.table.setRowCount(0)
         for tr in tracks:
             self._append_queued_row(tr)
         self._populating_table = False
-        self.table.setSortingEnabled(True)
 
         self.spec_widget.set_empty("Scanning audio files...")
         self.psd_widget.set_result(None)
@@ -1645,6 +1678,7 @@ class AudioQualityDialog(QDialog):
         self.start_btn.setText("Start Audit")
         self.start_btn.setIcon(ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay))
         self.progress_bar.setVisible(False)
+        self.table.setSortingEnabled(True)
 
         if cancelled:
             self._populating_table = True
@@ -1765,8 +1799,19 @@ class AudioQualityDialog(QDialog):
             for res in self._results:
                 if self._matches_filter(res):
                     self._append_result_row(res)
+            if self._scan_active and self._active_filter == "all":
+                q = self.search_edit.text().strip().lower()
+                for tr in getattr(self, "_scan_tracks", ()):
+                    if tr.abs_path in self._results_by_path or tr.abs_path in self._trashed_paths:
+                        continue
+                    if q:
+                        hay = f"{tr.title} {tr.artist} {tr.album} {tr.fmt}".lower()
+                        if q not in hay:
+                            continue
+                    self._append_queued_row(tr)
         self._populating_table = False
-        self.table.setSortingEnabled(was_sorting)
+        if not self._scan_active:
+            self.table.setSortingEnabled(was_sorting)
 
     def _append_result_row(self, res: AudioQualityResult) -> None:
         was_sorting = self.table.isSortingEnabled()
@@ -1788,14 +1833,18 @@ class AudioQualityDialog(QDialog):
 
         # Col 0: Checkbox
         chk_item = QTableWidgetItem()
-        chk_item.setFlags(
-            Qt.ItemFlag.ItemIsEnabled
-            | Qt.ItemFlag.ItemIsSelectable
-            | Qt.ItemFlag.ItemIsUserCheckable
-        )
-        chk_item.setCheckState(
-            Qt.CheckState.Checked if res.abs_path in self._checked_paths else Qt.CheckState.Unchecked
-        )
+        if res.abs_path in self._trashed_paths:
+            chk_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            chk_item.setCheckState(Qt.CheckState.Unchecked)
+        else:
+            chk_item.setFlags(
+                Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsUserCheckable
+            )
+            chk_item.setCheckState(
+                Qt.CheckState.Checked if res.abs_path in self._checked_paths else Qt.CheckState.Unchecked
+            )
         chk_item.setData(Qt.ItemDataRole.UserRole, res.abs_path)
         self.table.setItem(row, self.COL_CHECK, chk_item)
 
@@ -2086,10 +2135,13 @@ class AudioQualityDialog(QDialog):
             is_dsd=res.is_dsd,
             parent=self,
         )
+        def _on_spec_done(w=worker):
+            if w in self._spec_workers:
+                self._spec_workers.remove(w)
+            w.deleteLater()
+
         worker.finished_image.connect(self._on_spectrogram_ready)
-        worker.finished.connect(
-            lambda w=worker: self._spec_workers.remove(w) if w in self._spec_workers else None
-        )
+        worker.finished.connect(_on_spec_done)
         self._spec_workers.append(worker)
         worker.start()
 
@@ -2227,7 +2279,7 @@ class AudioQualityDialog(QDialog):
             self.play_btn.setIcon(ui_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay))
 
     def _toggle_play_stop_selected(self) -> None:
-        if self._is_selected_track_playing():
+        if self._is_selected_track_playing() or self.play_btn.text() == "Stop":
             self._stop_preview()
         else:
             self._play_selected_track()
@@ -2624,7 +2676,7 @@ class NullTestDialog(QDialog):
                     pix,
                     nyquist_hz=res.sample_rate / 2.0,
                     cutoff_hz=0.0,
-                    duration_sec=25.0,
+                    duration_sec=res.eval_duration_sec if res.eval_duration_sec > 0 else 25.0,
                     freq_scale="lin",
                     colormap="magma",
                     sample_rate=res.sample_rate,

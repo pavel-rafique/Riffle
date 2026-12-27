@@ -257,8 +257,11 @@ def _extract_pcm_window(
     start_sec: float,
     dur_sec: float,
     sample_rate: int,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> list[float]:
     """Decode a mono float32 PCM window at native (or capped) sample rate."""
+    if cancel_check is not None and cancel_check():
+        return []
     ffmpeg_bin = _find_quality_binary("ffmpeg") or "ffmpeg"
     cmd = [
         ffmpeg_bin,
@@ -281,17 +284,13 @@ def _extract_pcm_window(
         "-",
     ]
     try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=20,
-            creationflags=SUBPROCESS_FLAGS,
+        _rc, raw, _err, was_cancelled = _run_cancellable_bytes(
+            cmd, timeout_sec=20.0, cancel_check=cancel_check
         )
+        if was_cancelled:
+            return []
     except Exception:
         return []
-    raw = proc.stdout
     n = len(raw) // 4
     if n < FFT_SIZE:
         return []
@@ -307,6 +306,7 @@ def analyze_spectrum(
     sample_rate: int,
     duration: int,
     is_dsd: bool = False,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> dict[str, object]:
     """Compute Average & 95th-percentile Peak PSD and detect frequency cutoff / shelf."""
     # Cap analysis rate at 192 kHz (Nyquist 96 kHz) for DSD/DXD speed
@@ -335,7 +335,9 @@ def analyze_spectrum(
 
     spectra: list[list[float]] = []
     for off in offsets:
-        pcm = _extract_pcm_window(file_path, off, win_sec, eff_sr)
+        if cancel_check is not None and cancel_check():
+            break
+        pcm = _extract_pcm_window(file_path, off, win_sec, eff_sr, cancel_check=cancel_check)
         if len(pcm) < FFT_SIZE:
             continue
         # Sample up to 5 evenly-spaced frames from each slice
@@ -352,8 +354,10 @@ def analyze_spectrum(
             spectra.append(_fft_power_db(frame))
 
     # Fallback if track is very quiet: take first window regardless of RMS
-    if not spectra:
-        pcm = _extract_pcm_window(file_path, 0.0, min(3.0, float(dur)), eff_sr)
+    if not spectra and not (cancel_check is not None and cancel_check()):
+        pcm = _extract_pcm_window(
+            file_path, 0.0, min(3.0, float(dur)), eff_sr, cancel_check=cancel_check
+        )
         if len(pcm) >= FFT_SIZE:
             first_frame = pcm[:FFT_SIZE]
             if all(math.isfinite(x) for x in first_frame):
@@ -495,6 +499,7 @@ def analyze_effective_bit_depth(
     duration: int,
     is_lossless: bool,
     is_dsd: bool,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> tuple[int, str]:
     """Detect zero-padded LSBs in 24/32-bit lossless files (e.g. Fake 24-bit)."""
     if is_dsd:
@@ -524,18 +529,14 @@ def analyze_effective_bit_depth(
         "-",
     ]
     try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=20,
-            creationflags=SUBPROCESS_FLAGS,
+        _rc, raw, _err, was_cancelled = _run_cancellable_bytes(
+            cmd, timeout_sec=20.0, cancel_check=cancel_check
         )
+        if was_cancelled:
+            return reported_bit_depth, f"{reported_bit_depth}-bit"
     except Exception:
         return reported_bit_depth, f"{reported_bit_depth}-bit"
 
-    raw = proc.stdout
     n = len(raw) // 4
     if n < 256:
         return reported_bit_depth, f"{reported_bit_depth}-bit"
@@ -1006,7 +1007,7 @@ def analyze_mastering_and_integrity(
     if not out["total_samples"]:
         m_ns = re.search(r"Number of samples:\s*(\d+)", astats_block)
         if m_ns:
-            out["total_samples"] = int(m_ns.group(1)) // max(1, int(out["channels"]))
+            out["total_samples"] = int(m_ns.group(1))
 
     m_dc = _RE_DC_OFFSET.search(astats_block)
     if m_dc:
@@ -1307,6 +1308,12 @@ def _classify_result(res: AudioQualityResult) -> None:
     elif res.is_dsd:
         res.verdict = "DSD (OK)"
         res.summary = "DSD stream intact"
+    elif res.cutoff_hz <= 0.0 and not res.psd_freqs_hz:
+        res.verdict = "Suspect"
+        res.summary = "No spectral data (silent or unreadable)"
+        flags.append("no_spectrum")
+        details.append("No audio spectrum could be extracted — track may be completely silent or unreadable.")
+        score = min(score, 50)
     elif not res.is_lossless:
         res.verdict = "Lossy (OK)"
         res.summary = f"{res.bitrate} kbps, {cutoff_khz:.1f} kHz bandwidth"
@@ -1383,6 +1390,7 @@ def analyze_track_quality(
         sample_rate=track.sample_rate,
         duration=track.duration,
         is_dsd=is_dsd,
+        cancel_check=cancel_check,
     )
     res.nyquist_hz = float(spec["nyquist_hz"])
     res.cutoff_hz = float(spec["cutoff_hz"])
@@ -1403,6 +1411,7 @@ def analyze_track_quality(
         duration=track.duration,
         is_lossless=track.is_lossless,
         is_dsd=is_dsd,
+        cancel_check=cancel_check,
     )
     res.effective_bit_depth = eff_bits
     res.bit_depth_note = bit_note
@@ -1774,6 +1783,8 @@ class QualityScanWorker(QThread):
                         summary=str(exc),
                         details=[str(exc)],
                     )
+                if self._cancelled:
+                    break
                 done += 1
                 results.append(res)
                 self.result_ready.emit(res)
@@ -2039,6 +2050,7 @@ class NullTestResult:
     bit_identical: bool = False
     summary: str = ""
     diff_spec_png: bytes = b""
+    eval_duration_sec: float = 0.0
     error: str = ""
 
 
@@ -2200,8 +2212,12 @@ def run_null_test(path_a: str, path_b: str, sr: int = 44100) -> NullTestResult:
     corr = round(max(-1.0, min(1.0, sum_ab / denom)), 5) if denom > 1e-12 else 0.0
     offset_ms = round((best_fine_lag / sr) * 1000.0, 2)
 
-    bit_identical = diff_rms_db <= -96.0 or diff_peak_db <= -90.0
-    if bit_identical:
+    has_signal = denom > 1e-12
+    bit_identical = has_signal and (diff_rms_db <= -96.0 or diff_peak_db <= -90.0)
+    if not has_signal:
+        verdict = "Error"
+        summary = "Both files are completely silent in the evaluated window — cannot verify identity."
+    elif bit_identical:
         verdict = "Bit-Identical"
         summary = (
             f"Files null completely (RMS {diff_rms_db:.1f} dB, Peak {diff_peak_db:.1f} dB) — "
@@ -2282,6 +2298,7 @@ def run_null_test(path_a: str, path_b: str, sr: int = 44100) -> NullTestResult:
         bit_identical=bit_identical,
         summary=summary,
         diff_spec_png=diff_png,
+        eval_duration_sec=round(eval_frames / max(1, sr), 2),
     )
 
 

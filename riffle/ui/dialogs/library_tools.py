@@ -228,7 +228,10 @@ class ReplayGainDialog(QDialog):
 
         # --- Bottom buttons ---
         btn_row = QHBoxLayout()
-        has_any_rg = any(track_has_replaygain(t) for t in self.tracks)
+        has_any_rg = any(
+            track_has_replaygain(t) and Path(t.abs_path).suffix.lower() not in {".aac", ".dff"}
+            for t in self.tracks
+        )
         self.remove_btn = QPushButton("Remove Existing Tags")
         self.remove_btn.setAutoDefault(False)
         self.remove_btn.setEnabled(has_any_rg)
@@ -419,7 +422,12 @@ class ReplayGainDialog(QDialog):
         parts.append(f"Target: {int(round(self.lufs_spin.value()))} LUFS")
         parts.append("True Peak" if self.true_peak_cb.isChecked() else "Sample Peak")
         self.status_lbl.setText(" · ".join(parts))
-        self.apply_btn.setEnabled(ok_count > 0)
+        writable_ok = sum(
+            1
+            for r in self.results
+            if r.status == "OK" and Path(r.abs_path).suffix.lower() not in {".aac", ".dff"}
+        )
+        self.apply_btn.setEnabled(writable_ok > 0)
 
     def _on_scan_error(self, msg: str):
         self._cleanup_worker()
@@ -586,7 +594,7 @@ class ReplayGainDialog(QDialog):
             self.scan_worker = None
             cleanup_qthread(
                 w,
-                signals=(w.progress, w.finished_scan, w.error),
+                signals=(w.progress, w.group_scanned, w.finished_scan, w.error),
                 timeout_ms=3000,
                 cancel_fn=w.cancel,
             )
@@ -595,7 +603,7 @@ class ReplayGainDialog(QDialog):
             self.remove_worker = None
             cleanup_qthread(
                 rw,
-                signals=(rw.progress, rw.finished_all),
+                signals=(rw.progress, rw.finished_write),
                 timeout_ms=3000,
                 cancel_fn=rw.cancel,
             )
@@ -866,10 +874,22 @@ class FindDuplicatesDialog(QDialog):
         self.tree.currentItemChanged.connect(self._update_button_states)
 
         if self._undo_cb is not None:
-            QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self._undo_cb)
+            def _safe_dup_undo():
+                if (self.scan_worker and self.scan_worker.isRunning()) or (
+                    self.trash_worker and self.trash_worker.isRunning()
+                ):
+                    return
+                self._undo_cb()
+            QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(_safe_dup_undo)
         if self._redo_cb is not None:
-            QShortcut(QKeySequence("Ctrl+Y"), self).activated.connect(self._redo_cb)
-            QShortcut(QKeySequence("Ctrl+Shift+Z"), self).activated.connect(self._redo_cb)
+            def _safe_dup_redo():
+                if (self.scan_worker and self.scan_worker.isRunning()) or (
+                    self.trash_worker and self.trash_worker.isRunning()
+                ):
+                    return
+                self._redo_cb()
+            QShortcut(QKeySequence("Ctrl+Y"), self).activated.connect(_safe_dup_redo)
+            QShortcut(QKeySequence("Ctrl+Shift+Z"), self).activated.connect(_safe_dup_redo)
 
         # Matching media transport shortcuts inside Duplicate Finder
         QShortcut(QKeySequence(Qt.Key.Key_Space), self).activated.connect(
@@ -1366,6 +1386,14 @@ class FindDuplicatesDialog(QDialog):
         if not restored_set:
             return
         self._trashed_paths.difference_update(restored_set)
+        saved_map: dict[str, Track] = getattr(self, "_removed_tracks_by_path", {})
+        for rp in restored_set:
+            trk = saved_map.pop(rp, None)
+            if trk is not None:
+                if all(t.abs_path != trk.abs_path for t in self.all_tracks):
+                    self.all_tracks.append(trk)
+                if all(t.abs_path != trk.abs_path for t in self.filtered_tracks):
+                    self.filtered_tracks.append(trk)
         is_dark = QApplication.palette().color(QPalette.ColorRole.Base).lightness() < 128
         best_fg = QBrush(QColor(110, 220, 150) if is_dark else QColor(15, 118, 62))
         clear_brush = QBrush()
@@ -1405,6 +1433,11 @@ class FindDuplicatesDialog(QDialog):
         self._update_button_states()
 
     def _prune_paths_from_tree(self, removed_paths: set[str]):
+        if not hasattr(self, "_removed_tracks_by_path"):
+            self._removed_tracks_by_path = {}
+        for t in self.all_tracks:
+            if t.abs_path in removed_paths:
+                self._removed_tracks_by_path[t.abs_path] = t
         self.all_tracks = [t for t in self.all_tracks if t.abs_path not in removed_paths]
         self.filtered_tracks = [t for t in self.filtered_tracks if t.abs_path not in removed_paths]
         self.tree.blockSignals(True)
@@ -1737,10 +1770,28 @@ class FolderCleanerDialog(QDialog):
         layout.addLayout(btn_row)
 
         if self._undo_cb is not None:
-            QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self._undo_cb)
+            def _safe_clean_undo():
+                if self.root_edit.hasFocus():
+                    self.root_edit.undo()
+                    return
+                if (self.scan_worker and self.scan_worker.isRunning()) or (
+                    self.exec_worker and self.exec_worker.isRunning()
+                ):
+                    return
+                self._undo_cb()
+            QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(_safe_clean_undo)
         if self._redo_cb is not None:
-            QShortcut(QKeySequence("Ctrl+Y"), self).activated.connect(self._redo_cb)
-            QShortcut(QKeySequence("Ctrl+Shift+Z"), self).activated.connect(self._redo_cb)
+            def _safe_clean_redo():
+                if self.root_edit.hasFocus():
+                    self.root_edit.redo()
+                    return
+                if (self.scan_worker and self.scan_worker.isRunning()) or (
+                    self.exec_worker and self.exec_worker.isRunning()
+                ):
+                    return
+                self._redo_cb()
+            QShortcut(QKeySequence("Ctrl+Y"), self).activated.connect(_safe_clean_redo)
+            QShortcut(QKeySequence("Ctrl+Shift+Z"), self).activated.connect(_safe_clean_redo)
 
     def _browse_folder(self):
         start = self.root_edit.text().strip() or str(Path.home())
@@ -1764,6 +1815,7 @@ class FolderCleanerDialog(QDialog):
 
     def _on_scan_or_cancel(self):
         if self.scan_worker and self.scan_worker.isRunning():
+            self._cancelling_scan = True
             self.scan_btn.setEnabled(False)
             self.status_lbl.setText("Cancelling scan...")
             self.scan_worker.cancel()
@@ -1771,6 +1823,10 @@ class FolderCleanerDialog(QDialog):
         self.start_scan()
 
     def start_scan(self):
+        if (self.scan_worker and self.scan_worker.isRunning()) or (
+            self.exec_worker and self.exec_worker.isRunning()
+        ):
+            return
         raw_root = self.root_edit.text().strip()
         if not raw_root or not Path(raw_root).expanduser().is_dir():
             QMessageBox.information(
@@ -1787,6 +1843,7 @@ class FolderCleanerDialog(QDialog):
             )
             return
         self._save_options()
+        self._cancelling_scan = False
         self._scanned_root = Path(raw_root).expanduser()
         self.tree.clear()
         self._item_to_cand.clear()
@@ -1795,7 +1852,6 @@ class FolderCleanerDialog(QDialog):
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setVisible(True)
         self.status_lbl.setText("Scanning folders...")
-        self._update_button_states()
 
         self.scan_worker = CleanScanWorker(
             root_dir=Path(raw_root).expanduser(),
@@ -1809,6 +1865,7 @@ class FolderCleanerDialog(QDialog):
         self.scan_worker.finished_scan.connect(self._on_scan_finished)
         self.scan_worker.error.connect(self._on_scan_error)
         self.scan_worker.start()
+        self._update_button_states()
 
     def _cleanup_scan_worker(self):
         if self.scan_worker is not None:
@@ -1947,7 +2004,11 @@ class FolderCleanerDialog(QDialog):
             or (self.exec_worker and self.exec_worker.isRunning())
         )
         exec_busy = bool(self.exec_worker and self.exec_worker.isRunning())
-        self.scan_btn.setEnabled(not exec_busy)
+        self.scan_btn.setEnabled(not exec_busy and not getattr(self, "_cancelling_scan", False))
+        self.root_edit.setEnabled(not busy)
+        self.empty_cb.setEnabled(not busy)
+        self.junk_cb.setEnabled(not busy)
+        self.orphan_cb.setEnabled(not busy)
         self.select_safe_btn.setEnabled(has_items and not busy)
         self.uncheck_btn.setEnabled(bool(checked) and not busy)
         self.clean_btn.setEnabled(bool(checked) and not busy)

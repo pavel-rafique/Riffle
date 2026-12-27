@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import errno
 import hashlib
 import html as _html
 import os
@@ -368,12 +369,16 @@ class _PatternEvaluator:
 
 
 def is_absolute_pattern(pattern: str) -> bool:
-    """Returns True if pattern begins with an absolute path (/ or ~/ or drive letter)."""
+    """Returns True if pattern begins with an absolute path (/, ~/, ~\\, UNC \\\\server\\share, or drive letter)."""
     p = pattern.strip()
     if not p:
         return False
-    if p.startswith("/") or p.startswith("~/"):
+    if p.startswith("/") or p.startswith("~/") or p.startswith("~\\"):
         return True
+    if p.startswith("\\\\") or p.startswith("//"):
+        parts = [seg for seg in p.replace("\\", "/").split("/") if seg]
+        if len(parts) >= 2:
+            return True
     if len(p) >= 3 and p[0].isalpha() and p[1] == ":" and p[2] in ("/", "\\"):
         return True
     return False
@@ -408,9 +413,18 @@ def evaluate_pattern(
     raw_parts = raw_eval.split(_SEP_SENTINEL)
 
     if abs_pat:
-        if pat.startswith("~/"):
+        if pat.startswith("~/") or pat.startswith("~\\"):
             root = Path.home()
             rel_parts = raw_parts[1:]
+        elif pat.startswith("\\\\") or pat.startswith("//"):
+            unc_parts = [seg for seg in raw_parts if seg]
+            if len(unc_parts) >= 2:
+                sep = "\\" if pat.startswith("\\\\") else "//"
+                root = Path(f"{sep}{unc_parts[0]}\\{unc_parts[1]}" if pat.startswith("\\\\") else f"//{unc_parts[0]}/{unc_parts[1]}")
+                rel_parts = unc_parts[2:]
+            else:
+                root = Path("/")
+                rel_parts = raw_parts[1:]
         elif pat.startswith("/"):
             root = Path("/")
             rel_parts = raw_parts[1:]
@@ -449,6 +463,11 @@ def evaluate_pattern(
         ext_bytes = len(ext.encode("utf-8"))
         stem = _truncate_utf8_bytes(filename, max(16, _MAX_FILE_BYTES - ext_bytes))
         filename = f"{stem}{ext}"
+    elif ext and filename.lower().endswith(ext.lower()) and len(filename.encode("utf-8")) > _MAX_FILE_BYTES:
+        actual_ext = filename[-len(ext):]
+        ext_bytes = len(actual_ext.encode("utf-8"))
+        stem = _truncate_utf8_bytes(filename[:-len(ext)], max(16, _MAX_FILE_BYTES - ext_bytes))
+        filename = f"{stem}{actual_ext}"
     else:
         filename = _truncate_utf8_bytes(filename, _MAX_FILE_BYTES)
     cleaned_parts[-1] = filename
@@ -497,6 +516,11 @@ def _paths_equal_exact(a: Path, b: Path) -> bool:
     try:
         a_norm = os.path.normpath(os.path.abspath(str(a)))
         b_norm = os.path.normpath(os.path.abspath(str(b)))
+        if os.name == "nt":
+            ad, at = os.path.splitdrive(a_norm)
+            bd, bt = os.path.splitdrive(b_norm)
+            a_norm = ad.upper() + at
+            b_norm = bd.upper() + bt
         return a_norm == b_norm
     except OSError:
         return str(a) == str(b)
@@ -1027,7 +1051,7 @@ def _plan_companion_moves(items: list[OrganizePlanItem]) -> list[CompanionPlanIt
                 continue
             target = dst_dir / e.name
             target_key = os.path.normpath(os.path.abspath(str(target))).casefold()
-            if target.exists() or target_key in planned_dsts:
+            if target.exists() or target.is_symlink() or target_key in planned_dsts:
                 continue
             planned_dsts.add(target_key)
             companions.append(CompanionPlanItem(src=e, dst=target, source_dir=src_dir))
@@ -1152,7 +1176,7 @@ def safe_move_file(
             return
         except OSError as exc:
             # Fall back to verified copy-then-delete if EXDEV
-            if getattr(exc, "errno", None) != getattr(os, "EXDEV", 18):
+            if getattr(exc, "errno", None) != errno.EXDEV:
                 raise
 
     _copy_verified_and_unlink(src, dst, is_cancelled=is_cancelled)
@@ -1396,7 +1420,7 @@ class OrganizeWorker(QThread):
                     break
                 if comp.source_dir not in moved_src_dirs_ok:
                     continue
-                if not comp.src.is_file() or comp.dst.exists():
+                if not comp.src.is_file() or comp.dst.exists() or comp.dst.is_symlink():
                     continue
                 # Double-check zero audio files remain in source_dir before moving companion
                 try:

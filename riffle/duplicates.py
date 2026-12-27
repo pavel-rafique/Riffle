@@ -141,13 +141,16 @@ def find_duplicates(
     # always preferring a real non-symlink path so the real file is never trashed for a symlink.
     deduped_tracks: list[Track] = []
     seen_inodes: dict[tuple[int, int], int] = {}
+    live_sizes: dict[str, int] = {}
     for t in tracks:
         p = Path(t.abs_path)
         try:
             st = p.stat()
             inode_key = (st.st_dev, st.st_ino) if st.st_ino else None
+            live_sizes[t.abs_path] = int(st.st_size)
         except OSError:
             inode_key = None
+            live_sizes[t.abs_path] = int(t.size)
         if inode_key is None:
             deduped_tracks.append(t)
         elif inode_key not in seen_inodes:
@@ -165,11 +168,12 @@ def find_duplicates(
     groups: list[DuplicateGroup] = []
 
     if mode == "exact_sha256":
-        # Stage 1: Group by exact byte size (skip size <= 0 or unique sizes)
+        # Stage 1: Group by exact byte size (live stat size; skip size <= 0 or unique sizes)
         by_size: dict[int, list[Track]] = {}
         for t in tracks:
-            if t.size > 0:
-                by_size.setdefault(t.size, []).append(t)
+            sz = live_sizes.get(t.abs_path, t.size)
+            if sz > 0:
+                by_size.setdefault(sz, []).append(t)
         size_candidates = [items for items in by_size.values() if len(items) >= 2]
         total_stage2 = sum(len(items) for items in size_candidates)
         if total_stage2 == 0:
@@ -185,9 +189,10 @@ def find_duplicates(
                 done += 1
                 if progress_cb:
                     progress_cb(done, total_stage2, f"Fingerprinting {Path(trk.abs_path).name}...")
-                qh = _quick_head_tail_hash(Path(trk.abs_path), trk.size)
+                sz = live_sizes.get(trk.abs_path, trk.size)
+                qh = _quick_head_tail_hash(Path(trk.abs_path), sz)
                 if qh:
-                    by_quick.setdefault((trk.size, qh), []).append(trk)
+                    by_quick.setdefault((sz, qh), []).append(trk)
 
         quick_candidates = [items for items in by_quick.values() if len(items) >= 2]
         total_stage3 = sum(len(items) for items in quick_candidates)

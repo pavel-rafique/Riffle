@@ -21,7 +21,7 @@ _USER_AGENT = (
 
 _SPOTIFY_ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
 _SPOTIFY_URL_RE = re.compile(
-    r"(?:spotify\.com/(?:embed/|intl-[a-z-]+/|user/[^/\s]+/)?playlist/|spotify:playlist:)([A-Za-z0-9]{22})"
+    r"(?:spotify\.com/(?:embed/|intl-[a-z-]+/|user/[^/\s]+/)*playlist/|spotify:(?:user:[^:\s]+:)?playlist:)([A-Za-z0-9]{22})"
 )
 _SHORT_SPOTIFY_RE = re.compile(r"https?://(?:spotify\.link|spoti\.fi)/\S+", re.IGNORECASE)
 _NEXT_DATA_RE = re.compile(
@@ -352,7 +352,14 @@ def parse_spotify_csv(csv_path: Path) -> SpotifyPlaylistResult:
     """Parses Exportify / standard Spotify CSV exports into a SpotifyPlaylistResult."""
     import io
 
-    raw_text = csv_path.read_text(encoding="utf-8-sig", errors="replace")
+    raw_bytes = csv_path.read_bytes()
+    try:
+        raw_text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            raw_text = raw_bytes.decode("cp1252")
+        except UnicodeDecodeError:
+            raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
     first_line = raw_text.splitlines()[0] if raw_text.splitlines() else ""
     delim = ";" if (first_line.count(";") > first_line.count(",")) else ","
     reader = csv.DictReader(io.StringIO(raw_text, newline=""), delimiter=delim)

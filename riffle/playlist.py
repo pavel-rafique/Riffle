@@ -64,13 +64,15 @@ def format_track_path(
     clean_prefix = prefix.rstrip("/\\")
     dedup_rel = _strip_prefix_from_posix(track.rel_path, clean_prefix)
     rel_part = dedup_rel.lstrip("/").replace("/", sep)
-    if not clean_prefix and prefix in {"/", "\\"}:
+    norm_prefix = clean_prefix.replace("/", sep).replace("\\", sep)
+    if not norm_prefix and prefix in {"/", "\\"}:
         return f"{sep}{rel_part}"
-    return f"{clean_prefix}{sep}{rel_part}"
+    return f"{norm_prefix}{sep}{rel_part}"
 
 
 def _format_extinf(track: Track) -> str:
     display = f"{track.artist} - {track.title}" if track.artist else track.title
+    display = re.sub(r"[\r\n]+", " ", display).strip()
     return f"#EXTINF:{track.duration},{display}"
 
 
@@ -100,8 +102,87 @@ def _read_existing_playlist_lines(playlist_path: Path) -> tuple[list[str], str, 
     return lines, line_ending, has_extinf
 
 
+_GENERIC_MOUNT_SEGMENTS = frozenset(
+    {
+        "storage",
+        "emulated",
+        "0",
+        "sdcard",
+        "mnt",
+        "media",
+        "volumes",
+        "users",
+        "home",
+        "music",
+        "audio",
+        "library",
+        "songs",
+        "files",
+        "internal",
+        "external",
+    }
+)
+
+
+def _trim_fallback_device_prefix(
+    prefix: str,
+    library_tracks: list[Track],
+    library_root: Optional[Path] = None,
+) -> str:
+    """Trims a fallback common-directory prefix back to the true device root when all entries moved."""
+    raw = (prefix or "").strip()
+    if not raw or not library_tracks:
+        return raw
+
+    sep = "\\" if ("\\" in raw and "/" not in raw) else "/"
+    norm = _collapse_posix_slashes(raw.replace("\\", "/")).rstrip("/")
+    if not norm or norm == "/":
+        return raw
+
+    is_unc = norm.startswith("//")
+    is_abs_unix = norm.startswith("/") and not is_unc
+    body = norm[2:] if is_unc else (norm[1:] if is_abs_unix else norm)
+    segs = [s for s in body.split("/") if s]
+    if len(segs) <= 1:
+        return raw
+
+    # Start scanning after drive letter / UNC host+share / single root segment
+    start_idx = 2 if is_unc else 1
+
+    def _rejoin(kept: list[str]) -> str:
+        if not kept:
+            return raw
+        if is_unc:
+            return (sep * 2) + sep.join(kept)
+        if is_abs_unix:
+            return sep + sep.join(kept)
+        return sep.join(kept)
+
+    top_dirs = {
+        t.rel_path.replace("\\", "/").split("/", 1)[0].strip().lower()
+        for t in library_tracks
+        if "/" in t.rel_path.replace("\\", "/")
+    } - _GENERIC_MOUNT_SEGMENTS
+
+    if top_dirs:
+        for i in range(start_idx, len(segs)):
+            if segs[i].lower() in top_dirs:
+                return _rejoin(segs[:i])
+
+    if library_root is not None:
+        root_name = library_root.name.strip().lower()
+        if root_name:
+            for i in range(len(segs) - 2, start_idx - 1, -1):
+                if segs[i].lower() == root_name:
+                    return _rejoin(segs[: i + 1])
+
+    return raw
+
+
 def detect_playlist_settings(
-    playlist_path: Path, library_tracks: list[Track]
+    playlist_path: Path,
+    library_tracks: list[Track],
+    library_root: Optional[Path] = None,
 ) -> dict:
     """Inspects an existing .m3u/.m3u8 file in O(N + M) time to auto-fill settings."""
     lines, line_ending, has_extinf = _read_existing_playlist_lines(playlist_path)
@@ -150,7 +231,11 @@ def detect_playlist_settings(
                 break
 
         if not matched:
-            detected_prefix = detect_common_path_prefix(entries)
+            detected_prefix = _trim_fallback_device_prefix(
+                detect_common_path_prefix(entries),
+                library_tracks,
+                library_root=library_root,
+            )
 
     return {
         "prefix": detected_prefix,
@@ -1365,7 +1450,7 @@ def _detect_repair_path_style(
     library_root: Optional[Path],
 ) -> tuple[str, str, str, bool, bool]:
     """Detects (path_style, prefix, separator, use_crlf, has_extinf) for a playlist."""
-    settings = detect_playlist_settings(playlist_path, library_tracks)
+    settings = detect_playlist_settings(playlist_path, library_tracks, library_root=library_root)
     prefix = str(settings.get("prefix") or "").strip()
     sep = str(settings.get("separator") or "auto")
     use_crlf = bool(settings.get("use_crlf", False))
@@ -1530,7 +1615,7 @@ def analyze_playlist_repair(
                 valid_track = by_abs.get(_normalize_for_match(resolved_cand.as_posix()))
             except OSError:
                 valid_track = None
-        if valid_track is None:
+        if valid_track is None and path_style == "custom_prefix":
             bname = _basename_key(entry_norm)
             for rel_norm, cand_trk in by_name.get(bname, ()):
                 if entry_norm == rel_norm or entry_norm.endswith("/" + rel_norm):

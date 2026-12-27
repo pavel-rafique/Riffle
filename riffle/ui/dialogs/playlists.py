@@ -374,8 +374,8 @@ class PlaylistDialog(QDialog):
             self._refresh_preview()
             return
         cand = Path(raw).expanduser()
-        if self.mode == "create" and cand.suffix.lower() not in {".m3u", ".m3u8"}:
-            cand = cand.with_suffix(".m3u8")
+        if self.mode == "create" and not cand.is_dir() and cand.suffix.lower() not in {".m3u", ".m3u8"}:
+            cand = cand.with_name(cand.name + ".m3u8")
         prev_target = self.target_playlist_path
         self.target_playlist_path = cand
         if self.mode == "update" and cand.is_file() and cand != prev_target:
@@ -489,7 +489,7 @@ class PlaylistDialog(QDialog):
                 return
             playlist_path = Path(path_str)
             if playlist_path.suffix.lower() not in {".m3u", ".m3u8"}:
-                playlist_path = playlist_path.with_suffix(".m3u8")
+                playlist_path = playlist_path.with_name(playlist_path.name + ".m3u8")
             self.target_playlist_path = playlist_path
             self.target_edit.blockSignals(True)
             self.target_edit.setText(str(playlist_path))
@@ -521,11 +521,23 @@ class PlaylistDialog(QDialog):
         self.settings.setValue("last_playlist_dir", str(playlist_path.parent))
         self.settings.setValue("pl_last_update_path", str(playlist_path))
 
+        widgets_to_block = (
+            self.prefix_combo,
+            self.sep_group,
+            self.extinf_cb,
+            self.crlf_cb,
+            self.rel_to_file_cb,
+        )
+        for w in widgets_to_block:
+            w.blockSignals(True)
         try:
             self._apply_detected_playlist_settings(playlist_path)
         except Exception as exc:
             QMessageBox.warning(self, "Read Error", f"Could not inspect playlist:\n{exc}")
             return
+        finally:
+            for w in widgets_to_block:
+                w.blockSignals(False)
 
         self._refresh_preview()
 
@@ -550,18 +562,21 @@ class PlaylistDialog(QDialog):
             and self.target_playlist_path.is_file()
         ):
             preserve_existing = self.preserve_existing_cb.isChecked()
-            full_lines = build_synced_playlist_lines(
-                playlist_path=self.target_playlist_path,
-                tracks=self.selected_tracks,
-                custom_prefix=prefix,
-                separator_mode=sep_mode,
-                use_extinf=self.extinf_cb.isChecked(),
-                relative_to_dir=rel_dir,
-                preserve_existing_paths=preserve_existing,
-            )
-            # Show first 3 entries (plus newly added entry if outside top 3)
-            max_lines = 7 if self.extinf_cb.isChecked() else 4
-            self.preview_box.setPlainText("\n".join(full_lines[:max_lines]))
+            try:
+                full_lines = build_synced_playlist_lines(
+                    playlist_path=self.target_playlist_path,
+                    tracks=self.selected_tracks,
+                    custom_prefix=prefix,
+                    separator_mode=sep_mode,
+                    use_extinf=self.extinf_cb.isChecked(),
+                    relative_to_dir=rel_dir,
+                    preserve_existing_paths=preserve_existing,
+                )
+                # Show first 3 entries (plus newly added entry if outside top 3)
+                max_lines = 7 if self.extinf_cb.isChecked() else 4
+                self.preview_box.setPlainText("\n".join(full_lines[:max_lines]))
+            except Exception as exc:
+                self.preview_box.setPlainText(f"Could not read playlist: {exc}")
         else:
             sample_tracks = self.selected_tracks[:3]
             lines = []
@@ -1224,7 +1239,7 @@ class PlaylistPathEditorDialog(QDialog):
         old_prefix = self._current_old_prefix()
         new_prefix = self._current_new_prefix()
         before_bytes: Optional[bytes] = None
-        if dest_path == self.source_path and dest_path.is_file():
+        if dest_path.is_file():
             try:
                 before_bytes = dest_path.read_bytes()
             except OSError:
@@ -2075,7 +2090,15 @@ class RefreshPlaylistDialog(QDialog):
         self.progress_bar.setRange(0, max(1, total))
         self.progress_bar.setValue(min(done, max(1, total)))
 
+    def _cleanup_analysis_worker(self):
+        if self.worker is not None:
+            w = self.worker
+            self.worker = None
+            w.wait(2000)
+            w.deleteLater()
+
     def _on_analysis_ok(self, playlist_path: Path, analysis: PlaylistRepairAnalysis):
+        self._cleanup_analysis_worker()
         self.browse_btn.setEnabled(True)
         self.rescan_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
@@ -2091,9 +2114,16 @@ class RefreshPlaylistDialog(QDialog):
         self._populate_table()
 
     def _on_analysis_failed(self, err: str):
+        self._cleanup_analysis_worker()
         self.browse_btn.setEnabled(True)
         self.rescan_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
+        self.source_path = None
+        self.analysis = None
+        self.table.setRowCount(0)
+        self._row_checkboxes = {}
+        self._row_combos = {}
+        self.format_badge.setText("Format: —")
         self.summary_label.setText(f"<span style='color:#c62828;'>Error: {html.escape(err)}</span>")
         QMessageBox.critical(self, "Read Error", f"Could not analyze playlist:\n{err}")
         self._update_save_buttons()
@@ -2538,9 +2568,8 @@ class RefreshPlaylistDialog(QDialog):
             refresh_ext = self.refresh_extinf_cb.isChecked()
 
         existed = dest_path.is_file()
-        before_bytes = dest_path.read_bytes() if existed else None
-
         try:
+            before_bytes = dest_path.read_bytes() if existed else None
             stats = save_repaired_playlist(
                 source_path=self.source_path,
                 dest_path=dest_path,

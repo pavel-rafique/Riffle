@@ -10,7 +10,7 @@ from typing import Any, Callable, Optional
 
 import mutagen
 from mutagen._vorbis import VCommentDict
-from mutagen.apev2 import APEBinaryValue, APEv2
+from mutagen.apev2 import APEBinaryValue, APETextValue, APEv2
 from mutagen.asf import ASF
 from mutagen.flac import FLAC, Picture
 from mutagen.id3 import (
@@ -450,7 +450,9 @@ def _apply_id3_changes(tags: ID3, changes: dict[str, str]):
                 tags.add(TXXX(encoding=3, desc=txxx_desc, text=[val]))
 
 
-def _apply_vorbis_or_ape_changes(tags: Any, changes: dict[str, str], is_ape: bool = False):
+def _apply_vorbis_or_ape_changes(
+    tags: Any, changes: dict[str, str], is_ape: bool = False, is_opus: bool = False
+):
     def _clear_keys(names_lower: set[str]) -> list[str]:
         removed_vals: list[str] = []
         for existing_k in list(tags.keys()):
@@ -564,7 +566,20 @@ def _apply_vorbis_or_ape_changes(tags: Any, changes: dict[str, str], is_ape: boo
     for field_key, (canon, aliases) in rg_vorbis_map.items():
         if field_key in changes:
             val = changes[field_key].strip()
-            _set_field(canon, aliases, [val] if val else [])
+            if is_opus and field_key in {"rg_track_gain", "rg_album_gain"}:
+                r128_key = "R128_TRACK_GAIN" if field_key == "rg_track_gain" else "R128_ALBUM_GAIN"
+                if not val:
+                    _set_field(r128_key, aliases, [])
+                else:
+                    m_db = re.search(r"([+-]?\d+(?:\.\d+)?)", val)
+                    if m_db:
+                        gain_db = float(m_db.group(1))
+                        q78 = max(-32768, min(32767, int(round((gain_db - 5.0) * 256.0))))
+                        _set_field(r128_key, aliases, [str(q78)])
+                    else:
+                        _set_field(canon, aliases, [val])
+            else:
+                _set_field(canon, aliases, [val] if val else [])
 
 
 def _apply_mp4_changes(tags: MP4Tags, changes: dict[str, str]):
@@ -731,7 +746,8 @@ def _apply_tag_changes_to_audio(audio: Any, changes: dict[str, str]):
     elif isinstance(audio, MP4) or isinstance(tags, MP4Tags):
         _apply_mp4_changes(tags, changes)
     elif isinstance(tags, VCommentDict):
-        _apply_vorbis_or_ape_changes(tags, changes, is_ape=False)
+        is_opus = type(audio).__name__ == "OggOpus"
+        _apply_vorbis_or_ape_changes(tags, changes, is_ape=False, is_opus=is_opus)
     elif isinstance(tags, APEv2):
         _apply_vorbis_or_ape_changes(tags, changes, is_ape=True)
     elif isinstance(audio, ASF):
@@ -858,7 +874,11 @@ def _atomic_mutate_track(
     tmp_path = Path(tmp_name)
 
     try:
-        shutil.copy2(target, tmp_path)
+        shutil.copyfile(target, tmp_path)
+        try:
+            shutil.copystat(target, tmp_path)
+        except OSError:
+            pass
         audio = mutagen.File(str(tmp_path), easy=False)
         if audio is None:
             raise ValueError(f"Could not reopen temporary audio copy: {target.name}")
@@ -868,7 +888,10 @@ def _atomic_mutate_track(
 
         with open(tmp_path, "rb+") as fh:
             os.fsync(fh.fileno())
-        os.chmod(tmp_path, orig_stat.st_mode)
+        try:
+            os.chmod(tmp_path, orig_stat.st_mode)
+        except OSError:
+            pass
 
         # Post-write integrity verification before touching original path
         if not tmp_path.is_file() or tmp_path.stat().st_size <= 0:
@@ -1363,7 +1386,11 @@ def read_all_track_tags(file_path: str | Path) -> tuple[str, str, list[RawTagEnt
                     )
                 )
                 continue
-            val_str = "; ".join(str(v) for v in val) if isinstance(val, (list, tuple)) else str(val)
+            val_str = (
+                "; ".join(str(v) for v in val)
+                if isinstance(val, (list, tuple, APETextValue))
+                else str(val)
+            )
             entries.append(
                 RawTagEntry(
                     key=str(k),
@@ -1612,7 +1639,7 @@ def _apply_raw_tag_changes_to_audio(
                 continue
             if k.startswith("TXXX:"):
                 desc = k.split(":", 1)[1]
-                vals = _split_multi(v) if ";" in v else [v]
+                vals = _split_multi(v) if ("\n" not in v and ";" in v) else [v]
                 if vals:
                     tags[k] = TXXX(encoding=3, desc=desc, text=vals)
                 elif k in tags:
@@ -1653,9 +1680,16 @@ def _apply_raw_tag_changes_to_audio(
                 fid = k.split(":", 1)[0].upper()
                 cls = ID3Frames.get(fid)
                 if cls is not None and issubclass(cls, ID3TextFrame):
-                    vals = _split_multi(v) if (";" in v and fid not in {"TDRC", "TDOR", "TRCK", "TPOS"}) else [v]
+                    vals = _split_multi(v) if ("\n" not in v and ";" in v and fid not in {"TDRC", "TDOR", "TRCK", "TPOS"}) else [v]
                     if vals:
-                        tags[fid] = cls(encoding=3, text=vals)
+                        frame_obj = cls(encoding=3, text=vals)
+                        if fid in {"TDRC", "TDOR"}:
+                            parsed = str(frame_obj.text[0]).strip() if frame_obj.text else ""
+                            if not parsed:
+                                raise ValueError(
+                                    f"Invalid ID3 date for {fid}: '{v}' (expected YYYY or YYYY-MM-DD)"
+                                )
+                        tags[fid] = frame_obj
                     elif fid in tags:
                         del tags[fid]
                 else:

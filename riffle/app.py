@@ -1926,6 +1926,31 @@ class MainWindow(QMainWindow):
                     event.ignore()
                     return
 
+        write_workers = [
+            w
+            for w in (
+                self.trash_worker,
+                self.meta_worker,
+                self.organize_worker,
+                self._undo_organize_worker,
+                self._undo_copy_worker,
+                self._undo_meta_worker,
+            )
+            if w is not None and w.isRunning()
+        ]
+        if write_workers:
+            ans = QMessageBox.question(
+                self,
+                "Operation in Progress",
+                "A file or tag write operation is still running.\n\n"
+                "Cancel it and wait for it to finish cleanly before closing?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
         self._pending_undo_ops.clear()
         self._save_ui_state()
         self.player_bar.shutdown()
@@ -1942,7 +1967,7 @@ class MainWindow(QMainWindow):
             if worker is not None and worker.isRunning():
                 if hasattr(worker, "cancel"):
                     worker.cancel()
-                if not worker.wait(4000):
+                if not worker.wait(10000):
                     worker.setParent(None)
                     worker.finished.connect(worker.deleteLater)
         super().closeEvent(event)
@@ -3779,13 +3804,13 @@ class MainWindow(QMainWindow):
             and len(sel) > 1
             and any(t.abs_path == target.abs_path for t in sel)
         ):
-            val_disp = f'"{new_value}"' if new_value else "(clear / empty)"
+            val_disp = f'"{html.escape(new_value)}"' if new_value else "(clear / empty)"
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Question)
             box.setWindowTitle(f"Edit {col_label}")
             box.setText(
                 f"You have <b>{len(sel)}</b> songs selected.\n\n"
-                f"Apply <b>{col_label} = {val_disp}</b> to all {len(sel)} selected songs, "
+                f"Apply <b>{html.escape(col_label)} = {val_disp}</b> to all {len(sel)} selected songs, "
                 "or only the edited song?"
             )
             btn_all = box.addButton(
@@ -3847,7 +3872,7 @@ class MainWindow(QMainWindow):
             ans = QMessageBox.question(
                 self,
                 "Embed Cover Artwork",
-                f"Embed {source_label} ({payload.width}×{payload.height} {payload.format_label}) "
+                f"Embed {html.escape(source_label)} ({payload.width}×{payload.height} {payload.format_label}) "
                 f"into all <b>{len(tracks)}</b> selected songs?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
@@ -4121,6 +4146,8 @@ class MainWindow(QMainWindow):
         if not trashed_paths:
             return
         removed = set(trashed_paths)
+        crate_before = self.crate_panel.tracks()
+        crate_affected = any(t.abs_path in removed for t in crate_before)
         self.proxy.unpin_paths(removed)
         self.model.mark_trashed_paths(removed)
         self.crate_panel.remove_by_paths(removed)
@@ -4132,6 +4159,7 @@ class MainWindow(QMainWindow):
                     trashed_pairs=list(trashed_pairs),
                     prune_empty=bool(prune_empty),
                     protected_roots=list(protected_roots or []),
+                    crate_before=crate_before if crate_affected else None,
                 )
             )
         self.table.viewport().update()
@@ -4174,6 +4202,8 @@ class MainWindow(QMainWindow):
         if not trashed_paths:
             return
         removed = set(trashed_paths)
+        crate_before = self.crate_panel.tracks()
+        crate_affected = any(t.abs_path in removed for t in crate_before)
         self.proxy.unpin_paths(removed)
         self.model.mark_trashed_paths(removed)
         self.crate_panel.remove_by_paths(removed)
@@ -4185,6 +4215,7 @@ class MainWindow(QMainWindow):
                     trashed_pairs=list(trashed_pairs),
                     prune_empty=bool(prune_empty),
                     protected_roots=list(protected_roots or []),
+                    crate_before=crate_before if crate_affected else None,
                 )
             )
         self.table.viewport().update()
@@ -4308,6 +4339,11 @@ class MainWindow(QMainWindow):
             self.open_tag_lookup_dialog()
 
     def open_tag_lookup_dialog(self, focus_field: Optional[str] = None):
+        if self._is_undo_worker_busy():
+            self.statusBar().showMessage(
+                "Wait for the current background operation to finish first.", 3500
+            )
+            return
         tracks = self.selected_tracks()
         if not tracks:
             cur = self.current_or_first_selected_track()
@@ -4762,7 +4798,14 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Cleared session edit markings.", 2500)
 
     def clear_scan(self):
-        if self.scan_worker and self.scan_worker.isRunning():
+        if self._is_undo_worker_busy():
+            self.statusBar().showMessage(
+                "Wait for the current file/tag operation to finish before clearing.", 3500
+            )
+            return
+        if (self.scan_worker and self.scan_worker.isRunning()) or (
+            self.drop_worker and self.drop_worker.isRunning()
+        ):
             self.cancel_scan()
         before = list(self.model.all_tracks())
         before_trashed = set(self.model._trashed_paths)
@@ -4796,6 +4839,11 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Cleared scanned track list (The Crate was kept).", 3000)
 
     def remove_selected_from_list(self):
+        if self._is_undo_worker_busy():
+            self.statusBar().showMessage(
+                "Wait for the current file/tag operation to finish first.", 3500
+            )
+            return
         if self.table.state() == QAbstractItemView.State.EditingState:
             return
         tracks = self.selected_tracks(include_trashed=True)
@@ -4980,6 +5028,21 @@ class MainWindow(QMainWindow):
         if not cleaned:
             return False
 
+        # Skip no-op paste if every target track already has this exact value
+        target_trk = self.model.track_at(src_idx.row())
+        if target_trk is not None:
+            sel = self.selected_tracks()
+            check_tracks = (
+                sel
+                if (len(sel) > 1 and any(t.abs_path == target_trk.abs_path for t in sel))
+                else [target_trk]
+            )
+            if all(
+                TrackTableModel._field_value_for_track(t, field_name) == cleaned
+                for t in check_tracks
+            ):
+                return False
+
         col_label = TrackTableModel.COLUMNS[col]
         self._on_tag_edit_requested(src_idx.row(), col_label, field_name, cleaned)
         return True
@@ -5015,6 +5078,10 @@ class MainWindow(QMainWindow):
         if isinstance(action, CrateSnapshotAction):
             target = action.before if is_undo else action.after
             self.crate_panel.set_tracks_snapshot(target)
+            if action.track_playlist_path:
+                self._set_loaded_crate_playlist(
+                    action.before_playlist_path if is_undo else action.after_playlist_path
+                )
             self.statusBar().showMessage(f"{verb}: {action.label}", 3500)
             self._refresh_undo_buttons()
             self._drain_pending_undo_ops()
@@ -5111,6 +5178,16 @@ class MainWindow(QMainWindow):
                         errs.append(f"{Path(orig_p).name}: {exc}")
                 if restored_paths:
                     self.model.unmark_trashed_paths(restored_paths)
+                    if action.crate_before:
+                        cur_crate = self.crate_panel.tracks()
+                        cur_crate_paths = {t.abs_path for t in cur_crate}
+                        to_readd = [
+                            t
+                            for t in action.crate_before
+                            if t.abs_path in restored_paths and t.abs_path not in cur_crate_paths
+                        ]
+                        if to_readd:
+                            self.crate_panel.set_tracks_snapshot(cur_crate + to_readd)
                     dup_dlg = getattr(self, "_active_dup_dlg", None)
                     if dup_dlg is not None:
                         dup_dlg.unmark_paths_restored_in_tree(restored_paths)
@@ -5327,15 +5404,18 @@ class MainWindow(QMainWindow):
             trk = tracks_by_path.get(action.abs_path)
             if trk is not None:
                 self._release_player_if_affected([trk])
-                self._undo_meta_before_tags = {
-                    action.abs_path: {
-                        fn: TrackTableModel._field_value_for_track(trk, fn)
-                        for fn in (
-                            *TrackTableModel.COLUMN_TO_TAG_FIELD.values(),
-                            *TrackTableModel.RG_COLUMN_TO_FIELD.values(),
-                        )
+                if action.before_core_tags:
+                    self._undo_meta_before_tags = {action.abs_path: dict(action.before_core_tags)}
+                else:
+                    self._undo_meta_before_tags = {
+                        action.abs_path: {
+                            fn: TrackTableModel._field_value_for_track(trk, fn)
+                            for fn in (
+                                *TrackTableModel.COLUMN_TO_TAG_FIELD.values(),
+                                *TrackTableModel.RG_COLUMN_TO_FIELD.values(),
+                            )
+                        }
                     }
-                }
             else:
                 self._undo_meta_before_tags = None
             self._undo_meta_label = f"{verb}: {action.label}"
@@ -5550,6 +5630,7 @@ class MainWindow(QMainWindow):
 
         if replace:
             self.crate_panel.set_tracks_snapshot(tracks)
+            self._last_crate_load_replaced = True
             self._record_undo(
                 CrateSnapshotAction(
                     label=f"Load '{source_label}' into Crate",
@@ -5558,6 +5639,7 @@ class MainWindow(QMainWindow):
                 )
             )
             return len(tracks), 0
+        self._last_crate_load_replaced = False
         return self.crate_panel.add_tracks(
             tracks,
             undo_label=f"Load '{source_label}' into Crate",
@@ -5588,13 +5670,21 @@ class MainWindow(QMainWindow):
             return
 
         was_empty = self.crate_panel.count() == 0
+        prev_pl_path = self._loaded_crate_playlist_path
         added, skipped = self._load_tracks_into_crate_with_prompt(
             loaded_tracks, pl_path.name, preserve_duplicates_if_empty=True
         )
         if added == 0 and skipped == 0:
             return
-        if was_empty or self.crate_panel.count() == len(loaded_tracks):
+        if was_empty or getattr(self, "_last_crate_load_replaced", False):
             self._set_loaded_crate_playlist(pl_path)
+            if self.undo_manager._undo_stack and isinstance(
+                self.undo_manager._undo_stack[-1], CrateSnapshotAction
+            ):
+                act = self.undo_manager._undo_stack[-1]
+                act.before_playlist_path = prev_pl_path
+                act.after_playlist_path = pl_path
+                act.track_playlist_path = True
         parts = [f"Loaded {added} song(s) into Crate"]
         if disk_n:
             parts.append(f"{disk_n} read from disk")
@@ -5701,6 +5791,13 @@ class MainWindow(QMainWindow):
             fallback_root=fallback_root,
         )
         self.crate_panel.apply_moved_paths(moved_pairs, lib_path)
+        if moved_lookup and self._isolate_field == "paths" and self._isolate_value:
+            remapped_iso = [
+                moved_lookup.get(line.strip(), line.strip())
+                for line in self._isolate_value.splitlines()
+                if line.strip()
+            ]
+            self._isolate_value = "\n".join(sorted(set(remapped_iso)))
         if moved_lookup and self._pending_path_sync:
             org_pat = self.settings.value("organize_pattern", "", type=str).strip() or (
                 self._inferred_sync_pattern or ""
@@ -5871,7 +5968,11 @@ class MainWindow(QMainWindow):
             return
         if isinstance(track, Track):
             target = track
-        elif self._last_active_list == "crate" and self._selected_crate_track() is not None:
+        elif (
+            self._last_active_list == "crate"
+            and self.crate_panel.isVisible()
+            and self._selected_crate_track() is not None
+        ):
             target = self._selected_crate_track()
         else:
             target = self.current_or_first_selected_track()
@@ -5881,7 +5982,7 @@ class MainWindow(QMainWindow):
             )
             return
         lib_path = Path(self.library_root) if self.library_root else None
-        if self._last_active_list == "crate" and track is None:
+        if self._last_active_list == "crate" and self.crate_panel.isVisible() and track is None:
             nav_tracks = self.crate_panel.tracks() or [target]
         else:
             sel = self.selected_tracks()
@@ -5927,6 +6028,7 @@ class MainWindow(QMainWindow):
             if old_v != new_v:
                 core_before[field_name] = old_v
         if core_before:
+            action.before_core_tags = dict(core_before)
             self.model.record_session_tag_edits(
                 {old_track.abs_path: core_before}, [(old_track.abs_path, updated_track)]
             )
@@ -6670,6 +6772,9 @@ class MainWindow(QMainWindow):
         protected = [Path(self.library_root)] if self.library_root else []
         pruned_dirs: list[Path] = []
         if trashed_paths:
+            removed_set = set(trashed_paths)
+            crate_before = self.crate_panel.tracks()
+            crate_affected = any(t.abs_path in removed_set for t in crate_before)
             self._on_tracks_trashed(trashed_paths)
             if prune_empty:
                 pruned_dirs = prune_empty_dirs(
@@ -6683,6 +6788,7 @@ class MainWindow(QMainWindow):
                         trashed_pairs=trashed_pairs,
                         prune_empty=prune_empty,
                         protected_roots=[str(p) for p in protected],
+                        crate_before=crate_before if crate_affected else None,
                     )
                 )
 
@@ -7038,8 +7144,8 @@ def main():
         window.setWindowIcon(icon)
     app.aboutToQuit.connect(window._save_ui_state)
 
-    # Allow clean Ctrl+C exit from terminal while still flushing UI settings
-    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    # Allow clean Ctrl+C exit from terminal while flushing UI settings & stopping workers
+    signal.signal(signal.SIGINT, lambda *_: window.close())
     sig_timer = QTimer()
     sig_timer.start(400)
     sig_timer.timeout.connect(lambda: None)

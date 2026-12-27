@@ -225,13 +225,10 @@ def scan_for_junk_and_empty(
     # Determine which directories are empty or orphan (top-down so nested empty/orphan collapse under parent)
     empty_candidates: list[CleanCandidate] = []
     orphan_candidates: list[CleanCandidate] = []
-    covered_roots: list[Path] = []
+    covered_roots: set[Path] = set()
 
     def _is_under_covered(p: Path) -> bool:
-        for cr in covered_roots:
-            if is_inside_folder(p, cr):
-                return True
-        return False
+        return p in covered_roots or any(parent in covered_roots for parent in p.parents)
 
     for cur, _subdirs, _files, _had_skipped in visited_order:
         if cancel_check():
@@ -255,7 +252,7 @@ def scan_for_junk_and_empty(
                         default_checked=True,
                     )
                 )
-                covered_roots.append(cur)
+                covered_roots.add(cur)
         elif st["has_non_junk_file"]:
             if include_orphan:
                 preview = ", ".join(st["sample_files"][:3])
@@ -270,15 +267,15 @@ def scan_for_junk_and_empty(
                         default_checked=False,
                     )
                 )
-                covered_roots.append(cur)
+                covered_roots.add(cur)
 
     # Filter out OS junk files that already live inside a flagged orphan_dir
     if orphan_candidates and os_junk_candidates:
-        orphan_paths = [c.path for c in orphan_candidates]
+        orphan_paths = {c.path for c in orphan_candidates}
         os_junk_candidates = [
             c
             for c in os_junk_candidates
-            if not any(is_inside_folder(c.path, op) for op in orphan_paths)
+            if not any(parent in orphan_paths for parent in c.path.parents)
         ]
 
     empty_candidates.sort(key=lambda c: str(c.path).casefold())
@@ -412,8 +409,43 @@ class CleanExecuteWorker(QThread):
                 else:
                     self._remove_empty_tree(p, removed_empty_dirs, errors)
                     prune_parents.append(p.parent)
+            elif cand.category == "orphan_dir":
+                # Re-verify orphan_dir is not a symlink and still contains zero audio files/symlinks/hidden dirs
+                if p.is_symlink() or not p.is_dir():
+                    continue
+                still_orphan = True
+
+                def _on_orphan_err(_exc):
+                    nonlocal still_orphan
+                    still_orphan = False
+
+                try:
+                    for _r, _ds, _fs in os.walk(p, followlinks=False, onerror=_on_orphan_err):
+                        if not still_orphan:
+                            break
+                        if any(d.startswith(".") or (Path(_r) / d).is_symlink() for d in _ds):
+                            still_orphan = False
+                            break
+                        for _fn in _fs:
+                            _fp = Path(_r) / _fn
+                            if _fp.is_symlink() or _fp.suffix.lower() in SUPPORTED_EXTENSIONS:
+                                still_orphan = False
+                                break
+                        if not still_orphan:
+                            break
+                except OSError:
+                    still_orphan = False
+                if not still_orphan:
+                    errors.append(f"{p.name}: Skipped (folder now contains audio, hidden dirs, or symlinks)")
+                    continue
+                ok, trash_loc = move_path_to_trash(p)
+                if ok:
+                    trashed_pairs.append((str(p), trash_loc or ""))
+                    prune_parents.append(p.parent)
+                else:
+                    errors.append(f"{p.name}: System Trash rejected item")
             else:
-                # os_junk file or orphan_dir -> always move to OS System Trash
+                # os_junk file -> always move to OS System Trash
                 ok, trash_loc = move_path_to_trash(p)
                 if ok:
                     trashed_pairs.append((str(p), trash_loc or ""))

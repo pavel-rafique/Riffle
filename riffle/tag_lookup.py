@@ -22,6 +22,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -344,7 +345,9 @@ _GENERIC_ARTIST_RE = re.compile(
 
 _LAST_MB_CALL_TS: float = 0.0
 _MB_RATE_LOCK = threading.Lock()
-_COVER_ART_CACHE: dict[str, ArtworkPayload] = {}
+_COVER_ART_CACHE: OrderedDict[str, ArtworkPayload] = OrderedDict()
+_COVER_ART_LOCK = threading.Lock()
+_COVER_ART_CACHE_MAX = 96
 
 
 # ---------------------------------------------------------------------------
@@ -989,11 +992,10 @@ def normalize_candidate_for_riffle(
 
     if is_ost:
         ost_composers = album_composers or composers
-        is_multi_ost = bool(
-            cand.is_multi_composer_ost is True
-            or len(album_composers) > 1
-            or len(composers) > 1
-        )
+        if cand.is_multi_composer_ost is not None:
+            is_multi_ost = bool(cand.is_multi_composer_ost)
+        else:
+            is_multi_ost = bool(len(album_composers) > 1 or len(composers) > 1)
         if is_multi_ost:
             if rules.ost_multi_album_artist == "various_artists":
                 final_aa = "Various Artists"
@@ -1005,15 +1007,23 @@ def normalize_candidate_for_riffle(
                 final_aa = ost_composers[0] if ost_composers else (source_aa or "Various Artists")
             else:
                 final_aa = source_aa or "Various Artists"
-        elif len(ost_composers) == 1:
+        elif len(ost_composers) >= 1:
             if rules.ost_single_album_artist == "composer":
-                final_aa = ost_composers[0]
+                final_aa = (
+                    ost_composers[0]
+                    if len(ost_composers) == 1
+                    else _format_joint_aa(ost_composers)
+                )
             elif rules.ost_single_album_artist == "various_artists":
                 final_aa = "Various Artists"
             elif rules.ost_single_album_artist == "lead_artist":
                 final_aa = final_artists[0] if final_artists else ost_composers[0]
             else:
-                final_aa = source_aa or ost_composers[0]
+                final_aa = source_aa or (
+                    ost_composers[0]
+                    if len(ost_composers) == 1
+                    else _format_joint_aa(ost_composers)
+                )
         else:
             # OST without known composer
             if source_aa_parts and source_aa_parts[0].lower() != "various artists":
@@ -1244,17 +1254,24 @@ def _mb_rate_limit():
 
 
 def fetch_cover_art_payload(cover_url: str) -> Optional[ArtworkPayload]:
-    """Downloads and validates a cover art URL (cached in memory per URL)."""
+    """Downloads and validates a cover art URL (bounded LRU cache in memory per URL)."""
     url = (cover_url or "").strip()
     if not url:
         return None
-    if url in _COVER_ART_CACHE:
-        return _COVER_ART_CACHE[url]
+    with _COVER_ART_LOCK:
+        cached = _COVER_ART_CACHE.get(url)
+        if cached is not None:
+            _COVER_ART_CACHE.move_to_end(url)
+            return cached
     raw = _http_get_bytes(url, timeout=15.0)
     if not raw:
         return None
     payload = prepare_artwork_payload_from_bytes(raw, source_name="online cover")
-    _COVER_ART_CACHE[url] = payload
+    with _COVER_ART_LOCK:
+        _COVER_ART_CACHE[url] = payload
+        _COVER_ART_CACHE.move_to_end(url)
+        while len(_COVER_ART_CACHE) > _COVER_ART_CACHE_MAX:
+            _COVER_ART_CACHE.popitem(last=False)
     return payload
 
 
@@ -1398,8 +1415,19 @@ def parse_musicbrainz_recordings(
                 best_rel = rel
                 best_rel_rank = rank
 
-        earliest_orig = min((d for d in album_orig_dates if d), default="") or min(
-            (d for d in other_orig_dates if d), default=""
+        def _mb_date_sort_key(d: str) -> tuple[int, int, int, int]:
+            m = re.match(r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?", d.strip())
+            if not m:
+                return (9999, 99, 99, 9)
+            yr = int(m.group(1))
+            mo = int(m.group(2)) if m.group(2) else 99
+            dy = int(m.group(3)) if m.group(3) else 99
+            # Prefer full YYYY-MM-DD (specificity=0) over YYYY-MM (1) over YYYY (2) within the same year
+            spec = 0 if m.group(3) else (1 if m.group(2) else 2)
+            return (yr, spec, mo, dy)
+
+        earliest_orig = min((d for d in album_orig_dates if d), key=_mb_date_sort_key, default="") or min(
+            (d for d in other_orig_dates if d), key=_mb_date_sort_key, default=""
         )
         rel_title = ""
         rel_date = ""
@@ -1421,8 +1449,9 @@ def parse_musicbrainz_recordings(
             rel_id = str(best_rel.get("id") or "")
             rg = best_rel.get("release-group") or {}
             rg_id = str(rg.get("id") or "")
-            if rg.get("first-release-date"):
-                earliest_orig = str(rg.get("first-release-date")).strip()
+            rg_frd = str(rg.get("first-release-date") or "").strip()
+            if rg_frd and (not earliest_orig or _mb_date_sort_key(rg_frd) < _mb_date_sort_key(earliest_orig)):
+                earliest_orig = rg_frd
             aa_list = _parse_mb_artist_credit(best_rel.get("artist-credit"))
             if aa_list:
                 rel_aa = _natural_join(aa_list) if len(aa_list) <= 3 else "Various Artists"
@@ -1453,10 +1482,18 @@ def parse_musicbrainz_recordings(
                         pass
                 tracks_m = m0.get("track") or []
                 if tracks_m and isinstance(tracks_m[0], dict):
-                    try:
-                        trk_num = int(tracks_m[0].get("number") or tracks_m[0].get("position") or 0) or None
-                    except (TypeError, ValueError):
-                        pass
+                    raw_num = tracks_m[0].get("number")
+                    raw_pos = tracks_m[0].get("position")
+                    for cand_n in (raw_num, raw_pos):
+                        if cand_n is None or str(cand_n).strip() == "":
+                            continue
+                        try:
+                            parsed_n = int(str(cand_n).strip())
+                            if parsed_n > 0:
+                                trk_num = parsed_n
+                                break
+                        except (TypeError, ValueError):
+                            continue
 
         cover_url = f"https://coverartarchive.org/release/{rel_id}/front-500" if rel_id else ""
         cand = LookupCandidate(
@@ -1795,7 +1832,7 @@ def _call_gemini_single_attempt(
 ) -> tuple[str, list[str]]:
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{urllib.parse.quote(model, safe='')}:generateContent?key={urllib.parse.quote(api_key, safe='')}"
+        f"{urllib.parse.quote(model, safe='')}:generateContent"
     )
     body: dict[str, Any] = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -1809,7 +1846,7 @@ def _call_gemini_single_attempt(
     if use_search:
         body["tools"] = [{"google_search": {}}]
 
-    resp = _http_post_json(url, body, timeout=timeout)
+    resp = _http_post_json(url, body, headers={"x-goog-api-key": api_key}, timeout=timeout)
     cands = resp.get("candidates") or []
     if not cands:
         raise RuntimeError("Gemini returned no candidates.")
@@ -1929,8 +1966,8 @@ def _call_gemini_api(
                     # 4. 404 Model not found -> try next fallback model
                     if exc.code == 404:
                         break
-                    # 5. Auth / permission errors (401/403) won't be fixed by fallback models
-                    if exc.code in {401, 403}:
+                    # 5. Auth / permission / invalid API key errors won't be fixed by fallback models
+                    if exc.code in {401, 403} or (exc.code == 400 and "api key" in msg.lower()):
                         raise RuntimeError(last_err) from exc
                     break
             else:
@@ -1950,12 +1987,9 @@ def list_gemini_models(api_key: str, timeout: float = 15.0) -> list[str]:
     key = (api_key or "").strip()
     if not key:
         raise ValueError("Enter a Gemini API key first to fetch live models.")
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models"
-        f"?key={urllib.parse.quote(key, safe='')}&pageSize=100"
-    )
+    url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100"
     try:
-        data = _http_get_json(url, timeout=timeout)
+        data = _http_get_json(url, headers={"x-goog-api-key": key}, timeout=timeout)
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
@@ -2224,6 +2258,7 @@ def search_gemini_batch(
         return {}
 
     out: dict[str, LookupCandidate] = {}
+    cover_cache: dict[tuple[str, str], str] = {}
     for pos, item in enumerate(items):
         if not isinstance(item, dict):
             continue
@@ -2233,7 +2268,33 @@ def search_gemini_batch(
         except (TypeError, ValueError):
             t_idx = pos
         if 0 <= t_idx < len(tracks):
-            out[tracks[t_idx].abs_path] = _gemini_dict_to_candidate(item, sources=sources)
+            trk = tracks[t_idx]
+            cand = _gemini_dict_to_candidate(item, sources=sources)
+            if (
+                not cand.cover_url
+                and rules.cover_art_policy != "never"
+                and cand.title
+                and not (cancel_check and cancel_check())
+            ):
+                primary_art = cand.artists[0] if cand.artists else cand.album_artist
+                ck = ((cand.album or cand.title).strip().lower(), primary_art.strip().lower())
+                if ck in cover_cache:
+                    cand.cover_url = cover_cache[ck]
+                else:
+                    try:
+                        it_hits = search_itunes(
+                            cand.title,
+                            primary_art,
+                            cand.album,
+                            duration_sec=trk.duration,
+                            limit=3,
+                        )
+                        if it_hits and it_hits[0].cover_url and it_hits[0].score >= 60.0:
+                            cand.cover_url = it_hits[0].cover_url
+                    except Exception:
+                        pass
+                    cover_cache[ck] = cand.cover_url
+            out[trk.abs_path] = cand
     return out
 
 
@@ -2466,10 +2527,29 @@ def lookup_single_track(
             (c for c in sorted(all_cands, key=lambda x: x.score, reverse=True) if c.source in {"iTunes", "Deezer"}),
             None,
         )
+        def _artists_compatible_for_merge(c1: LookupCandidate, c2: LookupCandidate) -> bool:
+            a1 = " ".join(c1.artists) or c1.album_artist
+            a2 = " ".join(c2.artists) or c2.album_artist
+            if not a1.strip() or not a2.strip():
+                return True
+            # If either side uses non-Latin script (e.g. Japanese/Bengali vs Romanized), don't block merge
+            if any(ord(ch) > 0x024F for ch in a1) or any(ord(ch) > 0x024F for ch in a2):
+                return True
+            if _text_similarity(a1, a2) >= 0.40:
+                return True
+            def _norm_tokens(s: str) -> set[str]:
+                folded = "".join(
+                    ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch)
+                ).lower()
+                return set(re.findall(r"[a-z0-9]{2,}", folded))
+
+            return bool(_norm_tokens(a1) & _norm_tokens(a2))
+
         if (
             mb_best is not None
             and it_dz_best is not None
             and _text_similarity(mb_best.title, it_dz_best.title) >= 0.78
+            and _artists_compatible_for_merge(mb_best, it_dz_best)
         ):
             merged = _merge_candidates(
                 mb_best,
@@ -2504,7 +2584,11 @@ def lookup_single_track(
                     )
                     if gem_cands:
                         g0 = gem_cands[0]
-                        if top is not None and _text_similarity(g0.title, top.title) >= 0.70:
+                        if (
+                            top is not None
+                            and _text_similarity(g0.title, top.title) >= 0.70
+                            and _artists_compatible_for_merge(g0, top)
+                        ):
                             hybrid_cand = _merge_candidates(
                                 g0,
                                 top,
@@ -2582,6 +2666,11 @@ def lookup_album_tracks(
                 return []
             if source == "gemini":
                 raise
+            gemini_album_failed = True
+        else:
+            gemini_album_failed = False
+    else:
+        gemini_album_failed = False
 
     if cancel_check and cancel_check():
         return []
@@ -2619,7 +2708,8 @@ def lookup_album_tracks(
                 )
             )
         else:
-            res = lookup_single_track(trk, source=source, rules=rules, cancel_check=cancel_check)
+            fallback_src = "free_all" if (source == "hybrid" and gemini_album_failed) else source
+            res = lookup_single_track(trk, source=fallback_src, rules=rules, cancel_check=cancel_check)
             if matched_from_album:
                 res.candidates = sorted(
                     [*res.candidates, *matched_from_album[:3]],
@@ -2694,9 +2784,16 @@ class TagLookupWorker(QThread):
                     chunk = self.tracks[start : start + chunk_size]
                     end_num = min(total, start + len(chunk))
                     self.progress.emit(start + 1, total, f"Gemini batch {start + 1}-{end_num} of {total}...")
-                    gem_map = search_gemini_batch(
-                        chunk, self.rules, cancel_check=lambda: self._cancelled
-                    )
+                    chunk_err = ""
+                    try:
+                        gem_map = search_gemini_batch(
+                            chunk, self.rules, cancel_check=lambda: self._cancelled
+                        )
+                    except Exception as exc:
+                        if self._cancelled:
+                            break
+                        gem_map = {}
+                        chunk_err = str(exc)
                     for offset, trk in enumerate(chunk):
                         idx = start + offset
                         cand = gem_map.get(trk.abs_path)
@@ -2705,6 +2802,7 @@ class TagLookupWorker(QThread):
                             query=Path(trk.abs_path).stem,
                             candidates=[cand] if cand else [],
                             selected_idx=0,
+                            error=chunk_err if not cand else "",
                         )
                         results.append(res)
                         self.track_done.emit(idx, res)

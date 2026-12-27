@@ -11,6 +11,9 @@ class CrateSnapshotAction:
     label: str
     before: list[Track]
     after: list[Track]
+    before_playlist_path: Optional[Path] = None
+    after_playlist_path: Optional[Path] = None
+    track_playlist_path: bool = False
 
 
 @dataclass
@@ -96,6 +99,7 @@ class RawTagEditAction:
     before_delete: list[str]
     after_set: dict[str, str]
     after_delete: list[str]
+    before_core_tags: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -104,6 +108,7 @@ class TrashFilesAction:
     trashed_pairs: list[tuple[str, str]]  # [(orig_abs_path, trash_loc_path)]
     prune_empty: bool = False
     protected_roots: list[str] = field(default_factory=list)
+    crate_before: Optional[list[Track]] = None
 
 
 @dataclass

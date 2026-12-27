@@ -89,6 +89,20 @@ class SeekSlider(QSlider):
             return
         super().mouseReleaseEvent(event)
 
+    def focusOutEvent(self, event):
+        if self._dragging:
+            self._dragging = False
+            self.setSliderDown(False)
+            self.sliderReleased.emit()
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event):
+        if self._dragging:
+            self._dragging = False
+            self.setSliderDown(False)
+            self.sliderReleased.emit()
+        super().hideEvent(event)
+
 
 class ElidedLabel(QLabel):
     """Single-line label that elides cleanly and never forces parent layouts wider."""
@@ -331,6 +345,9 @@ class PreviewPlayerBar(QFrame):
         self.track_label.setVisible(True)
 
         self.player.stop()
+        self._is_scrubbing = False
+        self.seek_slider._dragging = False
+        self.seek_slider.setSliderDown(False)
         self._duration_ms = 0
         self.seek_slider.setRange(0, 0)
         self._update_time_label(0)
@@ -358,28 +375,35 @@ class PreviewPlayerBar(QFrame):
 
     def shutdown(self):
         """Stops playback and releases any open file handle cleanly."""
-        self.current_track = None
-        self._duration_ms = 0
-        self.seek_slider.setRange(0, 0)
-        self.time_label.setText("0:00 / 0:00")
-        self.track_label.set_full_text("")
-        self.track_label.setVisible(False)
-        self._update_rg_tooltip()
-        if self.player is not None:
-            self.player.stop()
-            self.player.setSource(QUrl())
-            if sys.platform == "win32":
-                import time
-                from PyQt6.QtCore import QEventLoop
-                from PyQt6.QtWidgets import QApplication
+        self._shutting_down = True
+        try:
+            self.current_track = None
+            self._is_scrubbing = False
+            self.seek_slider._dragging = False
+            self.seek_slider.setSliderDown(False)
+            self._duration_ms = 0
+            self.seek_slider.setRange(0, 0)
+            self.time_label.setText("0:00 / 0:00")
+            self.track_label.set_full_text("")
+            self.track_label.setVisible(False)
+            self._update_rg_tooltip()
+            if self.player is not None:
+                self.player.stop()
+                self.player.setSource(QUrl())
+                if sys.platform == "win32":
+                    import time
+                    from PyQt6.QtCore import QEventLoop
+                    from PyQt6.QtWidgets import QApplication
 
-                deadline = time.monotonic() + 0.2
-                while (
-                    self.player.mediaStatus() != QMediaPlayer.MediaStatus.NoMedia
-                    and time.monotonic() < deadline
-                ):
-                    QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-                    time.sleep(0.01)
+                    deadline = time.monotonic() + 0.2
+                    while (
+                        self.player.mediaStatus() != QMediaPlayer.MediaStatus.NoMedia
+                        and time.monotonic() < deadline
+                    ):
+                        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+                        time.sleep(0.01)
+        finally:
+            self._shutting_down = False
 
     def effective_volume(self) -> float:
         base = self.vol_slider.value() / 100.0
@@ -511,7 +535,12 @@ class PreviewPlayerBar(QFrame):
         self.time_label.setText(f"{_fmt_ms(pos_ms)} / {_fmt_ms(dur)}")
 
     def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus):
-        if status == QMediaPlayer.MediaStatus.EndOfMedia and self.auto_next_btn.isChecked():
+        if (
+            status == QMediaPlayer.MediaStatus.EndOfMedia
+            and self.auto_next_btn.isChecked()
+            and self.current_track is not None
+            and not getattr(self, "_shutting_down", False)
+        ):
             self.next_requested.emit()
 
     def _on_error(self, _error, error_string: str):

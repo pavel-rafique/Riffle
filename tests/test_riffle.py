@@ -3592,12 +3592,12 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertEqual(t3.rg_track_gain, "")
             self.assertEqual(t3.rg_album_peak, "")
 
-            # 4. Opus R128_TRACK_GAIN / R128_ALBUM_GAIN fallback via _TagReader
+            # 4. Opus R128_TRACK_GAIN / R128_ALBUM_GAIN fallback via _TagReader (RFC 7845: -23 LUFS + 5 dB = -18 LUFS)
             class _FakeAudio:
                 tags = {"R128_TRACK_GAIN": ["-512"], "R128_ALBUM_GAIN": ["256"]}
             tg, tp, ag, ap = _TagReader(_FakeAudio()).get_replaygain(".opus")
-            self.assertEqual(tg, "-2.00 dB")
-            self.assertEqual(ag, "+1.00 dB")
+            self.assertEqual(tg, "+3.00 dB")
+            self.assertEqual(ag, "+6.00 dB")
             self.assertEqual(tp, "")
             self.assertEqual(ap, "")
 
@@ -9181,6 +9181,309 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertEqual(ttf_dlg.tracks[0].abs_path, str(moved_dst.resolve()))
             self.assertEqual(ttf_dlg.tracks[0].rel_path, "Moved/01.wav")
             ttf_dlg.close()
+
+    def test_pass3_audit_regression_guards(self):
+        """Regression tests for Pass 3 full-codebase audit fixes."""
+        import tempfile
+        from unittest.mock import patch
+
+        from PyQt6.QtCore import QEvent, QSettings
+        from PyQt6.QtWidgets import QApplication
+
+        from riffle.app import MainWindow
+        from riffle.file_ops import is_inside_folder
+        from riffle.organizer import evaluate_pattern, is_absolute_pattern
+        from riffle.playlist import _format_extinf, analyze_playlist_repair, format_track_path
+        from riffle.replaygain import parse_rsgain_tsv
+        from riffle.scanner import ITUNES_INTERNAL_COMMENTS, Track, read_track_metadata
+        from riffle.spotify import extract_spotify_playlist_id, parse_spotify_csv
+        from riffle.tag_editor import MetadataWriteWorker, _apply_raw_tag_changes_to_audio, read_all_track_tags
+        from riffle.tag_lookup import (
+            LookupCandidate,
+            TagLookupRules,
+            lookup_single_track,
+            normalize_candidate_for_riffle,
+            parse_musicbrainz_recordings,
+        )
+        from riffle.ui.dialogs.library_tools import ReplayGainDialog
+        from riffle.ui.dialogs.quality import AudioQualityDialog
+        from riffle.ui.models import FilterCriteria, TrackFilterProxyModel, TrackTableModel
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1. Scanner typo fixed
+        self.assertIn("accuraterip", ITUNES_INTERNAL_COMMENTS)
+        self.assertNotIn("accurateip", ITUNES_INTERNAL_COMMENTS)
+
+        # 2. Organizer: Windows UNC & ~\ patterns + long filename preserving extension
+        self.assertTrue(is_absolute_pattern(r"\\NAS\Music\%artist%\%title%"))
+        self.assertTrue(is_absolute_pattern(r"~\Music\%title%"))
+        long_trk = Track(
+            abs_path="/tmp/sample.flac",
+            rel_path="sample.flac",
+            title="A" * 260 + ".flac",
+            artist="Artist",
+            album="Album",
+            album_artist="Artist",
+            composer="",
+            genre="",
+            language="",
+            comment="",
+            year=2024,
+            raw_date="2024",
+            track_num=1,
+            track_total=1,
+            disc_num=None,
+            disc_total=None,
+            fmt="FLAC",
+            bitrate=1000,
+            sample_rate=44100,
+            bit_depth=16,
+            is_lossless=True,
+            is_hires=False,
+            duration=10,
+            size=1000,
+            has_cover=False,
+        )
+        ev = evaluate_pattern("%title%", long_trk, base_dir="/tmp")
+        self.assertIsNotNone(ev.dst)
+        self.assertTrue(str(ev.dst).endswith(".flac"))
+        self.assertLessEqual(len(ev.dst.name.encode("utf-8")), 240)
+
+        # 3. Isolate Ctrl+I matches 2nd+ values in '; '-separated tags
+        model = TrackTableModel()
+        proxy = TrackFilterProxyModel()
+        proxy.setSourceModel(model)
+        t_multi = dataclasses.replace(long_trk, abs_path="/tmp/m1.flac", genre="Rock; Pop", artist="Alpha; Beta")
+        t_other = dataclasses.replace(long_trk, abs_path="/tmp/m2.flac", genre="Jazz", artist="Gamma")
+        model.set_tracks([t_multi, t_other])
+        proxy.set_criteria(FilterCriteria(isolate_field="genre", isolate_value="Pop"))
+        self.assertEqual(proxy.rowCount(), 1)
+        proxy.set_criteria(FilterCriteria(isolate_field="artist", isolate_value="Beta"))
+        self.assertEqual(proxy.rowCount(), 1)
+
+        # 4. Playlist: #EXTINF strips newlines, format_track_path normalizes prefix slashes
+        t_nl = dataclasses.replace(long_trk, artist="Line1\nLine2", title="Song\r\nName")
+        extinf = _format_extinf(t_nl)
+        self.assertNotIn("\n", extinf)
+        self.assertNotIn("\r", extinf)
+        self.assertEqual(
+            format_track_path(t_nl, r"D:\Music", separator_mode="/"),
+            "D:/Music/sample.flac",
+        )
+
+        # 5. ReplayGain parse_rsgain_tsv rejects nan/inf
+        tsv_nan = "Filename\tAlbum\tTrack Gain\tTrack Peak\n/tmp/sample.flac\tAlb\tnan\t0.5\n"
+        rg_res = parse_rsgain_tsv(tsv_nan, [long_trk], "Alb", album_mode=False)
+        self.assertEqual(len(rg_res), 1)
+        self.assertTrue(rg_res[0].status.startswith("Error"))
+
+        # 6. Spotify multi-prefix URLs, legacy URIs, and cp1252 CSV fallback
+        pid = "37i9dQZF1DXcBWIGoYBM5M"
+        self.assertEqual(
+            extract_spotify_playlist_id(f"https://open.spotify.com/intl-en/user/spotify/playlist/{pid}"),
+            pid,
+        )
+        self.assertEqual(extract_spotify_playlist_id(f"spotify:user:someone:playlist:{pid}"), pid)
+
+        # 7. Auto-Tagger: MusicBrainz date specificity + vinyl track position + co-composer OST + merge guard
+        mb_payload = {
+            "recordings": [
+                {
+                    "title": "Test Song",
+                    "artist-credit": [{"name": "Test Artist"}],
+                    "length": 200000,
+                    "releases": [
+                        {
+                            "id": "rel-1",
+                            "title": "Original Album",
+                            "date": "1973-03-01",
+                            "release-group": {
+                                "id": "rg-1",
+                                "primary-type": "Album",
+                                "first-release-date": "1973-03-01",
+                            },
+                            "media": [{"position": 1, "track-count": 8, "track": [{"number": "A1", "position": 1}]}],
+                        },
+                        {
+                            "id": "rel-2",
+                            "title": "Original Album",
+                            "date": "1973",
+                            "release-group": {
+                                "id": "rg-2",
+                                "primary-type": "Album",
+                                "first-release-date": "1973",
+                            },
+                            "media": [],
+                        },
+                    ],
+                }
+            ]
+        }
+        mb_cands = parse_musicbrainz_recordings(mb_payload)
+        self.assertTrue(mb_cands)
+        self.assertEqual(mb_cands[0].original_date, "1973-03-01")
+        self.assertEqual(mb_cands[0].track_num, 1)
+
+        duo_cand = LookupCandidate(
+            source="Gemini",
+            title="Hand Covers Bruise",
+            artists=["Trent Reznor", "Atticus Ross"],
+            composers=["Trent Reznor", "Atticus Ross"],
+            album_composers=["Trent Reznor", "Atticus Ross"],
+            album="The Social Network",
+            is_soundtrack=True,
+            is_multi_composer_ost=False,
+        )
+        norm_duo = normalize_candidate_for_riffle(duo_cand, TagLookupRules())
+        self.assertEqual(norm_duo["album_artist"], "Trent Reznor & Atticus Ross")
+
+        # Cross-provider merge must not merge two unrelated Latin artists with same title "Home"
+        c_mb = LookupCandidate(source="MusicBrainz", title="Home", artists=["Edward Sharpe"], score=82.0)
+        c_it = LookupCandidate(source="iTunes", title="Home", artists=["Michael Buble"], cover_url="https://x/y.jpg", score=80.0)
+        with (
+            patch("riffle.tag_lookup.search_musicbrainz", return_value=[c_mb]),
+            patch("riffle.tag_lookup.search_itunes", return_value=[c_it]),
+            patch("riffle.tag_lookup.search_deezer", return_value=[]),
+        ):
+            res_merge = lookup_single_track(
+                dataclasses.replace(long_trk, title="Home", artist="Edward Sharpe"),
+                source="free_all",
+                rules=TagLookupRules(),
+            )
+        self.assertFalse(any(c.source.startswith("Merged") for c in res_merge.candidates))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            # cp1252 CSV
+            csv_p = root / "sp.csv"
+            csv_p.write_bytes("Track Name,Artist Name(s),Album Name\nCafé,Beyoncé,Renaissance\n".encode("cp1252"))
+            sp_res = parse_spotify_csv(csv_p)
+            self.assertEqual(sp_res.tracks[0].title, "Café")
+            self.assertEqual(sp_res.tracks[0].artist, "Beyoncé")
+
+            # Playlist repair Tier 1 rejects broken local absolute path when playlist is local absolute
+            lib_dir = root / "new_lib"
+            lib_dir.mkdir()
+            song = lib_dir / "Song.wav"
+            song2 = lib_dir / "Song2.wav"
+            _write_silent_wav(song, seconds=1)
+            _write_silent_wav(song2, seconds=1)
+            trk_song = read_track_metadata(song, lib_dir)
+            trk_song2 = read_track_metadata(song2, lib_dir)
+            pl_local = root / "local.m3u8"
+            pl_local.write_text(
+                f"#EXTM3U\n{trk_song.abs_path}\n/old_mount/new_lib/Song2.wav\n",
+                encoding="utf-8",
+            )
+            rep = analyze_playlist_repair(pl_local, [trk_song, trk_song2], library_root=lib_dir)
+            self.assertEqual(rep.entries[0].status, "ok")
+            self.assertEqual(rep.entries[1].status, "matched_high")
+
+            # Single-song moved-folder DAP playlist must trim fallback prefix to device root (no folder doubling)
+            from riffle.playlist import format_repaired_track_path
+
+            dap_lib = root / "Library"
+            dap_album = dap_lib / "Nat King Cole" / "Sings For Two In Love"
+            dap_album.mkdir(parents=True)
+            dap_song = dap_album / "05 - Autumn Leaves - Remastered 1987 - Nat King Cole.wav"
+            _write_silent_wav(dap_song, seconds=1)
+            trk_dap = read_track_metadata(dap_song, dap_lib)
+            pl_dap = root / "dap_moved.m3u8"
+            pl_dap.write_text(
+                "#EXTM3U\n"
+                "#EXTINF:161,Nat King Cole - Autumn Leaves - Remastered 1987\n"
+                "/storage/emulated/0/Music/Library/Nat King Cole/Sings For Two In Love(E)/"
+                "05 - Autumn Leaves - Remastered 1987 - Nat King Cole.wav\n",
+                encoding="utf-8",
+            )
+            rep_dap = analyze_playlist_repair(pl_dap, [trk_dap], library_root=dap_lib)
+            self.assertEqual(rep_dap.path_style, "custom_prefix")
+            self.assertEqual(rep_dap.prefix, "/storage/emulated/0/Music/Library")
+            self.assertEqual(rep_dap.entries[0].status, "matched_high")
+            repaired_line = format_repaired_track_path(rep_dap.entries[0].matched_track, rep_dap)
+            self.assertEqual(
+                repaired_line,
+                "/storage/emulated/0/Music/Library/Nat King Cole/Sings For Two In Love/"
+                "05 - Autumn Leaves - Remastered 1987 - Nat King Cole.wav",
+            )
+
+            # ReplayGainDialog._cleanup_on_close uses finished_write (no AttributeError)
+            settings = QSettings(str(root / "pass3.ini"), QSettings.Format.IniFormat)
+            rg_dlg = ReplayGainDialog([trk_song], settings=settings, library_root=lib_dir)
+            rg_dlg.remove_worker = MetadataWriteWorker(
+                [trk_song], library_root=lib_dir, tag_changes={"rg_track_gain": ""}
+            )
+            rg_dlg._cleanup_on_close()
+            self.assertIsNone(rg_dlg.remove_worker)
+
+            # AudioQualityDialog disables Space shortcut when search_edit has focus
+            aq_dlg = AudioQualityDialog([trk_song], [trk_song], [trk_song], settings=settings, auto_start=False)
+            aq_dlg.eventFilter(aq_dlg.search_edit, QEvent(QEvent.Type.FocusIn))
+            self.assertTrue(all(not sc.isEnabled() for sc in aq_dlg._search_conflicting_shortcuts))
+            aq_dlg.eventFilter(aq_dlg.search_edit, QEvent(QEvent.Type.FocusOut))
+            self.assertTrue(all(sc.isEnabled() for sc in aq_dlg._search_conflicting_shortcuts))
+            aq_dlg.close()
+
+            # MainWindow: _on_tracks_moved remaps _isolate_value for 'paths' & TrashFilesAction restores Crate
+            win = MainWindow(settings=settings)
+            win.library_root = str(lib_dir)
+            win.model.set_tracks([trk_song])
+            win.crate_panel.set_tracks_snapshot([trk_song])
+            win._on_quality_isolate([trk_song.abs_path])
+            moved_song = lib_dir / "Song_Moved.wav"
+            song.rename(moved_song)
+            win._on_tracks_moved([(trk_song.abs_path, moved_song)])
+            self.assertEqual(win._isolate_value, str(moved_song.resolve()))
+            self.assertEqual(win.proxy.rowCount(), 1)
+            # Trash & undo restores track back into The Crate
+            trash_copy = root / "trashed_song.wav"
+            moved_song.rename(trash_copy)
+            moved_trk = win.model.track_at(0)
+            win._on_quality_trashed(
+                [moved_trk.abs_path],
+                trashed_pairs=[(moved_trk.abs_path, str(trash_copy))],
+            )
+            self.assertEqual(win.crate_panel.count(), 0)
+            win.undo_last_action()
+            self.assertEqual(win.crate_panel.count(), 1)
+            self.assertEqual(win.crate_panel.tracks()[0].abs_path, moved_trk.abs_path)
+            win.close()
+
+            # is_inside_folder returns False cleanly on OSError
+            with patch.object(Path, "resolve", side_effect=OSError("ELOOP")):
+                self.assertFalse(is_inside_folder(root / "a", root))
+
+            # Opus RFC 7845 R128_*_GAIN write & read roundtrip (-18 LUFS <-> -23 LUFS Q7.8)
+            import shutil as _shutil
+            import subprocess as _subprocess
+            import mutagen as _mutagen
+            from riffle.tag_editor import atomic_update_track_tags
+
+            if _shutil.which("ffmpeg"):
+                opus_f = lib_dir / "rg_test.opus"
+                _subprocess.run(
+                    [
+                        "ffmpeg", "-nostdin", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                        "-c:a", "libopus", str(opus_f),
+                    ],
+                    stdin=_subprocess.DEVNULL,
+                    stdout=_subprocess.DEVNULL,
+                    stderr=_subprocess.DEVNULL,
+                    check=True,
+                )
+                trk_opus = read_track_metadata(opus_f, lib_dir)
+                updated_opus = atomic_update_track_tags(
+                    trk_opus,
+                    {"rg_track_gain": "-6.50 dB", "rg_album_gain": "-7.00 dB"},
+                    lib_dir,
+                )
+                raw_opus = _mutagen.File(str(opus_f), easy=False)
+                self.assertEqual(raw_opus.tags.get("r128_track_gain"), ["-2944"])
+                self.assertEqual(raw_opus.tags.get("r128_album_gain"), ["-3072"])
+                self.assertNotIn("replaygain_track_gain", raw_opus.tags)
+                self.assertEqual(updated_opus.rg_track_gain, "-6.50 dB")
+                self.assertEqual(updated_opus.rg_album_gain, "-7.00 dB")
 
 
 if __name__ == "__main__":

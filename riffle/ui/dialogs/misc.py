@@ -247,13 +247,15 @@ class TransferDialog(QDialog):
         raw_name = self.export_pl_name.text().strip() or "Playlist.m3u8"
         pl_path = dest_root / raw_name
         if pl_path.suffix.lower() not in {".m3u", ".m3u8"}:
-            pl_path = pl_path.with_suffix(".m3u8")
+            pl_path = pl_path.with_name(pl_path.name + ".m3u8")
 
         lines = ["#EXTM3U"]
+        pl_dir = pl_path.parent.resolve()
         for track, dst_file in dest_entries:
             disp = f"{track.artist} - {track.title}" if track.artist else track.title
+            disp = disp.replace("\r", " ").replace("\n", " ").strip()
             lines.append(f"#EXTINF:{track.duration},{disp}")
-            rel = dst_file.resolve().relative_to(dest_root).as_posix()
+            rel = Path(os.path.relpath(str(dst_file.resolve()), start=str(pl_dir))).as_posix()
             lines.append(rel)
         pl_path.parent.mkdir(parents=True, exist_ok=True)
         with open(pl_path, "w", encoding="utf-8", newline="") as fh:
@@ -318,16 +320,30 @@ class TransferDialog(QDialog):
 
     def _cancel_or_close(self):
         if self.worker and self.worker.isRunning():
+            self._cancelling = True
             self.worker.cancel()
             self.status_label.setText("Cancelling...")
         else:
             self.accept()
 
     def done(self, result: int):
+        if self.worker and self.worker.isRunning() and not getattr(self, "_cancelling", False):
+            self._cancelling = True
+            self.worker.cancel()
+            self.status_label.setText("Cancelling... (press Esc/close again to force)")
+            return
+        self._cancelling = False
         self._stop_worker_safely()
         super().done(result)
 
     def closeEvent(self, event: QCloseEvent):
+        if self.worker and self.worker.isRunning() and not getattr(self, "_cancelling", False):
+            self._cancelling = True
+            self.worker.cancel()
+            self.status_label.setText("Cancelling... (close again to force)")
+            event.ignore()
+            return
+        self._cancelling = False
         self._stop_worker_safely()
         super().closeEvent(event)
 

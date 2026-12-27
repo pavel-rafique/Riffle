@@ -129,11 +129,15 @@ def parse_rsgain_tsv(
     for cols in data_rows:
         if album_mode and cols[0].strip().lower() == "album":
             try:
-                album_gain_str = _fmt_gain(float(cols[2].strip()))
+                val_ag = float(cols[2].strip())
+                if math.isfinite(val_ag):
+                    album_gain_str = _fmt_gain(val_ag)
             except (IndexError, ValueError):
                 pass
             try:
-                album_peak_str = _fmt_peak(float(cols[3].strip()))
+                val_ap = float(cols[3].strip())
+                if math.isfinite(val_ap):
+                    album_peak_str = _fmt_peak(val_ap)
             except (IndexError, ValueError):
                 pass
         else:
@@ -185,8 +189,12 @@ def parse_rsgain_tsv(
             continue
 
         try:
-            tg = _fmt_gain(float(cols[2].strip()))
-            tp = _fmt_peak(float(cols[3].strip()))
+            tg_val = float(cols[2].strip())
+            tp_val = float(cols[3].strip())
+            if not (math.isfinite(tg_val) and math.isfinite(tp_val)):
+                raise ValueError("non-finite ReplayGain output")
+            tg = _fmt_gain(tg_val)
+            tp = _fmt_peak(tp_val)
         except ValueError:
             results.append(
                 ReplayGainResult(
@@ -235,7 +243,10 @@ def _run_subprocess_cancellable(
     cmd: list[str],
     cancel_check: Callable[[], bool],
     register_proc: Optional[Callable[[Optional[subprocess.Popen]], None]] = None,
+    timeout_sec: float = 600.0,
 ) -> tuple[int, str, str]:
+    import time
+
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     proc = subprocess.Popen(
         cmd,
@@ -249,6 +260,7 @@ def _run_subprocess_cancellable(
     )
     if register_proc is not None:
         register_proc(proc)
+    deadline = time.monotonic() + float(timeout_sec)
     try:
         while proc.poll() is None:
             if cancel_check():
@@ -262,6 +274,13 @@ def _run_subprocess_cancellable(
                     except Exception:
                         pass
                 return -1, "", "Cancelled"
+            if time.monotonic() >= deadline:
+                try:
+                    proc.kill()
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
+                return -1, "", "Timed out"
             try:
                 stdout, stderr = proc.communicate(timeout=0.15)
                 return proc.returncode, stdout, stderr
@@ -376,7 +395,11 @@ def scan_group_ffmpeg(
             "null",
             "-",
         ]
-        rc, _stdout, stderr = _run_subprocess_cancellable(cmd, cancel_check, register_proc)
+        try:
+            rc, _stdout, stderr = _run_subprocess_cancellable(cmd, cancel_check, register_proc)
+        except OSError as exc:
+            per_track.append((trk, None, None, f"Error: {exc}"))
+            continue
         if cancel_check():
             return []
         lufs, peak = parse_ffmpeg_ebur128(stderr)

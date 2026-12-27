@@ -924,6 +924,7 @@ class TagToFileDialog(QDialog):
 
     def _cancel_or_close(self):
         if self.worker and self.worker.isRunning():
+            self._cancelling = True
             self.worker.cancel()
             self.status_label.setText("Cancelling...")
         else:
@@ -941,15 +942,29 @@ class TagToFileDialog(QDialog):
         self.settings.sync()
 
     def accept(self):
+        self._cancelling = False
         self._save_preview_layout()
         super().accept()
 
     def reject(self):
+        if self.worker and self.worker.isRunning() and not getattr(self, "_cancelling", False):
+            self._cancelling = True
+            self.worker.cancel()
+            self.status_label.setText("Cancelling... (press Esc/close again to force)")
+            return
+        self._cancelling = False
         self._save_preview_layout()
         self._stop_worker_safely()
         super().reject()
 
     def closeEvent(self, event: QCloseEvent):
+        if self.worker and self.worker.isRunning() and not getattr(self, "_cancelling", False):
+            self._cancelling = True
+            self.worker.cancel()
+            self.status_label.setText("Cancelling... (close again to force)")
+            event.ignore()
+            return
+        self._cancelling = False
         self._save_preview_layout()
         self._stop_worker_safely()
         super().closeEvent(event)
@@ -1835,9 +1850,34 @@ class AllTagsDialog(QDialog):
         if self._updating_table or item.column() != 1:
             return
         r = item.row()
-        if 0 <= r < len(self._rows) and self._rows[r]["editable"]:
-            self._rows[r]["value"] = item.text()
-            self._rebuild_table()
+        if not (0 <= r < len(self._rows) and self._rows[r]["editable"]):
+            return
+        row_data = self._rows[r]
+        row_data["value"] = item.text()
+        dark = self.palette().color(self.backgroundRole()).lightness() < 128
+        status_txt = ""
+        bg: Optional[QColor] = None
+        if row_data["is_new"]:
+            status_txt = "Added" if row_data["value"] != "" else ""
+            if row_data["value"] != "":
+                bg = QColor(20, 83, 45, 75) if dark else QColor(187, 247, 208, 160)
+        elif row_data["value"] != row_data["orig_value"]:
+            status_txt = "Edited"
+            bg = QColor(217, 119, 6, 55) if dark else QColor(254, 240, 138, 140)
+        brush = QBrush(bg) if bg is not None else QBrush()
+        self._updating_table = True
+        try:
+            item.setToolTip(row_data["value"])
+            st_item = self.tags_table.item(r, 2)
+            if st_item is not None:
+                st_item.setText(status_txt)
+            for c_i in (0, 1, 2):
+                cell = self.tags_table.item(r, c_i)
+                if cell is not None:
+                    cell.setBackground(brush)
+        finally:
+            self._updating_table = False
+        self._update_summary()
 
     def _selected_row_idx(self) -> int:
         rows = self.tags_table.selectionModel().selectedRows()
@@ -1926,7 +1966,11 @@ class AllTagsDialog(QDialog):
             and not r["deleted"]
             and r["value"] != r["orig_value"]
         )
-        n_add = sum(1 for r in self._rows if r["editable"] and r["is_new"] and not r["deleted"])
+        n_add = sum(
+            1
+            for r in self._rows
+            if r["editable"] and r["is_new"] and not r["deleted"] and r["value"] != ""
+        )
         n_del = sum(1 for r in self._rows if r["editable"] and not r["is_new"] and r["deleted"])
         has_changes = bool(n_edit or n_add or n_del)
 
@@ -1942,6 +1986,36 @@ class AllTagsDialog(QDialog):
         self.summary_label.setText("  •  ".join(parts))
         self.save_btn.setEnabled(has_changes)
         self.revert_btn.setEnabled(has_changes)
+
+    def _confirm_unsaved_before_close(self) -> bool:
+        if not self._has_unsaved_changes() or not self.isVisible():
+            return True
+        fname = Path(self.track.abs_path).name
+        ans = QMessageBox.question(
+            self,
+            "Unsaved Tag Changes",
+            f"You have unsaved changes for:\n{fname}\n\nSave changes before closing?",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if ans == QMessageBox.StandardButton.Cancel:
+            return False
+        if ans == QMessageBox.StandardButton.Save:
+            return self._save_changes()
+        return True
+
+    def reject(self):
+        if not self._confirm_unsaved_before_close():
+            return
+        super().reject()
+
+    def closeEvent(self, event: QCloseEvent):
+        if not self._confirm_unsaved_before_close():
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def _save_changes(self) -> bool:
         after_set, after_delete, before_set, before_delete = self._compute_diff()

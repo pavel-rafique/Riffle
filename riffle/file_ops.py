@@ -33,7 +33,7 @@ def is_inside_folder(target: Path, root: Path) -> bool:
     try:
         target.resolve().relative_to(root.resolve())
         return True
-    except ValueError:
+    except (ValueError, OSError):
         return False
 
 
@@ -224,6 +224,11 @@ class TransferWorker(QThread):
                 if dst.exists() or dst.is_symlink():
                     if self.skip_existing:
                         if self.mode == "copy":
+                            if not dst.is_file():
+                                failed += 1
+                                errors.append(f"{src.name}: Destination exists and is not a regular file")
+                                work_done += file_work
+                                continue
                             skipped += 1
                             dest_entries.append((track, dst))
                             work_done += file_work
@@ -414,7 +419,7 @@ def _locate_trashed_file(orig_path: Path) -> str:
     # Also check mount-point .Trash-<uid> / .Trash/<uid>
     try:
         uid = os.getuid()
-        probe = orig_path.parent
+        probe = orig_path.parent.resolve()
         while probe != probe.parent:
             if os.path.ismount(str(probe)):
                 candidates.append((probe / f".Trash-{uid}", probe))
@@ -426,7 +431,7 @@ def _locate_trashed_file(orig_path: Path) -> str:
 
     orig_str = str(orig_path)
     try:
-        orig_resolved = str(orig_path.resolve())
+        orig_resolved = str(orig_path.parent.resolve() / orig_path.name)
     except OSError:
         orig_resolved = orig_str
 
@@ -458,7 +463,7 @@ def _locate_trashed_file(orig_path: Path) -> str:
                     matched = cand_abs in (orig_str, orig_resolved)
                 if matched:
                     trashed_file = files_dir / inf.name[: -len(".trashinfo")]
-                    if trashed_file.exists():
+                    if trashed_file.exists() or trashed_file.is_symlink():
                         return str(trashed_file)
                 break
     return ""
@@ -490,11 +495,14 @@ def _freedesktop_move_to_trash(target: Path) -> tuple[bool, str]:
     else:
         try:
             uid = os.getuid()
-            probe = target.parent
+            resolved_parent = target.parent.resolve()
+            resolved_target = resolved_parent / target.name
+            probe = resolved_parent
             while True:
                 if os.path.ismount(str(probe)):
                     mount_root = probe
                     trash_root = probe / f".Trash-{uid}"
+                    target = resolved_target
                     break
                 if probe == probe.parent:
                     break
@@ -595,7 +603,7 @@ def _windows_move_to_trash(target: Path) -> bool:
         op.lpszProgressTitle = None
 
         res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
-        return res == 0 and not op.fAnyOperationsAborted and not abs_target.exists()
+        return res == 0 and not op.fAnyOperationsAborted and not abs_target.exists() and not abs_target.is_symlink()
     except Exception:
         return False
 
@@ -611,7 +619,7 @@ def move_path_to_trash(path: str | Path) -> tuple[bool, str]:
         ok, trash_loc = QFile.moveToTrash(str(target))
         if ok:
             loc_str = str(trash_loc) if trash_loc else ""
-            if not loc_str or not Path(loc_str).exists():
+            if not loc_str or (not Path(loc_str).exists() and not Path(loc_str).is_symlink()):
                 loc_str = _locate_trashed_file(target) if sys.platform.startswith("linux") else ""
             return True, loc_str
 
@@ -630,7 +638,7 @@ def move_path_to_trash(path: str | Path) -> tuple[bool, str]:
                     stderr=subprocess.DEVNULL,
                     timeout=10,
                 )
-                if res.returncode == 0 and not target.exists():
+                if res.returncode == 0 and not target.exists() and not target.is_symlink():
                     return True, _locate_trashed_file(target)
             except Exception:
                 pass
