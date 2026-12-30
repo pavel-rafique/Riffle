@@ -5505,6 +5505,107 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertIn("/storage/SD/Music/Artist B/Album 2/02 - MovedSong.flac", text_after)
             self.assertNotIn("99 - Deleted.flac", text_after)
 
+    def test_repair_playlist_rejects_mismatched_exact_filename(self):
+        """Tier 3 must not auto-match a unique generic filename when #EXTINF or artist/album folders disagree."""
+        from riffle.playlist import analyze_playlist_repair
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            lib = root / "Music"
+
+            # 1. Exact bug report scenario: Album A/01 Intro.flac (Artist A) is gone;
+            #    only Album B/01 Intro.flac (Artist B) remains in the library.
+            alb_b_dir = lib / "Artist B" / "Album B"
+            alb_b_dir.mkdir(parents=True)
+            alb_b_file = alb_b_dir / "01 Intro.flac"
+            alb_b_file.write_bytes(b"fake-b")
+
+            t_b = _make_track(
+                abs_path=str(alb_b_file.resolve()),
+                rel_path="Artist B/Album B/01 Intro.flac",
+                title="Intro",
+                artist="Artist B",
+                album="Album B",
+                duration=200,
+                fmt="FLAC",
+            )
+
+            pl_extinf = root / "mix.m3u8"
+            pl_extinf.write_text(
+                "#EXTM3U\n"
+                "#EXTINF:200,Artist A - Intro\n"
+                f"{lib / 'Artist A' / 'Album A' / '01 Intro.flac'}\n",
+                encoding="utf-8",
+            )
+
+            analysis = analyze_playlist_repair(pl_extinf, [t_b], library_root=lib)
+            entry = analysis.entries[0]
+            self.assertEqual(entry.status, "missing")
+            self.assertIsNone(entry.matched_track)
+            self.assertLess(entry.score, 0.65)
+            # Conflicting filename candidate is still kept for manual dropdown override
+            self.assertEqual(len(entry.candidates), 1)
+            self.assertEqual(entry.candidates[0][0], t_b)
+
+            # 2. If Album A's file was actually renamed, Tier 3 conflict must NOT block Tier 4
+            #    from finding the real Artist A track.
+            alb_a_dir = lib / "Artist A" / "Album A"
+            alb_a_dir.mkdir(parents=True)
+            alb_a_renamed = alb_a_dir / "01 - Intro (Remastered).flac"
+            alb_a_renamed.write_bytes(b"fake-a")
+            t_a = _make_track(
+                abs_path=str(alb_a_renamed.resolve()),
+                rel_path="Artist A/Album A/01 - Intro (Remastered).flac",
+                title="Intro",
+                artist="Artist A",
+                album="Album A",
+                duration=200,
+                fmt="FLAC",
+            )
+
+            analysis_renamed = analyze_playlist_repair(pl_extinf, [t_b, t_a], library_root=lib)
+            entry_renamed = analysis_renamed.entries[0]
+            self.assertIn(entry_renamed.status, {"matched_high", "matched_fuzzy"})
+            self.assertEqual(entry_renamed.matched_track, t_a)
+
+            # 3. Plain .m3u without #EXTINF: both artist & album folders disagree -> manual review, not auto-checked.
+            pl_plain = root / "plain.m3u"
+            pl_plain.write_text(
+                f"{lib / 'Artist A' / 'Album A' / '01 Intro.flac'}\n",
+                encoding="utf-8",
+            )
+            analysis_plain = analyze_playlist_repair(pl_plain, [t_b], library_root=lib)
+            entry_plain = analysis_plain.entries[0]
+            self.assertEqual(entry_plain.status, "matched_fuzzy")
+            self.assertLess(entry_plain.score, 0.65)
+            self.assertEqual(entry_plain.matched_track, t_b)
+
+            # 4. Compatible artist variation ("feat.") on unique filename still auto-matches at 0.98.
+            pl_feat = root / "feat.m3u8"
+            pl_feat.write_text(
+                "#EXTM3U\n"
+                "#EXTINF:200,Artist B feat. Guest - Intro\n"
+                f"{lib / 'OldFolder' / '01 Intro.flac'}\n",
+                encoding="utf-8",
+            )
+            analysis_feat = analyze_playlist_repair(pl_feat, [t_b], library_root=lib)
+            self.assertEqual(analysis_feat.entries[0].status, "matched_high")
+            self.assertEqual(analysis_feat.entries[0].score, 0.98)
+            self.assertEqual(analysis_feat.entries[0].matched_track, t_b)
+
+            # 5. Track-number prefix in #EXTINF ("01 - Intro") must not trigger false artist conflict.
+            pl_num = root / "num.m3u8"
+            pl_num.write_text(
+                "#EXTM3U\n"
+                "#EXTINF:200,01 - Intro\n"
+                f"{lib / 'OldFolder' / '01 Intro.flac'}\n",
+                encoding="utf-8",
+            )
+            analysis_num = analyze_playlist_repair(pl_num, [t_b], library_root=lib)
+            self.assertEqual(analysis_num.entries[0].status, "matched_high")
+            self.assertEqual(analysis_num.entries[0].score, 0.98)
+            self.assertEqual(analysis_num.entries[0].matched_track, t_b)
+
     def test_refresh_playlist_dialog_headless_save_and_undo(self):
         """Headless RefreshPlaylistDialog saves repaired playlist and wires into MainWindow Ctrl+Z Undo."""
         from unittest.mock import patch

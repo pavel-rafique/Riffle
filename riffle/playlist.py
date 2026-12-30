@@ -1358,6 +1358,159 @@ def _prepare_query_hints(
     return title_queries, artist_queries, parent_norm, query_tokens
 
 
+_PLACEHOLDER_ARTISTS = frozenset(
+    {
+        "unknown",
+        "unknown artist",
+        "various",
+        "various artists",
+        "va",
+        "v a",
+        "artist",
+        "none",
+    }
+)
+
+_ARTIST_CONFLICT_STOP_WORDS = frozenset({"the", "and", "feat", "ft", "featuring"})
+
+_GENERIC_HINT_FOLDERS = frozenset(
+    {
+        "music",
+        "audio",
+        "songs",
+        "tracks",
+        "downloads",
+        "download",
+        "unsorted",
+        "misc",
+        "new folder",
+        "library",
+        "flac",
+        "mp3",
+        "lossless",
+        "albums",
+        "singles",
+        "home",
+        "users",
+        "sdcard",
+        "storage",
+        "emulated",
+        "internal",
+        "external",
+    }
+)
+
+
+def _artist_strings_compatible(a_norm: str, b_norm: str) -> bool:
+    """Returns True if two normalized artist strings represent the same artist (allowing feats/typos)."""
+    if not a_norm or not b_norm:
+        return True
+    if a_norm == b_norm or a_norm.replace(" ", "") == b_norm.replace(" ", ""):
+        return True
+    ta = {tok for tok in a_norm.split() if tok not in _ARTIST_CONFLICT_STOP_WORDS} or set(a_norm.split())
+    tb = {tok for tok in b_norm.split() if tok not in _ARTIST_CONFLICT_STOP_WORDS} or set(b_norm.split())
+    if not ta or not tb:
+        return True
+    if ta == tb or ta.issubset(tb) or tb.issubset(ta):
+        return True
+    diff_a = " ".join(sorted(ta - tb))
+    diff_b = " ".join(sorted(tb - ta))
+    return difflib.SequenceMatcher(None, diff_a, diff_b).ratio() >= 0.72
+
+
+def _has_artist_conflict(
+    ext_artist: str,
+    cand_artists: tuple[tuple[str, str, frozenset[str]], ...],
+) -> bool:
+    """Returns True when ext_artist and candidate tags have real, incompatible artist names."""
+    aq_full = normalize_match_text(ext_artist)
+    if not aq_full or aq_full in _PLACEHOLDER_ARTISTS:
+        return False
+    # Ignore 1-2 digit track-number prefixes misparsed as artist (e.g. "#EXTINF:200,01 - Song Title")
+    if aq_full.isdigit() and len(aq_full) <= 2:
+        return False
+    aq_prim = _primary_artist(ext_artist)
+    real_cands = [
+        (la_full, la_prim)
+        for la_full, la_prim, _la_toks in cand_artists
+        if la_full and la_full not in _PLACEHOLDER_ARTISTS
+    ]
+    if not real_cands:
+        return False
+    for la_full, la_prim in real_cands:
+        if _artist_strings_compatible(aq_full, la_full):
+            return False
+        if aq_prim and la_prim and _artist_strings_compatible(aq_prim, la_prim):
+            return False
+    return True
+
+
+def _detect_candidate_conflict(
+    ext_artist: str,
+    ext_title: str,
+    ext_dur: int,
+    hints: dict,
+    cand: _IndexedTrack,
+) -> Optional[str]:
+    """Cross-checks a filename/stem candidate against #EXTINF metadata and folder hints.
+
+    Returns a conflict tag ('artist', 'title', 'duration', 'folder') or None if compatible.
+    """
+    if ext_artist and _has_artist_conflict(ext_artist, cand.artists):
+        return "artist"
+
+    if ext_title and cand.title_norm:
+        q_title = normalize_core_title(ext_title) or normalize_match_text(ext_title)
+        if q_title and q_title != cand.title_norm:
+            if q_title not in cand.title_norm and cand.title_norm not in q_title:
+                if difflib.SequenceMatcher(None, q_title, cand.title_norm).ratio() < 0.45:
+                    return "title"
+
+    if ext_dur > 0 and cand.track.duration > 0 and abs(ext_dur - cand.track.duration) > 30:
+        cand_rel_norm = normalize_match_text(cand.track.rel_path)
+        ext_a_norm = normalize_match_text(ext_artist) if ext_artist else ""
+        artist_confirmed = bool(
+            ext_a_norm
+            and (
+                (cand.artists and not _has_artist_conflict(ext_artist, cand.artists))
+                or ext_a_norm in cand_rel_norm
+            )
+        )
+        q_title_words = (normalize_core_title(ext_title) or normalize_match_text(ext_title)).split() if ext_title else []
+        if not artist_confirmed and len(q_title_words) <= 2:
+            return "duration"
+
+    if not ext_artist and not ext_title:
+        parent_norm = normalize_match_text(hints["parent_dir"]) if hints["parent_dir"] else ""
+        grand_norm = normalize_match_text(hints["grandparent_dir"]) if hints["grandparent_dir"] else ""
+        if (
+            parent_norm
+            and grand_norm
+            and parent_norm not in _GENERIC_HINT_FOLDERS
+            and grand_norm not in _GENERIC_HINT_FOLDERS
+        ):
+            cand_rel_parts = [
+                p for p in _collapse_posix_slashes(cand.track.rel_path.replace("\\", "/")).split("/") if p
+            ]
+            cand_parent = normalize_match_text(cand_rel_parts[-2]) if len(cand_rel_parts) >= 2 else ""
+            cand_grand = normalize_match_text(cand_rel_parts[-3]) if len(cand_rel_parts) >= 3 else ""
+
+            artist_ok = (
+                (not cand.artists and not cand_grand)
+                or (bool(cand.artists) and not _has_artist_conflict(hints["grandparent_dir"], cand.artists))
+                or (bool(cand_grand) and _artist_strings_compatible(grand_norm, cand_grand))
+            )
+            album_ok = (
+                (not cand.album_norm and not cand_parent)
+                or (bool(cand.album_norm) and _artist_strings_compatible(parent_norm, cand.album_norm))
+                or (bool(cand_parent) and _artist_strings_compatible(parent_norm, cand_parent))
+            )
+            if not artist_ok and not album_ok:
+                return "folder"
+
+    return None
+
+
 def _score_indexed_candidate(
     title_queries: list[str],
     artist_queries: list[tuple[str, str, frozenset[str]]],
@@ -1365,6 +1518,7 @@ def _score_indexed_candidate(
     old_ext: str,
     ext_dur: int,
     cand: _IndexedTrack,
+    ext_artist: str = "",
 ) -> float:
     """Scores how well a pre-indexed library Track matches pre-normalized query hints (0.0 - 1.0)."""
     loc_title = cand.title_norm
@@ -1383,15 +1537,25 @@ def _score_indexed_candidate(
         if sim > title_sim:
             title_sim = sim
 
-    if not artist_queries or not cand.artists:
+    real_artist_queries = [
+        item for item in artist_queries if item[0] and item[0] not in _PLACEHOLDER_ARTISTS
+    ]
+    real_cand_artists = [
+        item for item in cand.artists if item[0] and item[0] not in _PLACEHOLDER_ARTISTS
+    ]
+    if not real_artist_queries or not real_cand_artists:
         artist_sim = 0.45
     else:
         artist_sim = 0.0
-        for aq_full, aq_prim, aq_toks in artist_queries:
-            for la_full, la_prim, la_toks in cand.artists:
+        for aq_full, aq_prim, aq_toks in real_artist_queries:
+            for la_full, la_prim, la_toks in real_cand_artists:
                 if aq_full == la_full or (aq_prim and aq_prim == la_prim):
                     artist_sim = 1.0
                     break
+                if not _artist_strings_compatible(aq_full, la_full) and not (
+                    aq_prim and la_prim and _artist_strings_compatible(aq_prim, la_prim)
+                ):
+                    continue
                 tok_ov = (
                     len(aq_toks & la_toks) / max(1, min(len(aq_toks), len(la_toks)))
                     if aq_toks and la_toks
@@ -1418,8 +1582,10 @@ def _score_indexed_candidate(
             or cand.album_norm in parent_norm
         ):
             album_sim = 1.0
-        else:
+        elif _artist_strings_compatible(parent_norm, cand.album_norm):
             album_sim = difflib.SequenceMatcher(None, parent_norm, cand.album_norm).ratio()
+        else:
+            album_sim = 0.0
     else:
         album_sim = 0.35
 
@@ -1440,6 +1606,8 @@ def _score_indexed_candidate(
 
     ext_bonus = 0.03 if (old_ext and cand.ext and old_ext == cand.ext) else 0.0
     score = 0.50 * title_sim + 0.28 * artist_sim + 0.10 * album_sim + dur_adj + ext_bonus
+    if ext_artist and _has_artist_conflict(ext_artist, cand.artists):
+        score = min(score * 0.45, 0.44)
     return max(0.0, min(1.0, score))
 
 
@@ -1716,11 +1884,41 @@ def analyze_playlist_repair(
         hints = _extract_path_hints(raw_entry)
 
         # --- Tier 3: Exact Filename / Stem Match ---
+        tier3_conflict_cands: list[tuple[Track, float, str]] = []
         bname = hints["filename"]
         name_cands = [trk for _rel, trk in by_name.get(bname, ())]
         if name_cands:
-            if len(name_cands) == 1:
-                best_t = name_cands[0]
+            _ensure_fuzzy_index()
+            t_qs, a_qs, p_norm, _q_toks = _prepare_query_hints(hints, ext_title, ext_artist)
+            clean_name: list[tuple[Track, float]] = []
+            for cand in name_cands:
+                c_i = track_idx_by_abs.get(_normalize_for_match(cand.abs_path))
+                ic = indexed_tracks[c_i] if (c_i is not None and indexed_tracks is not None) else None
+                conflict = (
+                    _detect_candidate_conflict(ext_artist, ext_title, ext_dur, hints, ic)
+                    if ic is not None
+                    else None
+                )
+                if conflict is not None:
+                    penalized = 0.55 if conflict == "folder" else 0.35
+                    tier3_conflict_cands.append((cand, penalized, conflict))
+                    continue
+                if len(name_cands) == 1:
+                    clean_name.append((cand, 0.98))
+                else:
+                    meta_s = (
+                        _score_indexed_candidate(
+                            t_qs, a_qs, p_norm, hints["ext"], ext_dur, ic, ext_artist=ext_artist
+                        )
+                        if ic is not None
+                        else 0.0
+                    )
+                    combined = min(0.97, 0.88 + 0.09 * meta_s)
+                    clean_name.append((cand, combined))
+            if clean_name:
+                clean_name.sort(key=lambda pair: (pair[1], _quality_rank(pair[0])), reverse=True)
+                top_cands = clean_name[:5]
+                best_t, best_s = top_cands[0]
                 results.append(
                     PlaylistRepairEntry(
                         index=idx,
@@ -1728,73 +1926,60 @@ def analyze_playlist_repair(
                         extinf_line=extinf_line,
                         status="matched_high",
                         matched_track=best_t,
-                        score=0.98,
-                        candidates=[(best_t, 0.98)],
+                        score=best_s,
+                        candidates=top_cands,
                         reason="Exact filename",
                     )
                 )
                 continue
-            _ensure_fuzzy_index()
-            t_qs, a_qs, p_norm, _q_toks = _prepare_query_hints(hints, ext_title, ext_artist)
-            scored_name: list[tuple[Track, float]] = []
-            for cand in name_cands:
-                c_i = track_idx_by_abs.get(_normalize_for_match(cand.abs_path))
-                ic = indexed_tracks[c_i] if (c_i is not None and indexed_tracks is not None) else None
-                meta_s = (
-                    _score_indexed_candidate(t_qs, a_qs, p_norm, hints["ext"], ext_dur, ic)
-                    if ic is not None
-                    else 0.0
-                )
-                combined = min(0.97, 0.88 + 0.09 * meta_s)
-                scored_name.append((cand, combined))
-            scored_name.sort(key=lambda pair: (pair[1], _quality_rank(pair[0])), reverse=True)
-            top_cands = scored_name[:5]
-            best_t, best_s = top_cands[0]
-            results.append(
-                PlaylistRepairEntry(
-                    index=idx,
-                    raw_path=raw_entry,
-                    extinf_line=extinf_line,
-                    status="matched_high",
-                    matched_track=best_t,
-                    score=best_s,
-                    candidates=top_cands,
-                    reason="Exact filename",
-                )
-            )
-            continue
 
-        stem_cands = by_stem.get(hints["stem"], [])
+        name_cand_abs = {_normalize_for_match(t.abs_path) for t in name_cands}
+        stem_cands = [
+            t for t in by_stem.get(hints["stem"], [])
+            if _normalize_for_match(t.abs_path) not in name_cand_abs
+        ]
         if stem_cands:
             _ensure_fuzzy_index()
             t_qs, a_qs, p_norm, _q_toks = _prepare_query_hints(hints, ext_title, ext_artist)
-            scored_stem: list[tuple[Track, float]] = []
+            clean_stem: list[tuple[Track, float]] = []
             for cand in stem_cands:
                 c_i = track_idx_by_abs.get(_normalize_for_match(cand.abs_path))
                 ic = indexed_tracks[c_i] if (c_i is not None and indexed_tracks is not None) else None
+                conflict = (
+                    _detect_candidate_conflict(ext_artist, ext_title, ext_dur, hints, ic)
+                    if ic is not None
+                    else None
+                )
+                if conflict is not None:
+                    penalized = 0.52 if conflict == "folder" else 0.32
+                    tier3_conflict_cands.append((cand, penalized, conflict))
+                    continue
                 meta_s = (
-                    _score_indexed_candidate(t_qs, a_qs, p_norm, hints["ext"], ext_dur, ic)
+                    _score_indexed_candidate(
+                        t_qs, a_qs, p_norm, hints["ext"], ext_dur, ic, ext_artist=ext_artist
+                    )
                     if ic is not None
                     else 0.0
                 )
                 combined = min(0.95, 0.84 + 0.11 * meta_s)
-                scored_stem.append((cand, combined))
-            scored_stem.sort(key=lambda pair: (pair[1], _quality_rank(pair[0])), reverse=True)
-            top_cands = scored_stem[:5]
-            best_t, best_s = top_cands[0]
-            results.append(
-                PlaylistRepairEntry(
-                    index=idx,
-                    raw_path=raw_entry,
-                    extinf_line=extinf_line,
-                    status="matched_high" if best_s >= 0.88 else "matched_fuzzy",
-                    matched_track=best_t,
-                    score=best_s,
-                    candidates=top_cands,
-                    reason="Same filename (new format)",
+                clean_stem.append((cand, combined))
+            if clean_stem:
+                clean_stem.sort(key=lambda pair: (pair[1], _quality_rank(pair[0])), reverse=True)
+                top_cands = clean_stem[:5]
+                best_t, best_s = top_cands[0]
+                results.append(
+                    PlaylistRepairEntry(
+                        index=idx,
+                        raw_path=raw_entry,
+                        extinf_line=extinf_line,
+                        status="matched_high" if best_s >= 0.88 else "matched_fuzzy",
+                        matched_track=best_t,
+                        score=best_s,
+                        candidates=top_cands,
+                        reason="Same filename (new format)",
+                    )
                 )
-            )
-            continue
+                continue
 
         # --- Tier 4: Smart #EXTINF + Path Fuzzy Match (Token-Indexed) ---
         _ensure_fuzzy_index()
@@ -1831,7 +2016,9 @@ def analyze_playlist_repair(
         scored_fuzzy: list[tuple[Track, float, tuple[int, int, int]]] = []
         for c_i in cand_indices:
             ic = indexed_tracks[c_i]
-            sc = _score_indexed_candidate(t_qs, a_qs, p_norm, hints["ext"], ext_dur, ic)
+            sc = _score_indexed_candidate(
+                t_qs, a_qs, p_norm, hints["ext"], ext_dur, ic, ext_artist=ext_artist
+            )
             if sc >= 0.45:
                 scored_fuzzy.append((ic.track, sc, ic.quality))
         scored_fuzzy.sort(key=lambda tup: (tup[1], tup[2]), reverse=True)
@@ -1853,6 +2040,48 @@ def analyze_playlist_repair(
                     reason=reason,
                 )
             )
+        elif tier3_conflict_cands:
+            tier3_conflict_cands.sort(
+                key=lambda tup: (tup[1], _quality_rank(tup[0])), reverse=True
+            )
+            best_t, best_s, conflict_kind = tier3_conflict_cands[0]
+            merged_cands: list[tuple[Track, float]] = list(top_fuzzy)
+            seen_abs = {_normalize_for_match(t.abs_path) for t, _ in merged_cands}
+            for trk, sc, _ck in tier3_conflict_cands:
+                k = _normalize_for_match(trk.abs_path)
+                if k not in seen_abs:
+                    seen_abs.add(k)
+                    merged_cands.append((trk, sc))
+            merged_cands.sort(key=lambda pair: (pair[1], _quality_rank(pair[0])), reverse=True)
+            merged_cands = merged_cands[:5]
+
+            if conflict_kind == "folder":
+                top_trk, top_sc = merged_cands[0]
+                results.append(
+                    PlaylistRepairEntry(
+                        index=idx,
+                        raw_path=raw_entry,
+                        extinf_line=extinf_line,
+                        status="matched_fuzzy",
+                        matched_track=top_trk,
+                        score=top_sc,
+                        candidates=merged_cands,
+                        reason="Exact filename (different folder)",
+                    )
+                )
+            else:
+                results.append(
+                    PlaylistRepairEntry(
+                        index=idx,
+                        raw_path=raw_entry,
+                        extinf_line=extinf_line,
+                        status="missing",
+                        matched_track=None,
+                        score=best_s,
+                        candidates=merged_cands,
+                        reason="Filename matched, but #EXTINF disagrees",
+                    )
+                )
         else:
             results.append(
                 PlaylistRepairEntry(
