@@ -515,10 +515,10 @@ def build_manual_html() -> str:
 <!-- ==================== SECTION 13 ==================== -->
 {_sec_h2("sec13", "13. Duplicate Finder & Junk / Empty Folder Cleaner")}
 
-<h3>4-Mode Duplicate Finder (<span class="kbd">Ctrl+Shift+F</span>)</h3>
+<h3>6-Mode Duplicate Finder (<span class="kbd">Ctrl+Shift+F</span>)</h3>
 <ul>
-  <li><b>4 Detection Modes:</b> <i>Same Artist + Title (±3s)</i>, <i>Same Artist + Album + Title</i>, <i>Same Title (±3s)</i>, and 3-stage <b>Exact Identical Files (SHA-256)</b>.</li>
-  <li><b>Smart Quality Ranking:</b> Automatically marks the highest-quality copy in each group with a <b>★ Best</b> badge (lossless &gt; hi-res &gt; higher bitrate/sample rate) and offers one-click <b>Auto-Select Lower Quality</b> or right-click <b>Keep Only This Copy</b>.</li>
+  <li><b>6 Grouped Detection Modes:</b> <b>Recommended:</b> <i>Smart (Tags + FLAC Audio)</i> (fast default — smart subtitle/remaster tag matching + instant FLAC <span class="code">STREAMINFO</span> MD5 even when all tags differ); <b>Tag Matching:</b> <i>Same Artist + Title (±3s)</i>, <i>Same Artist + Album + Title</i>, <i>Same Title (±3s)</i> (keeps Live, Acoustic, Remix, and Ver. recordings separate); <b>Deep Audio &amp; File Matching:</b> <i>Exact Audio Stream (Ignores Tags)</i> (full 32-bit PCM audio hashing across FLAC, WAV, ALAC, MP3, Opus, etc.) and 3-stage <b>Exact Identical Files (SHA-256)</b>.</li>
+  <li><b>Smart Quality Ranking &amp; Explanation:</b> Automatically marks the highest-quality copy in each group with a <b>★ Best</b> badge (lossless &gt; hi-res &gt; higher sample rate/bit depth/bitrate &gt; size &gt; cover art), explains <i>why</i> it won right in the group header and hover tooltip, and offers one-click <b>Auto-Select Lower Quality</b> or right-click <b>Keep Only This Copy</b>.</li>
   <li><b>Built-In Preview &amp; Safe Trash:</b> Audition duplicates right inside the dialog (<span class="kbd">Space</span>, <span class="kbd">Shift+Space</span>, <span class="kbd">Ctrl+Left/Right</span>, <span class="kbd">Ctrl+Up/Down</span>), move selected copies to OS System Trash (marked in red <span class="code">[Moved to Trash]</span>), and Undo/Redo live without leaving the dialog.</li>
 </ul>
 

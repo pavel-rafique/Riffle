@@ -55,11 +55,11 @@ I built **Riffle** so I could do all of that in one clean, fast desktop window w
 ### Option 1: Pre-Built Downloads (Windows & Linux — Recommended)
 Grab the latest build from **[GitHub Releases](https://github.com/pavel-rafique/Riffle/releases)**. Everything (`ffmpeg`, `flac`, `rsgain`, Python, and Qt) is already bundled inside — you don't need to install anything else.
 
-* **Windows:** **`Riffle-1.9.3-Setup.exe`** (Installer) or **`Riffle-Windows-Portable.zip`** (unzip anywhere and run `Riffle.exe`).
-* **Linux (`x86_64`):** **`Riffle-1.9.3-x86_64.AppImage`** — mark it executable and run:
+* **Windows:** **`Riffle-1.9.4-Setup.exe`** (Installer) or **`Riffle-Windows-Portable.zip`** (unzip anywhere and run `Riffle.exe`).
+* **Linux (`x86_64`):** **`Riffle-1.9.4-x86_64.AppImage`** — mark it executable and run:
   ```bash
-  chmod +x Riffle-1.9.3-x86_64.AppImage
-  ./Riffle-1.9.3-x86_64.AppImage
+  chmod +x Riffle-1.9.4-x86_64.AppImage
+  ./Riffle-1.9.4-x86_64.AppImage
   ```
   *(Or right-click the file → **Properties** → **Allow executing**, then double-click.)*
 
@@ -172,7 +172,7 @@ Built to verify whether lossless downloads and older rips are genuinely what the
 
 ### 4. Folder Organizing, Duplicate Finding & Cleanup
 * **`Tag → File` organizer (`Ctrl+T` / `Ctrl+Shift+T`):** Puddletag-compatible `%tag%` and `$if2()` / `$num()` / `$join()` patterns with saved presets, clickable tag chips, word-level inline diff previews, companion file moves (`cover.jpg`, `.lrc`, `.cue`, `.log`), and empty-folder cleanup. When you edit tags on already-organized files, Riffle shows a subtle `Tag → File (N)` badge so you can rename their paths whenever you're ready.
-* **4-mode Duplicate Finder (`Ctrl+Shift+F`):** Match by **Artist + Title (±3s)**, **Artist + Album + Title**, **Title (±3s)**, or **Exact SHA-256**. Automatically highlights the best copy (`★ Best`), lets you audition copies inside the dialog, and moves extras to OS Trash with `Ctrl+Z` undo.
+* **6-mode Duplicate Finder (`Ctrl+Shift+F`):** Grouped into **Recommended** (`Smart (Tags + FLAC Audio)` — combines smart subtitle/remaster tag matching with instant FLAC `STREAMINFO` MD5), **Tag Matching** (`Artist + Title ±3s`, `Artist + Album + Title`, `Title ±3s`), and **Deep Audio & File Matching** (`Exact Audio Stream` ignoring all tags across all formats, and `Exact SHA-256`). Automatically highlights the best copy (`★ Best`) with the exact reason it won, lets you audition copies inside the dialog, and moves extras to OS Trash with `Ctrl+Z` undo.
 * **Junk & Empty Folder Cleaner (`Ctrl+Shift+K`):** Cleans empty directories, OS junk files (`.DS_Store`, `Thumbs.db`, `._*`, leftover `.tmp`/`.part` files — never touching cover art, `.lrc`, `.cue`, or `.desktop` files), and optional audio-less orphan folders via OS Trash.
 
 ### 5. The Crate, DAP Playlists & Spotify Matching
