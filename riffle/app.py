@@ -767,6 +767,13 @@ class MainWindow(QMainWindow):
         clear_btn.clicked.connect(self.clear_filters)
         right_row.addWidget(clear_btn)
 
+        # Keep More Filters & Refresh identical in height to Clear Filters
+        # (prevents Unicode ▸/▾ symbol font fallback from making More Filters taller)
+        row_btn_h = clear_btn.sizeHint().height()
+        if row_btn_h > 0:
+            self.more_filters_btn.setFixedHeight(row_btn_h)
+            self.refresh_filters_btn.setFixedHeight(row_btn_h)
+
         f_grid.addWidget(_rlabel("Decades:"), 2, 0)
         f_grid.addWidget(decade_strip, 2, 1, 1, 4)
         f_grid.addWidget(tools_strip, 2, 5, 1, 1)

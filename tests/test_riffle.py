@@ -4165,6 +4165,163 @@ class TestV11WorkflowUpgrades(unittest.TestCase):
             self.assertTrue(f_sub.exists())
             win.close()
 
+    def test_duplicate_finder_smart_normalization_and_exact_audio(self):
+        """Smart duplicate finder catches parenthetical subtitles, artist variations, and identical audio with different tags."""
+        import shutil
+        import subprocess
+        from mutagen.flac import FLAC
+        from riffle.duplicates import find_duplicates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Parenthetical subtitle & album subtitle (Breath of Fire III case)
+            t_jp = _make_track(
+                abs_path=str(root / "bof_jp.flac"),
+                rel_path="bof_jp.flac",
+                title="Falling green(降るみどり)",
+                artist="Capcom Sound Team",
+                album="Breath of Fire III Sound Collection(ブレス オブ ファイアIII)",
+                year=2016,
+                raw_date="2016-07-27",
+                duration=145,
+                fmt="FLAC",
+                size=12_000_000,
+            )
+            t_en = _make_track(
+                abs_path=str(root / "bof_en.flac"),
+                rel_path="bof_en.flac",
+                title="Falling Green",
+                artist="Capcom Sound Team",
+                album="Breath of Fire III Sound Collection",
+                year=2006,
+                raw_date="2006-01-01",
+                duration=145,
+                fmt="FLAC",
+                size=11_500_000,
+            )
+            # Distinct musical versions must NOT be falsely grouped
+            t_live = _make_track(
+                abs_path=str(root / "bof_live.flac"),
+                rel_path="bof_live.flac",
+                title="Falling Green (Live)",
+                artist="Capcom Sound Team",
+                album="Live Concert",
+                duration=145,
+                fmt="FLAC",
+                size=11_000_000,
+            )
+            t_piano = _make_track(
+                abs_path=str(root / "bof_piano.flac"),
+                rel_path="bof_piano.flac",
+                title="Falling Green (Piano Version)",
+                artist="Capcom Sound Team",
+                album="Piano Arrangements",
+                duration=145,
+                fmt="FLAC",
+                size=10_500_000,
+            )
+            t_act1 = _make_track(
+                abs_path=str(root / "bof_act1.flac"),
+                rel_path="bof_act1.flac",
+                title="Falling Green (Act I)",
+                artist="Capcom Sound Team",
+                album="OST",
+                duration=145,
+                fmt="FLAC",
+                size=10_000_000,
+            )
+            t_act2 = _make_track(
+                abs_path=str(root / "bof_act2.flac"),
+                rel_path="bof_act2.flac",
+                title="Falling Green (Act II)",
+                artist="Capcom Sound Team",
+                album="OST",
+                duration=145,
+                fmt="FLAC",
+                size=10_000_000,
+            )
+
+            for m in ("smart", "artist_title", "artist_album_title", "title_duration"):
+                grps = find_duplicates([t_jp, t_en, t_live, t_piano, t_act1, t_act2], mode=m)
+                self.assertEqual(len(grps), 1, f"mode={m} failed")
+                self.assertEqual({t.abs_path for t in grps[0].tracks}, {t_jp.abs_path, t_en.abs_path})
+                self.assertEqual(grps[0].best_reason, "Larger file size")
+
+            # 2. Artist normalization: "The Beatles" vs "Beatles", "feat.", accents
+            t_b1 = _make_track(
+                abs_path=str(root / "b1.mp3"), rel_path="b1.mp3",
+                title="Café (2019 Remaster)", artist="The Beyoncé feat. Guest",
+                duration=210, fmt="MP3", is_lossless=False,
+            )
+            t_b2 = _make_track(
+                abs_path=str(root / "b2.mp3"), rel_path="b2.mp3",
+                title="Cafe - Remastered 2019", artist="Beyonce",
+                duration=211, fmt="MP3", is_lossless=False,
+            )
+            g_norm = find_duplicates([t_b1, t_b2], mode="smart")
+            self.assertEqual(len(g_norm), 1)
+            self.assertEqual(len(g_norm[0].tracks), 2)
+
+            # 3. Real FLAC files with completely different tags -> caught via instant FLAC STREAMINFO MD5
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if ffmpeg_bin:
+                wav_src = root / "src.wav"
+                _write_silent_wav(wav_src, seconds=2)
+                flac_1 = root / "audio_one.flac"
+                flac_2 = root / "audio_two.flac"
+                subprocess.run(
+                    [ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-i", str(wav_src), str(flac_1)],
+                    stdin=subprocess.DEVNULL, check=True,
+                )
+                flac_2.write_bytes(flac_1.read_bytes())
+
+                # Give flac_1 and flac_2 totally different metadata so byte SHA-256 & tag modes cannot match
+                f1_tag = FLAC(flac_1)
+                f1_tag["title"] = ["Track 01"]
+                f1_tag["artist"] = ["Unknown Rip"]
+                f1_tag.save()
+                f2_tag = FLAC(flac_2)
+                f2_tag["title"] = ["Falling Green (Remastered Deluxe)"]
+                f2_tag["artist"] = ["Capcom Sound Team"]
+                f2_tag["comment"] = ["A much longer comment to guarantee different file size and SHA-256"]
+                f2_tag.save()
+
+                self.assertNotEqual(flac_1.read_bytes(), flac_2.read_bytes())
+
+                trk_f1 = _make_track(
+                    abs_path=str(flac_1), rel_path="audio_one.flac",
+                    title="Track 01", artist="Unknown Rip", duration=2, fmt="FLAC",
+                    size=flac_1.stat().st_size,
+                )
+                trk_f2 = _make_track(
+                    abs_path=str(flac_2), rel_path="audio_two.flac",
+                    title="Falling Green", artist="Capcom Sound Team", duration=2, fmt="FLAC",
+                    size=flac_2.stat().st_size,
+                )
+                trk_wav = _make_track(
+                    abs_path=str(wav_src), rel_path="src.wav",
+                    title="Unrelated WAV", artist="Nobody", duration=2, fmt="WAV",
+                    size=wav_src.stat().st_size,
+                )
+
+                # SHA-256 cannot match because tags differ
+                self.assertEqual(find_duplicates([trk_f1, trk_f2], mode="exact_sha256"), [])
+
+                # Default "smart" mode catches the two FLACs instantaneously via STREAMINFO MD5
+                g_smart_flac = find_duplicates([trk_f1, trk_f2], mode="smart")
+                self.assertEqual(len(g_smart_flac), 1)
+                self.assertIn("[Exact Audio]", g_smart_flac[0].label)
+                self.assertEqual({t.abs_path for t in g_smart_flac[0].tracks}, {str(flac_1), str(flac_2)})
+
+                # Deep "exact_audio" mode catches FLAC + FLAC + WAV trio with identical PCM audio!
+                g_exact_all = find_duplicates([trk_f1, trk_f2, trk_wav], mode="exact_audio")
+                self.assertEqual(len(g_exact_all), 1)
+                self.assertEqual(
+                    {t.abs_path for t in g_exact_all[0].tracks},
+                    {str(flac_1), str(flac_2), str(wav_src)},
+                )
+
     def test_folder_cleaner_categories_safety_and_undo_redo(self):
         from riffle.app import FolderCleanerDialog
         from riffle.cleaner import CleanExecuteWorker, is_os_junk_file, scan_for_junk_and_empty

@@ -620,12 +620,63 @@ class ReplayGainDialog(QDialog):
 class FindDuplicatesDialog(QDialog):
     """Dedicated duplicate-song finder with quality ranking, preview, and safe cleanup."""
 
-    MODE_OPTIONS = [
-        ("Same Artist + Title (±3s)", "artist_title"),
-        ("Same Artist + Album + Title", "artist_album_title"),
-        ("Same Title (±3s)", "title_duration"),
-        ("Exact Identical Files (SHA-256)", "exact_sha256"),
+    MODE_GROUPS = [
+        (
+            "Recommended",
+            [
+                (
+                    "Smart (Tags + FLAC Audio)",
+                    "smart",
+                    "Fast · Matches normalized Artist + Title (±3s) across all formats and checks FLAC audio MD5s even when tags differ.",
+                ),
+            ],
+        ),
+        (
+            "Tag Matching",
+            [
+                (
+                    "Same Artist + Title (±3s)",
+                    "artist_title",
+                    "Fast · Matches normalized Artist + Title within ±3s (ignores subtitle/remaster tags; keeps Live, Remix, and Ver. separate).",
+                ),
+                (
+                    "Same Artist + Album + Title",
+                    "artist_album_title",
+                    "Fast · Finds duplicate copies inside the same album only.",
+                ),
+                (
+                    "Same Title (±3s)",
+                    "title_duration",
+                    "Fast · Matches by normalized title and length regardless of artist (great for compilations or mismatched artist tags).",
+                ),
+            ],
+        ),
+        (
+            "Deep Audio & File Matching",
+            [
+                (
+                    "Exact Audio Stream (Ignores Tags)",
+                    "exact_audio",
+                    "Deep · Compares decoded audio across all formats (FLAC, WAV, ALAC, MP3, Opus, etc.) — completely ignores tags and cover art.",
+                ),
+                (
+                    "Exact Identical Files (SHA-256)",
+                    "exact_sha256",
+                    "Strict · Matches literal byte-for-byte identical files only (tags and cover art must also match).",
+                ),
+            ],
+        ),
     ]
+    MODE_OPTIONS = [
+        (label, key)
+        for _group_name, items in MODE_GROUPS
+        for label, key, _desc in items
+    ]
+    MODE_DESCRIPTIONS = {
+        key: desc
+        for _group_name, items in MODE_GROUPS
+        for _label, key, desc in items
+    }
 
     tracks_trashed = pyqtSignal(list, list, bool, list)  # (paths, pairs, prune_empty, protected_roots)
     tracks_removed_from_list = pyqtSignal(list)        # list[str] abs_paths
@@ -678,14 +729,33 @@ class FindDuplicatesDialog(QDialog):
         ctrl_row.setSpacing(8)
         ctrl_row.addWidget(QLabel("Match:"))
         self.mode_combo = QComboBox()
-        for label, key in self.MODE_OPTIONS:
-            self.mode_combo.addItem(label, key)
-        saved_mode = self.settings.value("dup_match_mode", "artist_title", type=str)
-        for i in range(self.mode_combo.count()):
-            if self.mode_combo.itemData(i) == saved_mode:
-                self.mode_combo.setCurrentIndex(i)
-                break
-        self.mode_combo.currentIndexChanged.connect(lambda _i: self._save_options())
+        self.mode_combo.setMinimumWidth(250)
+        combo_model = self.mode_combo.model()
+        header_font = QFont(self.mode_combo.font())
+        header_font.setBold(True)
+        header_font.setPointSize(max(8, header_font.pointSize() - 1))
+        for g_idx, (group_title, group_items) in enumerate(self.MODE_GROUPS):
+            if g_idx > 0:
+                self.mode_combo.insertSeparator(self.mode_combo.count())
+            hdr_row = self.mode_combo.count()
+            self.mode_combo.addItem(f"— {group_title} —", None)
+            hdr_item = combo_model.item(hdr_row) if hasattr(combo_model, "item") else None
+            if hdr_item is not None:
+                hdr_item.setFlags(Qt.ItemFlag.NoItemFlags)
+                hdr_item.setFont(header_font)
+                hdr_item.setForeground(QBrush(QColor("#667080")))
+            for label, key, desc in group_items:
+                item_row = self.mode_combo.count()
+                self.mode_combo.addItem(label, key)
+                self.mode_combo.setItemData(item_row, desc, Qt.ItemDataRole.ToolTipRole)
+
+        saved_mode = self.settings.value("dup_match_mode", "smart", type=str)
+        target_idx = self.mode_combo.findData(saved_mode)
+        if target_idx < 0:
+            target_idx = self.mode_combo.findData("smart")
+        if target_idx >= 0:
+            self.mode_combo.setCurrentIndex(target_idx)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         ctrl_row.addWidget(self.mode_combo)
 
         ctrl_row.addWidget(QLabel("Scope:"))
@@ -720,6 +790,12 @@ class FindDuplicatesDialog(QDialog):
         self.scan_btn.clicked.connect(self._on_scan_or_cancel)
         ctrl_row.addWidget(self.scan_btn)
         layout.addLayout(ctrl_row)
+
+        # --- Live Mode Explanation Hint ---
+        self.mode_hint_lbl = ElidedLabel("")
+        self.mode_hint_lbl.setStyleSheet("color: #5c6670; font-size: 11px; padding-left: 2px;")
+        layout.addWidget(self.mode_hint_lbl)
+        self._update_mode_hint()
 
         # --- Status + Inline Progress ---
         prog_row = QHBoxLayout()
@@ -925,8 +1001,21 @@ class FindDuplicatesDialog(QDialog):
             self._preview_sync_timer.start()
             self._sync_preview_bar()
 
+    def _update_mode_hint(self):
+        mode_key = str(self.mode_combo.currentData() or "smart")
+        desc = self.MODE_DESCRIPTIONS.get(mode_key, "")
+        if hasattr(self, "mode_hint_lbl"):
+            self.mode_hint_lbl.setText(desc)
+        self.mode_combo.setToolTip(desc)
+
+    def _on_mode_changed(self, _index: int):
+        self._update_mode_hint()
+        self._save_options()
+
     def _save_options(self):
-        self.settings.setValue("dup_match_mode", self.mode_combo.currentData())
+        mode_val = self.mode_combo.currentData()
+        if mode_val:
+            self.settings.setValue("dup_match_mode", mode_val)
         self.settings.setValue("dup_scope", self.scope_combo.currentData())
         self.settings.setValue("dup_prune_empty", self.prune_empty_cb.isChecked())
         widths = ",".join(
@@ -976,7 +1065,7 @@ class FindDuplicatesDialog(QDialog):
 
         self.scan_worker = DuplicateScanWorker(
             tracks=tracks,
-            mode=str(self.mode_combo.currentData() or "artist_title"),
+            mode=str(self.mode_combo.currentData() or "smart"),
         )
         self.scan_worker.progress.connect(self._on_scan_progress)
         self.scan_worker.finished_scan.connect(self._on_scan_finished)
@@ -1042,9 +1131,13 @@ class FindDuplicatesDialog(QDialog):
         for grp in self.groups:
             parent_item = QTreeWidgetItem(self.tree)
             parent_item.setData(0, Qt.ItemDataRole.UserRole, grp.label)
+            reason_part = f" · Best: {grp.best_reason}" if grp.best_reason else ""
             parent_item.setText(
-                0, f"{grp.label}  ({len(grp.tracks)} copies · {format_size(grp.recoverable_bytes)} extra)"
+                0,
+                f"{grp.label}  ({len(grp.tracks)} copies · {format_size(grp.recoverable_bytes)} extra{reason_part})",
             )
+            if grp.best_reason:
+                parent_item.setToolTip(0, f"Best copy chosen by: {grp.best_reason}")
             parent_item.setFirstColumnSpanned(True)
             parent_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             parent_item.setFont(0, bold_font)
@@ -1075,6 +1168,10 @@ class FindDuplicatesDialog(QDialog):
                 child.setText(6, format_size(trk.size))
                 child.setText(7, trk.abs_path)
                 child.setToolTip(7, trk.abs_path)
+                if is_best and grp.best_reason:
+                    best_tip = f"Chosen as Best: {grp.best_reason}"
+                    for col_t in (0, 3, 4):
+                        child.setToolTip(col_t, best_tip)
                 child.setData(0, Qt.ItemDataRole.UserRole, trk.abs_path)
                 child.setData(0, Qt.ItemDataRole.UserRole + 1, is_best)
                 for col_r in (3, 5, 6):
